@@ -17,6 +17,7 @@ import io.github.ccch1mneyyy.dsh_app.R
 import io.github.ccch1mneyyy.dsh_app.i18n.AppStrings
 import io.github.ccch1mneyyy.dsh_app.runtime.ApproximateBackgroundLocation
 import io.github.ccch1mneyyy.dsh_app.runtime.SilentBackgroundAudio
+import io.github.ccch1mneyyy.dsh_app.runtime.WakeLockPolicy
 
 /** Keeps the existing remote transport active in the background, independently of the local engine. */
 internal class RemoteBackgroundService : Service() {
@@ -70,9 +71,18 @@ internal class RemoteBackgroundService : Service() {
     }
 
     private fun enterBackground() {
-        acquireWakeLock()
+        refreshWakeLock()
         refreshAudio()
         refreshLocation()
+    }
+
+    private fun refreshWakeLock() {
+        val shouldHold = running === this && WakeLockPolicy.shouldHoldRemoteWakeLock(
+            remoteActive = remoteActive,
+            inBackground = visibleHosts == 0,
+            turnRunning = turnRunning,
+        )
+        if (shouldHold) acquireWakeLock() else releaseWakeLock()
     }
 
     private fun refreshAudio() {
@@ -164,6 +174,7 @@ internal class RemoteBackgroundService : Service() {
         private var remoteActive = false
         private var audioEnabled = false
         private var locationEnabled = false
+        private var turnRunning = false
         private var visibleHosts = 0
         private var startPending = false
         private var running: RemoteBackgroundService? = null
@@ -184,6 +195,12 @@ internal class RemoteBackgroundService : Service() {
             if (locationEnabled == enabled) return
             locationEnabled = enabled
             running?.refreshLocation()
+        }
+
+        fun setRemoteTurnRunning(enabled: Boolean) {
+            if (turnRunning == enabled) return
+            turnRunning = enabled
+            running?.refreshWakeLock()
         }
 
         fun onHostStarted(context: Context) {

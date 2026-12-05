@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../diagnostics/app_error_log.dart';
 import '../l10n/l10n.dart';
+import '../performance/performance_policy.dart';
 import '../usage/usage_stats.dart';
 import 'attachments.dart';
 import 'chat_error_text.dart';
@@ -16,6 +17,27 @@ import 'models_state.dart';
 import 'notify_state.dart' show appForegroundProvider, callChatProvider;
 import 'run_pulse.dart';
 import 'sessions_state.dart';
+
+/// Computes the UI publish coalescing delay for incoming streaming chunks.
+///
+/// Keeps the first delta (and idle gaps >= 100 ms) responsive at 32 ms, steps
+/// down sustained foreground streaming bursts to 64 ms (~15 Hz) under DSH
+/// Feather defaults, and throttles backgrounded sessions to 250 ms (4 Hz) so
+/// invisible frames do not burn CPU parsing Markdown.
+Duration computeStreamFlushDelay({
+  required DateTime? lastPublishAt,
+  required DateTime now,
+  bool backgrounded = false,
+  bool featherBurstCoalescing = true,
+}) {
+  if (backgrounded) return const Duration(milliseconds: 250);
+  if (featherBurstCoalescing &&
+      lastPublishAt != null &&
+      now.difference(lastPublishAt) < const Duration(milliseconds: 100)) {
+    return const Duration(milliseconds: 64);
+  }
+  return const Duration(milliseconds: 32);
+}
 
 /// How a message sent while a turn is running reaches the agent.
 enum SendMode {
@@ -470,6 +492,8 @@ class ChatController extends Notifier<ChatState> {
   StreamSubscription<DshEvent>? _sub;
   StreamSubscription<DshConnectionState>? _states;
   Timer? _flush;
+  bool _flushSlow = false;
+  DateTime? _lastPublishAt;
   Timer? _stopTimeout;
   _ChatOperation? _stoppingOperation;
   bool _dirty = false;
@@ -632,6 +656,8 @@ class ChatController extends Notifier<ChatState> {
       release?.cancel();
       _flush?.cancel();
       _flush = null;
+      _flushSlow = false;
+      _lastPublishAt = null;
       _stopTimeout?.cancel();
       _awayTimer?.cancel();
       unawaited(_sub?.cancel());
@@ -641,6 +667,14 @@ class ChatController extends Notifier<ChatState> {
     // error. What was loaded stays until a new snapshot replaces it.
     if (client == null) return _retained(loading: false);
     _sameClock = ref.read(activeConnectionProvider).value!.isLocal;
+    ref.listen(appForegroundProvider, (_, foreground) {
+      if (foreground && _flush != null && _flushSlow && _dirty) {
+        _flush?.cancel();
+        _flush = null;
+        _flushSlow = false;
+        _publish();
+      }
+    });
     if (_sameClock) {
       _quiet = false;
     } else {
@@ -935,7 +969,7 @@ class ChatController extends Notifier<ChatState> {
               if (!_syncReady.isCompleted) _syncReady.complete(true);
               _activateInteraction();
             } else if (changed) {
-              _schedule();
+              _schedule(isChunk: event is AssistantChunkEvent);
             }
           },
           onError: (Object e, StackTrace stack) {
@@ -1184,17 +1218,35 @@ class ChatController extends Notifier<ChatState> {
     }
   }
 
-  /// Coalesces streaming updates to roughly one rebuild per frame.
-  void _schedule() {
+  /// Coalesces streaming updates to reduce Markdown re-parse churn during bursts.
+  void _schedule({bool isChunk = false}) {
     _dirty = true;
-    _flush ??= Timer(const Duration(milliseconds: 32), () {
+    if (!isChunk && _flush != null && _flushSlow) {
+      _flush?.cancel();
       _flush = null;
+      _flushSlow = false;
+    }
+    if (_flush != null) return;
+    final backgrounded = !ref.read(appForegroundProvider);
+    final delay = isChunk
+        ? computeStreamFlushDelay(
+            lastPublishAt: _lastPublishAt,
+            now: DateTime.now(),
+            backgrounded: backgrounded,
+            featherBurstCoalescing: PerformanceDefaults.featherDefaults,
+          )
+        : const Duration(milliseconds: 32);
+    _flushSlow = delay > const Duration(milliseconds: 32);
+    _flush = Timer(delay, () {
+      _flush = null;
+      _flushSlow = false;
       if (_dirty) _publish();
     });
   }
 
   void _publish({bool freshSnapshot = false}) {
     _dirty = false;
+    _lastPublishAt = DateTime.now();
     _moving.removeWhere((_, operation) => !_currentOperation(operation));
     final items = _transcript.items;
     final running = _transcript.running;

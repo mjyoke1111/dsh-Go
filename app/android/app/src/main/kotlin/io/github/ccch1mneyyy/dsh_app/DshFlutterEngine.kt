@@ -66,7 +66,7 @@ object DshFlutterEngine {
             ).setMethodCallHandler { call, result ->
                 when (call.method) {
                     "requestRemoteLocation" -> runtime.requestRemoteLocation(result)
-                    "setRemoteActive", "setRemoteAudio", "setRemoteLocation" -> {
+                    "setRemoteActive", "setRemoteAudio", "setRemoteLocation", "setRemoteTurnRunning" -> {
                         val enabled = call.arguments as? Boolean
                         if (enabled == null) {
                             result.error("bad_args", "Expected a boolean", null)
@@ -75,6 +75,7 @@ object DshFlutterEngine {
                                 "setRemoteActive" -> RemoteBackgroundService.setRemoteActive(appContext, enabled)
                                 "setRemoteAudio" -> RemoteBackgroundService.setRemoteAudio(enabled)
                                 "setRemoteLocation" -> RemoteBackgroundService.setRemoteLocation(enabled)
+                                "setRemoteTurnRunning" -> RemoteBackgroundService.setRemoteTurnRunning(enabled)
                             }
                             result.success(null)
                         }

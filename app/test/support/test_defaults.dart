@@ -2,6 +2,7 @@
 // `test/flutter_test_config.dart` when a file has a process to itself, and
 // again before each file of a bundle (`support/bundle.dart`).
 
+import 'package:dsh_app/feel/feel.dart';
 import 'package:dsh_app/l10n/l10n.dart';
 import 'package:dsh_app/performance/performance_state.dart';
 import 'package:dsh_app/pets/pet_sheets.dart';
@@ -20,6 +21,12 @@ void applyTestDefaults() {
   // The new-chat tip line starts on a random tip in the app; tests (and the
   // goldens that show the new-chat page) start on the first one.
   tipStart = (_) => 0;
+  // Keep upstream performance defaults for existing golden and performance
+  // tests until they explicitly opt into DSH Feather defaults.
+  PerformanceDefaults.featherDefaults = false;
+  // Tests opt into Feel.load() explicitly so mock channels and SharedPreferences
+  // stay deterministic across unit and widget tests.
+  Feel.lazyLoad = false;
   // No device facts in tests: the app reads "unavailable" at once.
   PerformanceChannel.create = QuietPerformanceChannel.new;
   defaultUiConfigSourceBuilder = (_, _) => null;

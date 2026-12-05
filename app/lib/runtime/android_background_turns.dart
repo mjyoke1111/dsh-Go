@@ -11,19 +11,14 @@ import '../state/phone_state.dart';
 import 'phone_session_lifecycle.dart';
 import 'runtime_state.dart';
 
-/// Follow the local engine in both shells, but only after an opt-in.
+/// Follow the local engine in both shells so Android keeps the runtime CPU
+/// WakeLock (and any opted-in background protection) active only during live
+/// turns.
 final androidBackgroundTurnsProvider = Provider.autoDispose<void>((ref) {
   if (ref.watch(operatingSystemProvider) != 'android') return;
   // A local parked screen can outlive the user's selection of a different host in the shell.
   ref.watch(_phoneSessionLifecycleProvider);
   if (!ref.watch(activeHostProvider).isLocal) return;
-  final enabled = ref.watch(
-    backgroundProtectionProvider.select((value) {
-      final protection = value.value;
-      return protection != null && protection.supported && (protection.audioEnabled || protection.locationEnabled);
-    }),
-  );
-  if (!enabled) return;
   final client = ref.watch(localConnectionProvider.select((value) => value.value?.client));
   if (client == null) return;
   final bridge = ref.watch(runtimeBridgeProvider);

@@ -95,6 +95,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-read-only: false
 
       - name: Ensure pinned Android NDK and SDK licenses
         run: |
@@ -157,6 +158,15 @@ jobs:
       - name: Verify arm64 runtime bundle
         run: python3 -I tooling/check_runtime_bundle.py arm64
 
+      - name: Restore Flutter pub cache
+        id: pub-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pub-cache
+          key: fork-pub-cache-v1-${{ env.FLUTTER_VERSION }}-${{ hashFiles('app/pubspec.lock', 'packages/*/pubspec.yaml') }}
+          restore-keys: |
+            fork-pub-cache-v1-${{ env.FLUTTER_VERSION }}-
+
       - name: Prepare Flutter dependencies and Gradle wrapper
         working-directory: app
         run: |
@@ -164,6 +174,13 @@ jobs:
           flutter pub get --enforce-lockfile
           printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
           (cd android && gradle wrapper --gradle-version "$GRADLE_VERSION" --distribution-type bin)
+
+      - name: Save Flutter pub cache
+        if: steps.pub-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pub-cache
+          key: ${{ steps.pub-cache.outputs.cache-primary-key }}
 
       - name: Run Flutter analyze
         if: github.event_name != 'workflow_dispatch' || inputs.run_analyze
@@ -273,6 +290,105 @@ jobs:
             echo "size_mb=$size_mb"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Analyze APK size breakdown
+        id: size_breakdown
+        env:
+          APK_PATH: ${{ steps.assets.outputs.apk_path }}
+        run: |
+          set -euo pipefail
+          breakdown_md="$RUNNER_TEMP/apk-size-breakdown.md"
+          python3 - "$APK_PATH" "$breakdown_md" <<'PY'
+          import os
+          import sys
+          import zipfile
+
+          apk_path, out_md = sys.argv[1], sys.argv[2]
+          apk_bytes = os.path.getsize(apk_path)
+
+          categories = [
+              ("`assets/runtime/`", lambda n: n.startswith("assets/runtime/")),
+              ("`lib/arm64-v8a/libapp.so`", lambda n: n == "lib/arm64-v8a/libapp.so"),
+              ("`lib/arm64-v8a/libflutter.so`", lambda n: n == "lib/arm64-v8a/libflutter.so"),
+              (
+                  "Other `lib/arm64-v8a/*.so`",
+                  lambda n: n.startswith("lib/arm64-v8a/")
+                  and n.endswith(".so")
+                  and n not in ("lib/arm64-v8a/libapp.so", "lib/arm64-v8a/libflutter.so"),
+              ),
+              ("`assets/speech/`", lambda n: n.startswith("assets/speech/")),
+              ("`assets/flutter_assets/`", lambda n: n.startswith("assets/flutter_assets/")),
+              (
+                  "`classes*.dex`",
+                  lambda n: "/" not in n and n.startswith("classes") and n.endswith(".dex"),
+              ),
+              ("`res/`", lambda n: n.startswith("res/")),
+          ]
+
+          totals = {label: [0, 0, 0] for label, _ in categories}
+          other = [0, 0, 0]
+          other_so = []
+
+          with zipfile.ZipFile(apk_path, "r") as zf:
+              for info in zf.infolist():
+                  if info.is_dir():
+                      continue
+                  name = info.filename
+                  comp = info.compress_size
+                  raw = info.file_size
+                  matched = False
+                  for label, pred in categories:
+                      if pred(name):
+                          bucket = totals[label]
+                          bucket[0] += comp
+                          bucket[1] += raw
+                          bucket[2] += 1
+                          if label == "Other `lib/arm64-v8a/*.so`":
+                              other_so.append((comp, raw, name))
+                          matched = True
+                          break
+                  if not matched:
+                      other[0] += comp
+                      other[1] += raw
+                      other[2] += 1
+
+          def mb(n: int) -> str:
+              return f"{n / 1048576:.2f}"
+
+          def pct(n: int) -> str:
+              return f"{(n / apk_bytes * 100.0):.1f}%" if apk_bytes > 0 else "0.0%"
+
+          rows = [(label, *totals[label]) for label, _ in categories]
+          rows.append(("Other (manifest, resources, META-INF, etc.)", *other))
+          zip_comp = sum(r[1] for r in rows)
+          zip_raw = sum(r[2] for r in rows)
+          zip_files = sum(r[3] for r in rows)
+
+          lines = [
+              "### APK Size Breakdown",
+              "",
+              "| Component | APK (MB) | Uncompressed (MB) | Share | Files |",
+              "|---|---:|---:|---:|---:|",
+          ]
+          for label, comp, raw, count in rows:
+              lines.append(f"| {label} | {mb(comp)} | {mb(raw)} | {pct(comp)} | {count} |")
+          lines.append(
+              f"| **ZIP entries subtotal** | **{mb(zip_comp)}** | **{mb(zip_raw)}** | **{pct(zip_comp)}** | **{zip_files}** |"
+          )
+          lines.append(f"| **Total APK file** | **{mb(apk_bytes)}** | — | **100.0%** | — |")
+
+          table = "\n".join(lines) + "\n"
+          with open(out_md, "w", encoding="utf-8") as fh:
+              fh.write(table)
+
+          print(table, end="")
+          if other_so:
+              other_so.sort(reverse=True)
+              print("Top other lib/arm64-v8a/*.so:")
+              for comp, raw, name in other_so[:10]:
+                  print(f"  {mb(comp):>6} MB (raw {mb(raw):>6} MB)  {name}")
+          PY
+          echo "breakdown_path=$breakdown_md" >> "$GITHUB_OUTPUT"
+
       - name: Clean up temporary signing files
         if: always()
         run: rm -f "$RUNNER_TEMP/fork-release.jks" "$RUNNER_TEMP/fork-dev.jks" app/android/key.properties
@@ -299,9 +415,11 @@ jobs:
           APK_SHA256: ${{ steps.assets.outputs.sha256 }}
           APK_SIZE_MB: ${{ steps.assets.outputs.size_mb }}
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          BREAKDOWN_PATH: ${{ steps.size_breakdown.outputs.breakdown_path }}
         run: |
           set -euo pipefail
-          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          {
+            cat <<EOF
           ## DSH Go Dev \`$VERSION_NAME\` (Side-by-Side Android \`arm64-v8a\`)
 
           Development fork build from \`$GITHUB_REPOSITORY\` at commit \`${GITHUB_SHA:0:7}\`.
@@ -311,9 +429,16 @@ jobs:
           - **ABI**: \`arm64-v8a\` (\`${APK_SIZE_MB} MB\`)
           - **Signing**: \`$SIGNING_MODE\`
           - **SHA-256**: \`$APK_SHA256\`
+          EOF
+            if [ -s "$BREAKDOWN_PATH" ]; then
+              echo ""
+              cat "$BREAKDOWN_PATH"
+            fi
+            cat <<EOF
 
           > Built under **AGPL-3.0** with full upstream attribution to [ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go). See [CREDITS.md](https://github.com/$GITHUB_REPOSITORY/blob/main/CREDITS.md) and [CHANGELOG.fork.md](https://github.com/$GITHUB_REPOSITORY/blob/main/CHANGELOG.fork.md).
           EOF
+          } > "$RUNNER_TEMP/release-notes.md"
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_PATH" "$SUMS_PATH" \
@@ -341,6 +466,7 @@ jobs:
           APK_SIZE_MB: ${{ steps.assets.outputs.size_mb }}
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
           PUBLISHED: ${{ github.ref_type == 'tag' || inputs.publish_release }}
+          BREAKDOWN_PATH: ${{ steps.size_breakdown.outputs.breakdown_path }}
         run: |
           {
             echo "### DSH Go Dev Build Summary"
@@ -355,5 +481,9 @@ jobs:
             echo "| SHA-256 | \`$APK_SHA256\` |"
             if [ "$PUBLISHED" = "true" ]; then
               echo "| Release | https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG |"
+            fi
+            if [ -s "$BREAKDOWN_PATH" ]; then
+              echo ""
+              cat "$BREAKDOWN_PATH"
             fi
           } >> "$GITHUB_STEP_SUMMARY"

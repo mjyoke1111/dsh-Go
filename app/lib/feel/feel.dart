@@ -163,9 +163,21 @@ abstract final class Feel {
   /// A paragraph's beat may come this soon after a word's.
   static const breakGap = Duration(milliseconds: 45);
 
-  /// The person's choices; the settings rows listen to it.
-  static final prefs = ValueNotifier(const FeelPrefs());
+  /// Whether first-use calls lazily run [load] when startup skipped it.
+  /// Tests set this to `false` in `applyTestDefaults` so mock channels and
+  /// `SharedPreferences` stay explicit and deterministic.
+  static bool lazyLoad = true;
 
+  static final _prefs = ValueNotifier(const FeelPrefs());
+
+  /// The person's choices; the settings rows listen to it.
+  static ValueNotifier<FeelPrefs> get prefs {
+    _ensureLoaded();
+    return _prefs;
+  }
+
+  static bool _prefsModified = false;
+  static Future<void>? _loadFuture;
   static bool _nativeHaptics = false;
   static bool _nativeSounds = false;
   static Future<void>? _soundsLoading;
@@ -192,19 +204,35 @@ abstract final class Feel {
     if (ready != null && !ready.isCompleted) ready.complete();
   }
 
-  /// At startup: the stored choices, what the platform can do, the patterns, and the sounds when
-  /// they are on (the launch sound first: it is the one wanted soonest).
-  static Future<void> load() async {
+  static void _ensureLoaded() {
+    if (!lazyLoad || _loadFuture != null) return;
+    unawaited(load());
+  }
+
+  /// Loads the stored choices, what the platform can do, the patterns, and the sounds when
+  /// they are on (the launch sound first: it is the one wanted soonest). Safe to trigger
+  /// lazily on first use; concurrent or repeat calls share the same load until [debugReset].
+  static Future<void> load() => _loadFuture ??= _doLoad();
+
+  static Future<void> _doLoad() async {
     final prefsLoaded = _prefsLoaded = Completer<void>();
     _launchReady = Completer<void>();
     try {
-      final stored = await SharedPreferences.getInstance();
-      prefs.value = FeelPrefs(
-        haptics: stored.getBool(_hapticsKey) ?? true,
-        streamHaptics: stored.getBool(_streamKey) ?? true,
-        sounds: stored.getBool(_soundsKey) ?? true,
-        launchSound: stored.getBool(_launchKey) ?? true,
-      );
+      try {
+        final stored = await SharedPreferences.getInstance();
+        if (!_prefsModified) {
+          _prefs.value = FeelPrefs(
+            haptics: stored.getBool(_hapticsKey) ?? true,
+            streamHaptics: stored.getBool(_streamKey) ?? true,
+            sounds: stored.getBool(_soundsKey) ?? true,
+            launchSound: stored.getBool(_launchKey) ?? true,
+          );
+        }
+      } on MissingPluginException {
+        // No preference plugin in this environment: keep the defaults.
+      } on PlatformException {
+        // Unavailable preference store: keep the defaults.
+      }
       prefsLoaded.complete();
       try {
         final probe = await _channel.invokeMapMethod<String, Object?>('probe');
@@ -218,8 +246,10 @@ abstract final class Feel {
         }
       } on MissingPluginException {
         return;
+      } on PlatformException {
+        return;
       }
-      if (prefs.value.sounds) await _loadSounds();
+      if (_prefs.value.sounds) await _loadSounds();
     } finally {
       if (!prefsLoaded.isCompleted) prefsLoaded.complete();
       _launchSettled();
@@ -227,9 +257,11 @@ abstract final class Feel {
   }
 
   static Future<void> set(FeelPrefs value) async {
+    _prefsModified = true;
     if (!value.haptics) _cancelTimedBeats();
-    prefs.value = value;
-    if (value.sounds) unawaited(_loadSounds());
+    _prefs.value = value;
+    _ensureLoaded();
+    if (value.sounds && _nativeSounds) unawaited(_loadSounds());
     final stored = await SharedPreferences.getInstance();
     await Future.wait([
       stored.setBool(_hapticsKey, value.haptics),
@@ -272,7 +304,7 @@ abstract final class Feel {
   });
 
   static void _texture(Haptic kind) {
-    if (!prefs.value.streamHaptics) return;
+    if (!_prefs.value.streamHaptics) return;
     final now = clock.now();
     final last = _lastTexture;
     final gap = kind == Haptic.stream || kind == Haptic.streamCode ? streamGap : breakGap;
@@ -282,7 +314,8 @@ abstract final class Feel {
   }
 
   static void haptic(Haptic kind) {
-    if (!prefs.value.haptics || !_inFront) return;
+    _ensureLoaded();
+    if (!_prefs.value.haptics || !_inFront) return;
     if (_nativeHaptics) {
       unawaited(_channel.invokeMethod<void>('haptic', kind.name).catchError((Object _) {}));
       return;
@@ -307,7 +340,7 @@ abstract final class Feel {
         late final Timer timer;
         timer = Timer(Duration(milliseconds: beat.at), () {
           timers.remove(timer);
-          if (_inFront && prefs.value.haptics) _flutterBeat(beat);
+          if (_inFront && _prefs.value.haptics) _flutterBeat(beat);
         });
         timers.add(timer);
       }
@@ -343,13 +376,15 @@ abstract final class Feel {
   /// Plays [cue] when sounds are on and the app is in front. The ringer on silent (or the
   /// iPhone's silent switch) keeps it quiet.
   static void cue(Cue cue) {
-    if (!prefs.value.sounds || !_nativeSounds || !_inFront) return;
+    _ensureLoaded();
+    if (!_prefs.value.sounds || !_nativeSounds || !_inFront) return;
     unawaited(_channel.invokeMethod<void>('play', cue.file).catchError((Object _) {}));
   }
 
   /// The launch screen's motion starts: its haptic, and its sound if that is loaded within [wait]
   /// (late, it would no longer belong to the picture).
   static Future<void> launch({Duration wait = const Duration(milliseconds: 250)}) async {
+    _ensureLoaded();
     final pending = _pendingLaunch = Object();
     final started = clock.now();
     // Whether [done] is done, waiting for it until [wait] after the start at most.
@@ -373,10 +408,10 @@ abstract final class Feel {
     // Skipped while it waited: the picture it belongs to is gone.
     if (!identical(pending, _pendingLaunch)) return;
     haptic(Haptic.launch);
-    final ready = prefs.value.launchSound && await settled(_launchReady);
+    final ready = _prefs.value.launchSound && await settled(_launchReady);
     if (!identical(pending, _pendingLaunch)) return;
     _pendingLaunch = null;
-    if (ready && _launchLoaded && prefs.value.launchSound) cue(Cue.launch);
+    if (ready && _launchLoaded && _prefs.value.launchSound) cue(Cue.launch);
   }
 
   /// Cuts [cue] short: on Android a sound still ringing stops (an iOS system sound plays out), and a
@@ -466,7 +501,9 @@ abstract final class Feel {
 
   @visibleForTesting
   static void debugReset({bool native = false}) {
-    prefs.value = const FeelPrefs();
+    _prefs.value = const FeelPrefs();
+    _prefsModified = false;
+    _loadFuture = native ? Future<void>.value() : null;
     _nativeHaptics = native;
     _nativeSounds = native;
     _soundsLoading = native ? Future.value() : null;

@@ -112,4 +112,31 @@ void main() {
     await container.pump();
     expect(bridge.signals, [true, false, true, false, true, false]);
   });
+
+  test('reports local turns for WakeLock hygiene even when audio and location protection are off', () async {
+    final host = await CompanionSignalTestHost.start();
+    addTearDown(host.close);
+    final client = _Client(await host.connect());
+    final bridge = _Bridge();
+    final container = ProviderContainer(
+      overrides: [
+        operatingSystemProvider.overrideWithValue('android'),
+        activeHostProvider.overrideWith(_Selected.new),
+        localConnectionProvider.overrideWith(() => _Local(client)),
+        runtimeBridgeProvider.overrideWithValue(bridge),
+        backgroundProtectionProvider.overrideWith(
+          (ref) => const BackgroundProtection(supported: true, audioEnabled: false, locationEnabled: false),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    container.listen(androidBackgroundTurnsProvider, (_, _) {});
+    await container.read(localConnectionProvider.future);
+    await container.pump();
+
+    await host.proof(client, session: 'wake', running: true);
+    expect(bridge.signals, [true]);
+    await host.proof(client, session: 'wake');
+    expect(bridge.signals, [true, false]);
+  });
 }

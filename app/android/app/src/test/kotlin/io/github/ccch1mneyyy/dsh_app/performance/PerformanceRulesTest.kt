@@ -58,20 +58,27 @@ class PerformanceRulesTest {
     }
 
     @Test fun heapBudgetsReserveRamAndHaveAnUpperBound() {
-        assertEquals(512, PerformanceRules.oldSpaceMiB(null))
-        assertEquals(512, PerformanceRules.oldSpaceMiB(1024L * PerformanceRules.MIB))
-        assertEquals(896, PerformanceRules.oldSpaceMiB(3800L * PerformanceRules.MIB))
-        assertEquals(1408, PerformanceRules.oldSpaceMiB(5800L * PerformanceRules.MIB))
-        assertEquals(2048, PerformanceRules.oldSpaceMiB(16L * 1024 * PerformanceRules.MIB))
-        assertEquals(2048, PerformanceRules.oldSpaceMiB(Long.MAX_VALUE))
+        val gib = 1024L * PerformanceRules.MIB
+        assertEquals(384, PerformanceRules.oldSpaceMiB(null))
+        assertEquals(384, PerformanceRules.oldSpaceMiB(0L))
+        assertEquals(384, PerformanceRules.oldSpaceMiB(-1L))
+        assertEquals(256, PerformanceRules.oldSpaceMiB(1L * gib))
+        assertEquals(256, PerformanceRules.oldSpaceMiB(4L * gib))
+        assertEquals(256, PerformanceRules.oldSpaceMiB(6L * gib))
+        assertEquals(384, PerformanceRules.oldSpaceMiB(6L * gib + 1))
+        assertEquals(384, PerformanceRules.oldSpaceMiB(8L * gib))
+        assertEquals(512, PerformanceRules.oldSpaceMiB(8L * gib + 1))
+        assertEquals(512, PerformanceRules.oldSpaceMiB(16L * gib))
+        assertEquals(512, PerformanceRules.oldSpaceMiB(Long.MAX_VALUE))
     }
 
     @Test fun poolDoesNotExceedAvailableCpusOrTheProfileBudget() {
         assertEquals(1, PerformanceRules.threadPool(1, false))
-        assertEquals(3, PerformanceRules.threadPool(3, false))
-        assertEquals(4, PerformanceRules.threadPool(16, false))
+        assertEquals(1, PerformanceRules.threadPool(1, true))
+        assertEquals(2, PerformanceRules.threadPool(3, false))
+        assertEquals(2, PerformanceRules.threadPool(16, false))
         assertEquals(2, PerformanceRules.threadPool(16, true))
-        assertEquals(4, PerformanceRules.threadPool(null, false))
+        assertEquals(2, PerformanceRules.threadPool(null, false))
         assertEquals(2, PerformanceRules.threadPool(0, true))
     }
 
@@ -81,10 +88,45 @@ class PerformanceRulesTest {
             mapOf("TZ" to "UTC"),
         )
         val env = PerformanceRules.engineEnvironment(high, false, mapOf("TZ" to "Asia/Shanghai"), defaults)
-        assertEquals("--dns-result-order=ipv4first --max-old-space-size=2048", env["NODE_OPTIONS"])
+        assertEquals("--dns-result-order=ipv4first --max-old-space-size=384", env["NODE_OPTIONS"])
         assertEquals("Asia/Shanghai", env["TZ"])
-        assertEquals("4", env["UV_THREADPOOL_SIZE"])
+        assertEquals("2", env["UV_THREADPOOL_SIZE"])
         assertFalse(env.containsKey("HOME"))
+    }
+
+    @Test fun compactDevicesAppendOptimizeForSizeWithoutDuplicatingFlags() {
+        val sixGiB = high.copy(totalMemoryBytes = 6L * 1024 * PerformanceRules.MIB)
+        val twelveGiB = high.copy(totalMemoryBytes = 12L * 1024 * PerformanceRules.MIB)
+        val lowRamEightGiB = high.copy(lowRam = true)
+
+        assertEquals(
+            "--dns-result-order=ipv4first --max-old-space-size=256 --optimize-for-size",
+            PerformanceRules.engineEnvironment(sixGiB, false, emptyMap(), mapOf("NODE_OPTIONS" to "--dns-result-order=ipv4first"))["NODE_OPTIONS"],
+        )
+        assertEquals(
+            "--max-old-space-size=384 --optimize-for-size",
+            PerformanceRules.engineEnvironment(lowRamEightGiB, true, emptyMap(), emptyMap())["NODE_OPTIONS"],
+        )
+        assertEquals(
+            "--max-old-space-size=512",
+            PerformanceRules.engineEnvironment(twelveGiB, false, emptyMap(), emptyMap())["NODE_OPTIONS"],
+        )
+        assertEquals(
+            "--max-old-space-size=384",
+            PerformanceRules.engineEnvironment(DeviceProfile(), false, emptyMap(), emptyMap())["NODE_OPTIONS"],
+        )
+        assertEquals(
+            "--optimize-for-size --max-old-space-size=256",
+            PerformanceRules.engineEnvironment(sixGiB, false, emptyMap(), mapOf("NODE_OPTIONS" to "--optimize-for-size"))["NODE_OPTIONS"],
+        )
+        assertEquals(
+            "--optimize_for_size --max-old-space-size=384",
+            PerformanceRules.engineEnvironment(lowRamEightGiB, true, emptyMap(), mapOf("NODE_OPTIONS" to "--optimize_for_size"))["NODE_OPTIONS"],
+        )
+        assertEquals(
+            "--max-old-space-size=1024",
+            PerformanceRules.engineEnvironment(sixGiB.copy(lowRam = true), true, emptyMap(), mapOf("NODE_OPTIONS" to "--max-old-space-size=1024"))["NODE_OPTIONS"],
+        )
     }
 
     @Test fun explicitEnvironmentIncludingEmptyOptionsIsNotOverwritten() {

@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../../performance/performance_policy.dart';
 import '../common/pressable.dart';
 import '../common/ui_trace.dart';
 
@@ -168,7 +169,7 @@ class GlassSurface extends StatelessWidget {
       content = _clip(content, shape);
     }
 
-    if (s.shadows.isNotEmpty) {
+    if (s.shadows.isNotEmpty && (useBlur || !PerformanceDefaults.featherDefaults)) {
       content = CustomPaint(
         painter: _GlassShadowPainter(shape: shape, shadows: s.shadows, textDirection: textDirection),
         child: content,

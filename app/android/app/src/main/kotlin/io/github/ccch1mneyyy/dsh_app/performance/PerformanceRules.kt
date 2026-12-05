@@ -38,6 +38,8 @@ object PerformanceRules {
     const val MIB = 1024L * 1024
     // Keep the existing onboarding cutoff in LocalFootprint.lowMemoryMb.
     const val LOW_MEMORY_BYTES = 5L * 1024 * MIB
+    const val COMPACT_HEAP_MEMORY_BYTES = 6L * 1024 * MIB
+    const val MEDIUM_HEAP_MEMORY_BYTES = 8L * 1024 * MIB
     const val MAX_CPUS = 128
 
     fun cacheKey(sdkInt: Int, fingerprint: String): String = "$VERSION|$sdkInt|$fingerprint"
@@ -90,16 +92,18 @@ object PerformanceRules {
         DeviceTier.LOW, DeviceTier.MEDIUM, DeviceTier.HIGH -> false
     }
 
-    /** Old-space budget, not RSS: reserve most physical RAM for Android, Flutter and tools. */
-    fun oldSpaceMiB(memoryBytes: Long?): Int {
-        if (memoryBytes == null || memoryBytes <= 0) return 512
-        val quarter = memoryBytes / MIB / 4
-        return (quarter / 128 * 128).coerceIn(512, 2048).toInt()
+    /** Old-space budget, not RSS: keep mobile V8 compact so Android, Flutter and tools avoid LMKD pressure. */
+    fun oldSpaceMiB(memoryBytes: Long?): Int = when {
+        memoryBytes == null || memoryBytes <= 0 -> 384
+        memoryBytes <= COMPACT_HEAP_MEMORY_BYTES -> 256
+        memoryBytes <= MEDIUM_HEAP_MEMORY_BYTES -> 384
+        else -> 512
     }
 
-    /** Keep libuv's default ceiling of four; a light profile allows at most two workers. */
+    /** Cap libuv worker threads at two on mobile (one on single-core devices) to limit stack and arena RSS. */
+    @Suppress("UNUSED_PARAMETER")
     fun threadPool(availableProcessors: Int?, light: Boolean): Int =
-        (availableProcessors?.takeIf { it > 0 } ?: 4).coerceIn(1, if (light) 2 else 4)
+        (availableProcessors?.takeIf { it > 0 } ?: 2).coerceIn(1, 2)
 
     /** Extract only env assignments before the guest command, without parsing shell text. */
     fun manifestEnvironment(argv: List<String>, hostEnv: Map<String, String>): Map<String, String> {
@@ -126,8 +130,14 @@ object PerformanceRules {
         if (!containsKey("NODE_OPTIONS")) {
             val original = manifestDefaults["NODE_OPTIONS"].orEmpty()
             put("NODE_OPTIONS", if (HEAP_LIMIT.containsMatchIn(original)) original else {
-                listOf(original.trim(), "--max-old-space-size=${oldSpaceMiB(p.totalMemoryBytes)}")
-                    .filter { it.isNotEmpty() }.joinToString(" ")
+                val compact = p.lowRam == true ||
+                    (p.totalMemoryBytes != null && p.totalMemoryBytes in 1L..COMPACT_HEAP_MEMORY_BYTES)
+                buildList {
+                    val trimmed = original.trim()
+                    if (trimmed.isNotEmpty()) add(trimmed)
+                    add("--max-old-space-size=${oldSpaceMiB(p.totalMemoryBytes)}")
+                    if (compact && !OPTIMIZE_FOR_SIZE.containsMatchIn(original)) add("--optimize-for-size")
+                }.joinToString(" ")
             })
         }
         if (!containsKey("UV_THREADPOOL_SIZE")) {
@@ -137,4 +147,5 @@ object PerformanceRules {
 
     private val ENV_NAME = Regex("[A-Za-z_][A-Za-z0-9_]*")
     private val HEAP_LIMIT = Regex("(?:^|[\\s\"'])--(?:max[-_]old[-_]space[-_]size(?:[-_]percentage)?|max[-_]heap[-_]size)(?:[=\\s\"']|$)")
+    private val OPTIMIZE_FOR_SIZE = Regex("(?:^|[\\s\"'])--optimize[-_]for[-_]size(?:[\\s\"']|$)")
 }

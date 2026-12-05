@@ -1017,7 +1017,13 @@ class _WebViewPageState extends State<WebViewPage> {
     _keyboardRest?.cancel();
     _files.dispose();
     _guard.dispose();
-    if (!_gone) WebViewGuard.release(_controller);
+    if (!_gone) {
+      // Best-effort flush of Chromium DOM and cache memory before native destroy.
+      // Future.sync also absorbs synchronous UnimplementedError from platform fakes.
+      unawaited(Future<void>.sync(() => _controller.loadRequest(Uri.parse('about:blank'))).catchError((Object _) {}));
+      unawaited(Future<void>.sync(_controller.clearCache).catchError((Object _) {}));
+      WebViewGuard.release(_controller);
+    }
     _lifecycle.dispose();
     super.dispose();
   }

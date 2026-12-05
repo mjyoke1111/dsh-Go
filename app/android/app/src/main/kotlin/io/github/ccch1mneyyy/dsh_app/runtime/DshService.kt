@@ -23,6 +23,15 @@ import io.github.ccch1mneyyy.dsh_app.R
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneControl
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneNotificationMarker
 
+/** Pure policy deciding when CPU WakeLocks should be held for runtime and remote services. */
+object WakeLockPolicy {
+    fun shouldHoldRuntimeWakeLock(installing: Boolean, starting: Boolean, turnRunning: Boolean): Boolean =
+        installing || starting || turnRunning
+
+    fun shouldHoldRemoteWakeLock(remoteActive: Boolean, inBackground: Boolean, turnRunning: Boolean): Boolean =
+        remoteActive && inBackground && turnRunning
+}
+
 /** Foreground service that keeps the local DSH process alive in the background. */
 class DshService : Service() {
 
@@ -50,7 +59,6 @@ class DshService : Service() {
                 // The last unpack's "ready" / "stopped" is old news now.
                 (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(INSTALL_ALERT_ID)
                 foreground(buildInstallNotification(this, installUpgrade, installPercent))
-                acquireWakeLock()
                 if (installSink == null) {
                     val sink = RuntimeController.EventSink { event ->
                         if (event["type"] == "progress") {
@@ -67,6 +75,7 @@ class DshService : Service() {
                     installSink = sink
                     controller.addSink(sink)
                 }
+                refreshWakeLock()
             }
             ACTION_INSTALL_DONE -> {
                 installSink?.let { controller.removeSink(it) }
@@ -75,6 +84,7 @@ class DshService : Service() {
                     running = false
                     stopForegroundCompat()
                 }
+                refreshWakeLock()
                 postInstallAlert(this, intent.getBooleanExtra(EXTRA_INSTALL_OK, true))
             }
             ACTION_PHONE_STOP -> {
@@ -106,6 +116,7 @@ class DshService : Service() {
                     if (controller.stopProcess(expected, intent.getStringExtra(EXTRA_STOP_OWNER))) {
                         protection.detach(this)
                         running = false
+                        releaseWakeLock()
                         stopForegroundCompat()
                     }
                 }
@@ -116,10 +127,10 @@ class DshService : Service() {
                 foreground(notification)
                 running = true
                 protection.attach(this)
-                acquireWakeLock()
                 registerNetworkCallback(controller)
                 logBackgroundPolicy(controller)
                 controller.startProcess()
+                refreshWakeLock()
             }
         }
         // A newer accepted command may still be waiting for onStartCommand, including a no-op stop.
@@ -139,8 +150,7 @@ class DshService : Service() {
             runCatching { cm.unregisterNetworkCallback(callback) }
         }
         networkCallback = null
-        wakeLock?.let { if (it.isHeld) it.release() }
-        wakeLock = null
+        releaseWakeLock()
         super.onDestroy()
     }
 
@@ -198,6 +208,19 @@ class DshService : Service() {
         controller.note(line)
     }
 
+    internal fun refreshWakeLock() {
+        val controller = RuntimeController.get(this)
+        val phase = controller.phase
+        val installing = installSink != null || phase == RuntimeController.Phase.INSTALLING
+        val starting = phase == RuntimeController.Phase.STARTING
+        val turnRunning = running && phase == RuntimeController.Phase.RUNNING && protection.isTurnRunning
+        if (WakeLockPolicy.shouldHoldRuntimeWakeLock(installing, starting, turnRunning)) {
+            acquireWakeLock()
+        } else {
+            releaseWakeLock()
+        }
+    }
+
     private fun acquireWakeLock() {
         if (wakeLock?.isHeld == true) return
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -205,6 +228,11 @@ class DshService : Service() {
             setReferenceCounted(false)
             acquire()
         }
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
     }
 
     private fun stopForegroundCompat() {

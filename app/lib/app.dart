@@ -6,7 +6,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import 'companion/companion_initiative_owner.dart' show companionInitiativeProvider;
 import 'companion/companion_always_on.dart' show companionAlwaysOnOwnerProvider;
 import 'companion/companion_residency.dart' show companionResidencyProvider;
 import 'companion/companion_state.dart' show companionPhoneSessionsBridgeProvider;
@@ -17,6 +16,7 @@ import 'l10n/l10n.dart';
 import 'performance/performance_state.dart';
 import 'performance/refresh_rate.dart';
 import 'remote/remote_background.dart';
+import 'runtime/engine_hibernate.dart' show engineHibernateProvider;
 import 'state/app_info.dart';
 import 'state/appearance_state.dart';
 import 'state/locale_state.dart';
@@ -33,6 +33,24 @@ import 'ui/shell/root_gate.dart';
 import 'ui/theme/theme.dart';
 import 'ui_config/ui_config_state.dart';
 import 'usage/usage_stats.dart';
+
+/// Bounded decoded-image cache budgets for mobile RAM hygiene (24 MiB / 40 entries).
+const featherImageCacheMaxBytes = 24 * 1024 * 1024;
+const featherImageCacheMaxEntries = 40;
+
+/// Caps Flutter's [ImageCache] to bounded mobile budgets (24 MiB / 40 entries).
+///
+/// Only lowers limits that exceed the target budget so smaller explicit caps
+/// (for example in tests) are never raised.
+void applyFeatherMemoryBudgets({ImageCache? cache}) {
+  final target = cache ?? PaintingBinding.instance.imageCache;
+  if (target.maximumSizeBytes > featherImageCacheMaxBytes) {
+    target.maximumSizeBytes = featherImageCacheMaxBytes;
+  }
+  if (target.maximumSize > featherImageCacheMaxEntries) {
+    target.maximumSize = featherImageCacheMaxEntries;
+  }
+}
 
 class DshApp extends ConsumerStatefulWidget {
   const DshApp({super.key, this.home});
@@ -79,6 +97,7 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    applyFeatherMemoryBudgets();
     // Start loading the stored tile style now, so 全部功能 opens in it rather
     // than flashing the default first.
     ref.read(tileStyleProvider);
@@ -87,8 +106,8 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
     ref.read(usageStatsProvider);
     // 公测版: the star prompt counts time in front from launch, in either 界面.
     if (ref.read(starPromptGateProvider)) ref.read(starPromptProvider);
-    // 伙伴小屋: her invitation ledger is read now, so it is known before the room opens.
-    ref.read(companionInitiativeProvider);
+    // 伙伴小屋: companionInitiativeProvider restores its ledger only when
+    // attachMemory() runs on room/visit open, so defer creation until needed.
     // 刷新率: some systems cap third-party apps at 60 Hz and then show their per-app
     // switch as an in-app setting; the app answers frames to run at the fastest rate
     // while it is actually drawing (see RefreshRateService).
@@ -111,12 +130,23 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
     unawaited(ref.read(notifyChannelProvider).status());
   }
 
-  /// Decoded pet sheets nobody pins and cached avatar stills go, as Flutter's
-  /// own image cache does.
+  /// Releases non-live decoded images, unpinned pet sheets, and cached avatar
+  /// stills when the OS reports memory pressure.
   @override
   void didHaveMemoryPressure() {
+    PaintingBinding.instance.imageCache.clear();
     PetSheets.instance.trim();
     BotAvatar.clearStillCache();
+  }
+
+  /// Releases non-live decoded images and cached avatar stills when the app
+  /// moves off screen so Android can reclaim RAM promptly.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      PaintingBinding.instance.imageCache.clear();
+      BotAvatar.clearStillCache();
+    }
   }
 
   /// The system's remove-animations setting changed while the app was open: page
@@ -207,7 +237,10 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     ref.watch(companionAlwaysOnOwnerProvider);
-    if (widget.home == null) ref.watch(remoteBackgroundProvider);
+    if (widget.home == null) {
+      ref.watch(remoteBackgroundProvider);
+      ref.watch(engineHibernateProvider);
+    }
     // Only Android's native phone control knows her sessions.
     if (Platform.isAndroid) {
       ref.watch(companionPhoneSessionsBridgeProvider);

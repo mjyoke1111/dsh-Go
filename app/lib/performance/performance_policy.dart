@@ -119,16 +119,23 @@ class PerformanceDefaults {
           PerformanceMode.light => true,
         };
     final reduceMotion = !(prefs.animations ?? !light);
+    final feather = featherDefaults && prefs.mode != PerformanceMode.full;
+    final defaultEffects = !feather && !light;
     return PerformanceDefaults(
       lightweight: light,
-      blur: prefs.blur ?? !light,
+      blur: prefs.blur ?? defaultEffects,
       reduceMotion: reduceMotion,
-      fluidMotion: !reduceMotion && (prefs.fluid ?? !light),
-      petEnabled: !light,
+      fluidMotion: !reduceMotion && (prefs.fluid ?? defaultEffects),
+      petEnabled: defaultEffects,
       autoStartLocal: !light,
       recommendRemote: light || snapshot.tier == DeviceTier.low,
     );
   }
+
+  /// DSH Feather defaults to zero-blur, low-overdraw flat surfaces and pets off
+  /// across all device tiers unless the user explicitly opts in via
+  /// [PerformancePrefs] or [PerformanceMode.full].
+  static bool featherDefaults = true;
 
   final bool lightweight;
   final bool blur;
