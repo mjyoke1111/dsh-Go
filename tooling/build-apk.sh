@@ -23,6 +23,8 @@
 #                                    (package ...dsh_app.test, named DSH Go 测试, own data)
 #   --run                            preview track that installs next to DSH Go and updates
 #                                    only from its own feed (package ...dsh_app.run, named DSH Run)
+#   --dev                            fork dev build that installs next to DSH Go
+#                                    (package ...dsh_app.dev, named DSH Go Dev, own data)
 #   --no-star                        release without the star prompt
 #   --dry-run                        print what would run
 #
@@ -45,7 +47,7 @@ OUT="$APP/build/app/outputs/flutter-apk"
 usage() { sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 die() { echo "build-apk: $*" >&2; exit 1; }
 
-flavor=arm64 mode=release target='' code='' name='' dry=0 keep_daemon=0 want_beta=0 side=0 run=0 companion=1 no_companion=0 star=1
+flavor=arm64 mode=release target='' code='' name='' dry=0 keep_daemon=0 want_beta=0 side=0 run=0 dev=0 companion=1 no_companion=0 star=1
 extra=()
 while (($#)); do
   case "$1" in
@@ -62,6 +64,7 @@ while (($#)); do
     --beta) want_beta=1; shift ;;
     --side) side=1; shift ;;
     --run) run=1; shift ;;
+    --dev) dev=1; shift ;;
     --no-star) star=0; shift ;;
     --no-companion) companion=0 no_companion=1; shift ;;
     --dry-run) dry=1; shift ;;
@@ -131,10 +134,13 @@ fi
 # ahead of the extra flags, so a DSH_STAR_PROMPT among them (inline, or in a later
 # file) still wins: flutter merges files in order, then inline defines over them.
 star_on=0
-((star && !want_beta && !side && !run)) && [[ $mode == release ]] && star_on=1
+((star && !want_beta && !side && !run && !dev)) && [[ $mode == release ]] && star_on=1
 
-if ((run)) && ((side || want_beta)); then
-  die "--run cannot be combined with --side or --beta"
+if ((run)) && ((side || want_beta || dev)); then
+  die "--run cannot be combined with --side, --dev or --beta"
+fi
+if ((dev)) && ((side || want_beta)); then
+  die "--dev cannot be combined with --side or --beta"
 fi
 
 commands=()
@@ -149,20 +155,24 @@ for f in "${flavors[@]}"; do
   commands+=("$(printf '%q ' "${cmd[@]}")")
 done
 
-# Side/run builds: own package (app/android/app/build.gradle.kts).
-# --side stays on the released update feed (local testing); --run is pinned to its own feed.
-if ((run)); then
+# Side/run/dev builds: own package (app/android/app/build.gradle.kts).
+# --side stays on the released update feed (local testing); --run is pinned to its own feed;
+# --dev builds the fork side-by-side package (...dsh_app.dev, "DSH Go Dev").
+if ((dev)); then
+  export DSH_DEV_BUILD=1
+  unset DSH_SIDE_BUILD DSH_RUN_BUILD
+elif ((run)); then
   [[ $mode == release ]] || die "--run is for release builds"
   export DSH_RUN_BUILD=1
-  unset DSH_SIDE_BUILD
+  unset DSH_SIDE_BUILD DSH_DEV_BUILD
 elif ((side)); then
   [[ $mode == release ]] || die "--side is for release builds"
   export DSH_SIDE_BUILD=1
-  unset DSH_RUN_BUILD
+  unset DSH_RUN_BUILD DSH_DEV_BUILD
 else
-  unset DSH_SIDE_BUILD DSH_RUN_BUILD
+  unset DSH_SIDE_BUILD DSH_RUN_BUILD DSH_DEV_BUILD
 fi
-echo "dsh-go $name ($code, $when) · $mode · ${flavors[*]}$( ((beta)) && echo ' · beta channel')$( ((side)) && echo ' · side (dsh_app.test)')$( ((run)) && echo ' · run (dsh_app.run)')$( ((star_on)) && echo ' · star prompt')"
+echo "dsh-go $name ($code, $when) · $mode · ${flavors[*]}$( ((beta)) && echo ' · beta channel')$( ((side)) && echo ' · side (dsh_app.test)')$( ((run)) && echo ' · run (dsh_app.run)')$( ((dev)) && echo ' · dev (dsh_app.dev)')$( ((star_on)) && echo ' · star prompt')"
 if ((dry)); then
   for c in "${commands[@]}"; do echo "(cd app && ${c% })"; done
   ((keep_daemon)) || echo "(cd app/android && ./gradlew --stop)"

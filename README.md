@@ -2,6 +2,9 @@
   <b>简体中文</b> · <a href="README.en.md">English</a>
 </p>
 
+> [!NOTE]
+> **开发分支说明 / Fork Notice**：本仓库 `mjyoke1111/dsh-Go` 是基于上游 [ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go) 的 **AGPL-3.0** 个人开发实验分支，提供可与官方 DSH Go 并存安装的 Android 开发包（`DSH Go Dev`，包名 `io.github.ccch1mneyyy.dsh_app.dev`）。上游署名与素材许可边界见 [CREDITS.md](CREDITS.md)、[ASSETS.md](ASSETS.md) 与 [LICENSE](LICENSE)；分支改动记录见 [CHANGELOG.fork.md](CHANGELOG.fork.md)。
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-zh-dark.webp">

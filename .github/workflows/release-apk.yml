@@ -36,6 +36,7 @@ env:
 
 jobs:
   apk:
+    if: github.repository == 'ccch1mneyyy/dsh-Go'
     name: Build the release and debug APKs
     # The only runner carrying this label, so a release does not wait behind
     # the CI queue on the other two. It still takes CI jobs when idle.

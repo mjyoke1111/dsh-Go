@@ -34,7 +34,7 @@ concurrency:
 
 jobs:
   phone-protocol:
-    if: ${{ !inputs.regression_only }}
+    if: github.repository == 'ccch1mneyyy/dsh-Go' && !inputs.regression_only
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -48,7 +48,7 @@ jobs:
           python3 -B tooling/ios/test-channel-contract.py -v
 
   compile:
-    if: ${{ !inputs.regression_only }}
+    if: github.repository == 'ccch1mneyyy/dsh-Go' && !inputs.regression_only
     runs-on: macos-26
     timeout-minutes: 90
     env:
@@ -114,6 +114,7 @@ jobs:
         run: bash ../tooling/ios/build.sh --release --no-codesign
 
   engine:
+    if: github.repository == 'ccch1mneyyy/dsh-Go'
     runs-on: macos-26
     timeout-minutes: 120
     defaults:

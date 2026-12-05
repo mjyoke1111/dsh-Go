@@ -1,0 +1,359 @@
+# Builds a side-by-side installable Android arm64-v8a dev APK (`DSH Go Dev`,
+# package `io.github.ccch1mneyyy.dsh_app.dev`) on standard GitHub-hosted
+# `ubuntu-24.04` runners and optionally publishes it to a GitHub Pre-release.
+name: Fork Android Dev APK
+
+on:
+  push:
+    tags:
+      - 'v*-dev.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version name without leading v (default: <pubspec>-dev.<short-sha>)'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: 'Publish APK + SHA256SUMS.txt to a GitHub Pre-release'
+        required: false
+        default: true
+        type: boolean
+      run_analyze:
+        description: 'Run flutter analyze before building the APK'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-android-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FLUTTER_VERSION: 3.47.7
+  NODE_VERSION: 24.22.1
+  GRADLE_VERSION: 9.3.1
+  DSH_MAVEN_MIRRORS: 0
+  TZ: Asia/Shanghai
+
+jobs:
+  build-apk:
+    if: github.repository != 'ccch1mneyyy/dsh-Go'
+    name: Build side-by-side arm64 Dev APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve dev version and release tag
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+            version="${tag#v}"
+          elif [ -n "$INPUT_VERSION" ]; then
+            version="${INPUT_VERSION#v}"
+            tag="v$version"
+          else
+            base=$(sed -n 's/^version:[[:space:]]*\([^+[:space:]]*\).*/\1/p' app/pubspec.yaml)
+            short_sha="${GITHUB_SHA:0:7}"
+            version="${base}-dev.${short_sha}"
+            tag="v$version"
+          fi
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version name: $version" >&2
+            exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "apk_name=dsh-go-dev-${version}-arm64.apk"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved version=$version tag=$tag"
+
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Ensure pinned Android NDK and SDK licenses
+        run: |
+          set -euo pipefail
+          ndk_version=$(python3 -c 'import json; print(json.load(open("runtime/tawcroot/source.json"))["ndkVersion"])')
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          set +o pipefail
+          yes | "$sdkmanager" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+          if [ ! -d "$ANDROID_HOME/ndk/$ndk_version" ]; then
+            "$sdkmanager" --install "ndk;$ndk_version"
+          fi
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk_version" >> "$GITHUB_ENV"
+          echo "Using NDK $ndk_version at $ANDROID_HOME/ndk/$ndk_version"
+
+      - name: Restore cached tawcroot archive
+        id: tawcroot-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/.cache/tawcroot
+          key: fork-tawcroot-archive-v1-${{ hashFiles('runtime/tawcroot/source.json') }}
+
+      - name: Restore prebuilt arm64 runtime bundle
+        id: runtime-out
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/out/arm64-v8a
+          key: fork-runtime-out-arm64-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**', 'runtime/patches/**', 'runtime/bridge/**', 'runtime/boot/**', 'runtime/session-deletion/**', 'runtime/lib/**', 'runtime/media/**') }}
+
+      - name: Restore runtime download cache
+        id: runtime-dl-cache
+        if: steps.runtime-out.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/.cache
+          key: runtime-downloads-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**') }}
+          restore-keys: runtime-downloads-v1-
+
+      - name: Build arm64 runtime
+        if: steps.runtime-out.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          bash runtime/build-runtime.sh arm64-v8a
+          rm -rf runtime/out/arm64-v8a/debug
+
+      - name: Save runtime download cache
+        if: steps.runtime-out.outputs.cache-hit != 'true' && steps.runtime-dl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/.cache
+          key: ${{ steps.runtime-dl-cache.outputs.cache-primary-key }}
+
+      - name: Save prebuilt arm64 runtime bundle
+        if: steps.runtime-out.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/out/arm64-v8a
+          key: ${{ steps.runtime-out.outputs.cache-primary-key }}
+
+      - name: Verify arm64 runtime bundle
+        run: python3 -I tooling/check_runtime_bundle.py arm64
+
+      - name: Prepare Flutter dependencies and Gradle wrapper
+        working-directory: app
+        run: |
+          set -euo pipefail
+          flutter pub get --enforce-lockfile
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
+          (cd android && gradle wrapper --gradle-version "$GRADLE_VERSION" --distribution-type bin)
+
+      - name: Run Flutter analyze
+        if: github.event_name != 'workflow_dispatch' || inputs.run_analyze
+        working-directory: app
+        run: flutter analyze --no-pub
+
+      - name: Configure APK signing (fork secret or ephemeral dev keystore)
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            store="$RUNNER_TEMP/fork-release.jks"
+            umask 077
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$store"
+            cat > app/android/key.properties <<EOF
+          storeFile=$store
+          storePassword=$STORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+            umask 022
+            echo "mode=repository-secret" >> "$GITHUB_OUTPUT"
+            echo "Signing with configured repository keystore secret (alias: $KEY_ALIAS)"
+          else
+            store="$RUNNER_TEMP/fork-dev.jks"
+            umask 077
+            keytool -genkeypair -noprompt \
+              -keystore "$store" \
+              -storetype PKCS12 \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -alias dsh-go-dev \
+              -storepass android \
+              -keypass android \
+              -dname "CN=DSH Go Dev, OU=Fork, O=mjyoke1111, L=Dev, S=Dev, C=US"
+            cat > app/android/key.properties <<EOF
+          storeFile=$store
+          storePassword=android
+          keyAlias=dsh-go-dev
+          keyPassword=android
+          EOF
+            umask 022
+            echo "mode=ephemeral-dev-keystore" >> "$GITHUB_OUTPUT"
+            echo "Signing with generated ephemeral dev keystore (configure ANDROID_KEYSTORE_* secrets for persistent in-place upgrades)"
+          fi
+
+      - name: Build side-by-side arm64 Dev APK
+        env:
+          VERSION_NAME: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash tooling/build-apk.sh \
+            --dev \
+            --no-companion \
+            --no-star \
+            --flavor arm64 \
+            --build-name "$VERSION_NAME" \
+            -- \
+            --dart-define=DSH_UPDATE_MIRROR= \
+            --dart-define=DSH_UPDATE_FEED= \
+            --dart-define=DSH_UPDATE_MIRRORS=
+
+      - name: Save cached tawcroot archive
+        if: steps.tawcroot-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/.cache/tawcroot
+          key: ${{ steps.tawcroot-cache.outputs.cache-primary-key }}
+
+      - name: Verify side-by-side package metadata and checksums
+        id: assets
+        env:
+          VERSION_NAME: ${{ steps.meta.outputs.version }}
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/fork-apk-out"
+          mkdir -p "$out"
+          src="app/build/app/outputs/flutter-apk/app-arm64-release.apk"
+          cp "$src" "$out/$APK_NAME"
+
+          aapt2=$(ls -1d "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$aapt2" ]; then
+            badging=$("$aapt2" dump badging "$out/$APK_NAME")
+            echo "$badging" | grep -E "^(package:|application-label:|native-code:)"
+            echo "$badging" | grep -Fq "package: name='io.github.ccch1mneyyy.dsh_app.dev'"
+            echo "$badging" | grep -Fq "application-label:'DSH Go Dev'"
+            echo "$badging" | grep -Fq "versionName='$VERSION_NAME'"
+          else
+            echo "aapt2 not found; skipping badging assertions" >&2
+          fi
+
+          (cd "$out" && sha256sum "$APK_NAME" > SHA256SUMS.txt)
+          cat "$out/SHA256SUMS.txt"
+          size_mb=$(awk -v b="$(stat -c%s "$out/$APK_NAME")" 'BEGIN { printf "%.1f", b / 1048576 }')
+          {
+            echo "dir=$out"
+            echo "apk_path=$out/$APK_NAME"
+            echo "sums_path=$out/SHA256SUMS.txt"
+            echo "sha256=$(awk '{print $1}' "$out/SHA256SUMS.txt")"
+            echo "size_mb=$size_mb"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Clean up temporary signing files
+        if: always()
+        run: rm -f "$RUNNER_TEMP/fork-release.jks" "$RUNNER_TEMP/fork-dev.jks" app/android/key.properties
+
+      - name: Upload APK and checksums as workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-go-dev-${{ steps.meta.outputs.version }}-arm64
+          path: |
+            ${{ steps.assets.outputs.apk_path }}
+            ${{ steps.assets.outputs.sums_path }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Pre-release
+        if: github.ref_type == 'tag' || inputs.publish_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION_NAME: ${{ steps.meta.outputs.version }}
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+          APK_PATH: ${{ steps.assets.outputs.apk_path }}
+          SUMS_PATH: ${{ steps.assets.outputs.sums_path }}
+          APK_SHA256: ${{ steps.assets.outputs.sha256 }}
+          APK_SIZE_MB: ${{ steps.assets.outputs.size_mb }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          ## DSH Go Dev \`$VERSION_NAME\` (Side-by-Side Android \`arm64-v8a\`)
+
+          Development fork build from \`$GITHUB_REPOSITORY\` at commit \`${GITHUB_SHA:0:7}\`.
+
+          - **Package ID**: \`io.github.ccch1mneyyy.dsh_app.dev\` (installs side-by-side alongside official \`io.github.ccch1mneyyy.dsh_app\` without overwriting chats or data)
+          - **App Label**: \`DSH Go Dev\` (teal launcher icon)
+          - **ABI**: \`arm64-v8a\` (\`${APK_SIZE_MB} MB\`)
+          - **Signing**: \`$SIGNING_MODE\`
+          - **SHA-256**: \`$APK_SHA256\`
+
+          > Built under **AGPL-3.0** with full upstream attribution to [ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go). See [CREDITS.md](https://github.com/$GITHUB_REPOSITORY/blob/main/CREDITS.md) and [CHANGELOG.fork.md](https://github.com/$GITHUB_REPOSITORY/blob/main/CHANGELOG.fork.md).
+          EOF
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" "$SUMS_PATH" \
+              --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" \
+              --title "DSH Go Dev $VERSION_NAME" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              --prerelease \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "$APK_PATH" "$SUMS_PATH" \
+              --prerelease \
+              --target "$GITHUB_SHA" \
+              --title "DSH Go Dev $VERSION_NAME" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              --repo "$GITHUB_REPOSITORY"
+          fi
+
+      - name: Write job summary
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION_NAME: ${{ steps.meta.outputs.version }}
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+          APK_SHA256: ${{ steps.assets.outputs.sha256 }}
+          APK_SIZE_MB: ${{ steps.assets.outputs.size_mb }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          PUBLISHED: ${{ github.ref_type == 'tag' || inputs.publish_release }}
+        run: |
+          {
+            echo "### DSH Go Dev Build Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Version | \`$VERSION_NAME\` |"
+            echo "| Package ID | \`io.github.ccch1mneyyy.dsh_app.dev\` |"
+            echo "| App Label | \`DSH Go Dev\` |"
+            echo "| Artifact | \`$APK_NAME\` (${APK_SIZE_MB} MB) |"
+            echo "| Signing | \`$SIGNING_MODE\` |"
+            echo "| SHA-256 | \`$APK_SHA256\` |"
+            if [ "$PUBLISHED" = "true" ]; then
+              echo "| Release | https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

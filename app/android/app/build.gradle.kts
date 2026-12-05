@@ -22,22 +22,27 @@ val hasWholeReleaseKey = listOf("storeFile", "keyAlias").all { !keyProps.getProp
 // Side-by-side builds:
 // - `--side` (DSH_SIDE_BUILD=1): local dev/test build (.test, "DSH Go 测试").
 // - `--run`  (DSH_RUN_BUILD=1): public preview track (.run, "DSH Run", own icon tint & update feed).
-// Both install next to the released app with the same signing key.
+// - `--dev`  (DSH_DEV_BUILD=1): fork side-by-side dev build (.dev, "DSH Go Dev", teal icon tint).
+// All install next to the released app with their own data directory.
 val sideBuild = providers.environmentVariable("DSH_SIDE_BUILD").orNull == "1"
 val runBuild = providers.environmentVariable("DSH_RUN_BUILD").orNull == "1"
-check(!(sideBuild && runBuild)) { "DSH_SIDE_BUILD and DSH_RUN_BUILD cannot both be 1" }
+val devBuild = providers.environmentVariable("DSH_DEV_BUILD").orNull == "1"
+check(listOf(sideBuild, runBuild, devBuild).count { it } <= 1) {
+    "Only one of DSH_SIDE_BUILD, DSH_RUN_BUILD, DSH_DEV_BUILD may be 1"
+}
 val variantSuffix = when {
+    devBuild -> ".dev"
     runBuild -> ".run"
     sideBuild -> ".test"
     else -> ""
 }
-// Static shortcuts name their target package literally; side/run release
-// resources get a copy naming their own, and run builds also get a distinct
-// warm amber adaptive-icon background (registered further down).
+// Static shortcuts name their target package literally; side/run/dev
+// resources get a copy naming their own, and run/dev builds also get a distinct
+// adaptive-icon background (registered further down).
 abstract class VariantResources : DefaultTask() {
     @get:InputFile abstract val sourceShortcuts: RegularFileProperty
     @get:Input abstract val suffix: Property<String>
-    @get:Input abstract val generateRunIconBackground: Property<Boolean>
+    @get:Input abstract val iconBackgroundKind: Property<String>
     @get:OutputDirectory abstract val outputDir: DirectoryProperty
 
     @TaskAction
@@ -50,35 +55,67 @@ abstract class VariantResources : DefaultTask() {
         xmlDir.mkdirs()
         xmlDir.resolve("shortcuts.xml").writeText(
             text.replace(main, "android:targetPackage=\"io.github.ccch1mneyyy.dsh_app${suffix.get()}\""))
-        if (generateRunIconBackground.get()) {
-            val drawableDir = root.resolve("drawable")
-            drawableDir.mkdirs()
-            drawableDir.resolve("ic_launcher_background.xml").writeText(
-                """
-                <?xml version="1.0" encoding="utf-8"?>
-                <!-- DSH Run adaptive launcher background: warm amber-coral gradient to distinguish from DSH Go's blue. -->
-                <vector xmlns:android="http://schemas.android.com/apk/res/android"
-                    xmlns:aapt="http://schemas.android.com/aapt"
-                    android:width="108dp"
-                    android:height="108dp"
-                    android:viewportWidth="108"
-                    android:viewportHeight="108">
-                    <path android:pathData="M0,0h108v108h-108z">
-                        <aapt:attr name="android:fillColor">
-                            <gradient
-                                android:type="linear"
-                                android:startX="7.57"
-                                android:startY="-5.87"
-                                android:endX="100.43"
-                                android:endY="113.87">
-                                <item android:offset="0" android:color="#FFF5A26B" />
-                                <item android:offset="1" android:color="#FFD94E28" />
-                            </gradient>
-                        </aapt:attr>
-                    </path>
-                </vector>
-                """.trimIndent() + "\n"
-            )
+        when (iconBackgroundKind.get()) {
+            "run" -> {
+                val drawableDir = root.resolve("drawable")
+                drawableDir.mkdirs()
+                drawableDir.resolve("ic_launcher_background.xml").writeText(
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <!-- DSH Run adaptive launcher background: warm amber-coral gradient to distinguish from DSH Go's blue. -->
+                    <vector xmlns:android="http://schemas.android.com/apk/res/android"
+                        xmlns:aapt="http://schemas.android.com/aapt"
+                        android:width="108dp"
+                        android:height="108dp"
+                        android:viewportWidth="108"
+                        android:viewportHeight="108">
+                        <path android:pathData="M0,0h108v108h-108z">
+                            <aapt:attr name="android:fillColor">
+                                <gradient
+                                    android:type="linear"
+                                    android:startX="7.57"
+                                    android:startY="-5.87"
+                                    android:endX="100.43"
+                                    android:endY="113.87">
+                                    <item android:offset="0" android:color="#FFF5A26B" />
+                                    <item android:offset="1" android:color="#FFD94E28" />
+                                </gradient>
+                            </aapt:attr>
+                        </path>
+                    </vector>
+                    """.trimIndent() + "\n"
+                )
+            }
+            "dev" -> {
+                val drawableDir = root.resolve("drawable")
+                drawableDir.mkdirs()
+                drawableDir.resolve("ic_launcher_background.xml").writeText(
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <!-- DSH Go Dev adaptive launcher background: teal-emerald gradient to distinguish from DSH Go's blue and DSH Run's amber. -->
+                    <vector xmlns:android="http://schemas.android.com/apk/res/android"
+                        xmlns:aapt="http://schemas.android.com/aapt"
+                        android:width="108dp"
+                        android:height="108dp"
+                        android:viewportWidth="108"
+                        android:viewportHeight="108">
+                        <path android:pathData="M0,0h108v108h-108z">
+                            <aapt:attr name="android:fillColor">
+                                <gradient
+                                    android:type="linear"
+                                    android:startX="7.57"
+                                    android:startY="-5.87"
+                                    android:endX="100.43"
+                                    android:endY="113.87">
+                                    <item android:offset="0" android:color="#FF38B2AC" />
+                                    <item android:offset="1" android:color="#FF0F766E" />
+                                </gradient>
+                            </aapt:attr>
+                        </path>
+                    </vector>
+                    """.trimIndent() + "\n"
+                )
+            }
         }
     }
 }
@@ -120,6 +157,7 @@ android {
         applicationId = "io.github.ccch1mneyyy.dsh_app"
         if (variantSuffix.isNotEmpty()) applicationIdSuffix = variantSuffix
         manifestPlaceholders["appLabel"] = when {
+            devBuild -> "DSH Go Dev"
             runBuild -> "DSH Run"
             sideBuild -> "DSH Go 测试"
             else -> "DSH Go"
@@ -268,12 +306,25 @@ if (variantSuffix.isNotEmpty()) {
     val variantResources = tasks.register<VariantResources>("variantResources") {
         sourceShortcuts.set(file("src/main/res/xml/shortcuts.xml"))
         suffix.set(variantSuffix)
-        generateRunIconBackground.set(runBuild)
-        outputDir.set(layout.buildDirectory.dir(if (runBuild) "generated/run-res" else "generated/side-res"))
+        iconBackgroundKind.set(when {
+            devBuild -> "dev"
+            runBuild -> "run"
+            else -> ""
+        })
+        outputDir.set(layout.buildDirectory.dir(when {
+            devBuild -> "generated/dev-res"
+            runBuild -> "generated/run-res"
+            else -> "generated/side-res"
+        }))
     }
-    // Generated resources sit above main's; only release builds may be side/run builds.
+    // Generated resources sit above main's; side/run apply to release, dev applies to release and debug.
     androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
         variant.sources.res?.addGeneratedSourceDirectory(variantResources, VariantResources::outputDir)
+    }
+    if (devBuild) {
+        androidComponents.onVariants(androidComponents.selector().withBuildType("debug")) { variant ->
+            variant.sources.res?.addGeneratedSourceDirectory(variantResources, VariantResources::outputDir)
+        }
     }
 }
 

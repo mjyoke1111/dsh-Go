@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   tour:
+    if: github.repository == 'ccch1mneyyy/dsh-Go'
     runs-on: macos-26
     timeout-minutes: 45
     env:

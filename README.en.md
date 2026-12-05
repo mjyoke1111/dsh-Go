@@ -2,6 +2,9 @@
   <a href="README.md">简体中文</a> · <b>English</b>
 </p>
 
+> [!NOTE]
+> **Fork Notice**: This repository (`mjyoke1111/dsh-Go`) is an independent **AGPL-3.0** development playground forked from [ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go). It builds side-by-side installable Android dev APKs (`DSH Go Dev`, package `io.github.ccch1mneyyy.dsh_app.dev`) on GitHub Actions without replacing official DSH Go. See [CREDITS.md](CREDITS.md), [ASSETS.md](ASSETS.md), [LICENSE](LICENSE), and [CHANGELOG.fork.md](CHANGELOG.fork.md).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-en-dark.webp">
