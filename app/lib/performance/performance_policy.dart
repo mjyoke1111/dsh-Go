@@ -135,7 +135,10 @@ class PerformanceDefaults {
   /// DSH Feather defaults to zero-blur, low-overdraw flat surfaces and pets off
   /// across all device tiers unless the user explicitly opts in via
   /// [PerformancePrefs] or [PerformanceMode.full].
-  static bool featherDefaults = true;
+  ///
+  /// Enabled at app startup in `main.dart` so headless unit and golden tests
+  /// retain upstream defaults unless they opt in explicitly.
+  static bool featherDefaults = false;
 
   final bool lightweight;
   final bool blur;

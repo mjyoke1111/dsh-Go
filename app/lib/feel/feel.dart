@@ -164,9 +164,9 @@ abstract final class Feel {
   static const breakGap = Duration(milliseconds: 45);
 
   /// Whether first-use calls lazily run [load] when startup skipped it.
-  /// Tests set this to `false` in `applyTestDefaults` so mock channels and
-  /// `SharedPreferences` stay explicit and deterministic.
-  static bool lazyLoad = true;
+  /// Enabled at app startup in `main.dart` so tests keep mock channels and
+  /// `SharedPreferences` explicit unless they opt in.
+  static bool lazyLoad = false;
 
   static final _prefs = ValueNotifier(const FeelPrefs());
 

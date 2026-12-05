@@ -7,8 +7,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'app.dart';
 import 'dev/frame_probe.dart';
 import 'diagnostics/app_error_log.dart';
+import 'feel/feel.dart';
 import 'launch/launch_state.dart';
 import 'links/page_links.dart' show registerPageLink, tavernPageLink;
+import 'performance/performance_policy.dart';
 import 'runtime/local_paths.dart';
 import 'state/locale_state.dart';
 import 'ui/common/third_party_licenses.dart';
@@ -19,6 +21,9 @@ import 'ui/theme/theme.dart';
 Future<void> main() => runWithFrameProbe(_startApp);
 
 Future<void> _startApp() async {
+  // Enable DSH Feather mobile efficiency defaults before startup work or widget builds.
+  PerformanceDefaults.featherDefaults = true;
+  Feel.lazyLoad = true;
   if (!frameProbeEnabled) SteadyFrameBinding();
   WidgetsFlutterBinding.ensureInitialized();
   appErrorCapture.install();

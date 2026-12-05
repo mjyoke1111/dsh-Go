@@ -14,8 +14,6 @@ import '../state/android_features.dart' show operatingSystemProvider;
 import '../state/connection_state.dart' show localConnectionProvider;
 import '../state/hosts_state.dart' show activeHostProvider;
 import '../state/notify_state.dart' show appForegroundProvider;
-import '../state/sessions_state.dart' show currentSessionProvider;
-import '../ui/chat/run_info.dart' show runActivityProvider;
 import 'continued_run.dart' show localTurnRunningProvider;
 import 'runtime_bridge.dart' show RuntimePhase;
 import 'runtime_state.dart' show localRuntimeProvider;
@@ -104,9 +102,9 @@ class EngineHibernateController {
     bool Function()? isHostLocal,
     bool Function()? isAppForeground,
     bool Function()? hasActiveWork,
-  }) : _stopEngine = stopEngine,
-       _startEngine = startEngine,
-       _createTimer = createTimer,
+  }) : _stop = stopEngine,
+       _start = startEngine,
+       _timerFactory = createTimer,
        _readEngineRunning = isEngineRunning,
        _readEngineStopped = isEngineStopped,
        _readHostIsLocal = isHostLocal,
@@ -114,9 +112,9 @@ class EngineHibernateController {
        _readHasActiveWork = hasActiveWork;
 
   final EngineHibernateConfig config;
-  final Future<void> Function() _stopEngine;
-  final Future<void> Function() _startEngine;
-  final HibernateTimerFactory _createTimer;
+  final Future<void> Function() _stop;
+  final Future<void> Function() _start;
+  final HibernateTimerFactory _timerFactory;
   final bool Function()? _readEngineRunning;
   final bool Function()? _readEngineStopped;
   final bool Function()? _readHostIsLocal;
@@ -237,7 +235,7 @@ class EngineHibernateController {
     _sawStopAfterHibernate = false;
     _starting = true;
     try {
-      await _startEngine();
+      await _start();
       return true;
     } catch (_) {
       // Native start refused or unavailable; keep hibernated cleared so we do
@@ -266,7 +264,7 @@ class EngineHibernateController {
     if ((_timer?.isActive ?? false) && _pendingReason == reason) return;
     _cancelTimer();
     _pendingReason = reason;
-    _timer = _createTimer(delay, () => _onTimerFired(reason));
+    _timer = _timerFactory(delay, () => _onTimerFired(reason));
   }
 
   void _cancelTimer() {
@@ -306,7 +304,7 @@ class EngineHibernateController {
     _sawStopAfterHibernate = false;
     _lastHibernateReason = reason;
     try {
-      await _stopEngine();
+      await _stop();
       if (!_disposed && !_currentEngineRunning()) {
         _sawStopAfterHibernate = true;
       }
@@ -435,12 +433,8 @@ final localEngineHasActiveWorkProvider = Provider<bool>((ref) {
 
   if (ref.watch(_localMuxActiveWorkProvider)) return true;
 
-  if (ref.watch(activeHostProvider.select((host) => host.isLocal))) {
-    final open = ref.watch(currentSessionProvider);
-    if (open != null && ref.watch(runActivityProvider(open).select((activity) => activity != null))) {
-      return true;
-    }
-    if (ref.watch(localTurnRunningProvider)) return true;
+  if (ref.watch(activeHostProvider.select((host) => host.isLocal)) && ref.watch(localTurnRunningProvider)) {
+    return true;
   }
 
   return false;

@@ -22,7 +22,7 @@ This file records modifications made in the `mjyoke1111/dsh-Go` development fork
 
 ### Changed
 - **Feather GPU & Startup Defaults** (`app/lib/performance/performance_policy.dart`, `app/lib/ui/theme/glass.dart`, `app/lib/main.dart`, `app/lib/feel/feel.dart`):
-  - Added `PerformanceDefaults.featherDefaults = true` (reset to `false` in `app/test/support/test_defaults.dart` so upstream golden tests remain unaffected): defaults `blur: false`, `fluidMotion: false`, and `petEnabled: false` in `PerformanceMode.auto`, and skips `_GlassShadowPainter` even-odd path clipping when blur is off while keeping crisp `_GlassEdgePainter` hairlines.
+  - Added `PerformanceDefaults.featherDefaults` (enabled at app startup in `app/lib/main.dart` so upstream tests and replay fixtures remain untouched): defaults `blur: false`, `fluidMotion: false`, and `petEnabled: false` in `PerformanceMode.auto`, and skips `_GlassShadowPainter` even-odd path clipping when blur is off while keeping crisp `_GlassEdgePainter` hairlines.
   - Deferred cold-start `Feel.load()` (lazy-loaded on first use via `Feel.lazyLoad = true`), removed eager `DistortionWave.precache()` and `MetalShader.load()` from `main.dart`, and removed eager `companionInitiativeProvider` warm-up from `app.dart`.
 - **Bounded Mobile RAM & Adaptive Streaming Coalescing** (`app/lib/app.dart`, `app/lib/ui/web/web_view_page.dart`, `app/lib/state/chat_state.dart`):
   - Capped Flutter's decoded `ImageCache` to `24 MiB / 40 entries` (`applyFeatherMemoryBudgets`), cleared `imageCache` on `didHaveMemoryPressure()`, and cleared `imageCache` + `BotAvatar` still cache on `paused`/`hidden` lifecycle transitions.
