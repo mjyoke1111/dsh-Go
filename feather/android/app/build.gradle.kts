@@ -19,9 +19,9 @@ fun resolveKeystoreFile(raw: String?): File? {
     return if (f.isAbsolute) f else rootProject.file(trimmed)
 }
 
-val hasWholeReleaseKey = listOf("storeFile", "keyAlias").all { !keyProps.getProperty(it).isNullOrBlank() } &&
-    listOf("storePassword", "keyPassword").all { !keyProps.getProperty(it).isNullOrEmpty() } &&
-    (resolveKeystoreFile(keyProps.getProperty("storeFile"))?.exists() == true)
+val hasWholeReleaseKey = listOf("storeFile", "storePassword", "keyAlias", "keyPassword").all {
+    !keyProps.getProperty(it).isNullOrBlank()
+} && (resolveKeystoreFile(keyProps.getProperty("storeFile"))?.exists() == true)
 
 fun buildMinuteVersionCode(): Int {
     val t = OffsetDateTime.now(ZoneOffset.ofHours(8))
@@ -59,16 +59,31 @@ android {
         }
     }
 
+    androidResources {
+        localeFilters += listOf("en", "zh")
+    }
+
     packaging {
         jniLibs {
             // Extract lib*.so helpers into nativeLibraryDir so PRoot / Tawcroot can execute them.
             useLegacyPackaging = true
+            excludes += "**/libsqlite3*.so"
             keepDebugSymbols += listOf(
                 "**/libproot.so",
                 "**/libproot-loader.so",
                 "**/libtalloc.so",
                 "**/libandroid-shmem.so",
                 "**/libtawcroot.so",
+            )
+        }
+        resources {
+            excludes += listOf(
+                "META-INF/*.kotlin_module",
+                "META-INF/*.version",
+                "META-INF/{AL2.0,LGPL2.1}",
+                "META-INF/proguard/**",
+                "DebugProbesKt.bin",
+                "kotlin/**",
             )
         }
     }
@@ -79,13 +94,13 @@ android {
     }
 
     signingConfigs {
-        if (!keyProps.isEmpty) {
+        if (hasWholeReleaseKey) {
             create("release") {
                 storeFile = resolveKeystoreFile(keyProps.getProperty("storeFile"))
                 storePassword = keyProps.getProperty("storePassword")
                 keyAlias = keyProps.getProperty("keyAlias")
                 keyPassword = keyProps.getProperty("keyPassword")
-                enableV1Signing = true
+                enableV1Signing = false
                 enableV2Signing = true
                 enableV3Signing = true
             }
@@ -99,7 +114,7 @@ android {
             }
         }
         release {
-            signingConfig = signingConfigs.getByName(if (keyProps.isEmpty) "debug" else "release")
+            signingConfig = signingConfigs.getByName(if (hasWholeReleaseKey) "release" else "debug")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

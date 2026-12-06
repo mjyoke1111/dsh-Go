@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -15,24 +17,150 @@ abstract interface class FeatherRuntimeBridge {
   Future<RuntimeStatus> uninstall();
 }
 
+const EventChannel _kDefaultRuntimeEventChannel = EventChannel(kFeatherRuntimeEventChannel);
+Stream<Object?>? _sharedDefaultRuntimeEvents;
+
+/// Shared raw broadcast stream for [kFeatherRuntimeEventChannel] so both
+/// [MethodChannelRuntimeBridge] and [FeatherNetworkMonitor] multiplex over a
+/// single native `EventChannel` handler without overwriting each other's
+/// `BinaryMessenger` listener or triggering `FlutterError` on missing plugins.
+Stream<Object?> _sharedDefaultRuntimeEventStream() {
+  final existing = _sharedDefaultRuntimeEvents;
+  if (existing != null) return existing;
+  late final Stream<Object?> stream;
+  stream = _openSafeEventStream(
+    _kDefaultRuntimeEventChannel,
+    onClosed: () {
+      if (identical(_sharedDefaultRuntimeEvents, stream)) {
+        _sharedDefaultRuntimeEvents = null;
+      }
+    },
+  );
+  _sharedDefaultRuntimeEvents = stream;
+  return stream;
+}
+
+Stream<Object?> _openSafeEventStream(
+  EventChannel channel, {
+  void Function()? onClosed,
+}) {
+  // Custom fake EventChannel subclasses in tests override receiveBroadcastStream().
+  if (channel.runtimeType != EventChannel) {
+    return channel.receiveBroadcastStream().handleError(
+      (Object _, StackTrace _) {},
+      test: (error) => error is MissingPluginException || error is PlatformException,
+    );
+  }
+
+  var listenerGen = 0;
+  Future<void> pendingOp = Future<void>.value();
+
+  late final StreamController<Object?> controller;
+  controller = StreamController<Object?>.broadcast(
+    onListen: () {
+      final gen = ++listenerGen;
+      try {
+        final messenger = channel.binaryMessenger;
+        final methodChannel = MethodChannel(channel.name, channel.codec, messenger);
+        messenger.setMessageHandler(channel.name, (reply) async {
+          if (gen != listenerGen) return null;
+          if (reply == null) {
+            listenerGen++;
+            messenger.setMessageHandler(channel.name, null);
+            onClosed?.call();
+            if (!controller.isClosed) {
+              await controller.close();
+            }
+          } else {
+            try {
+              if (!controller.isClosed) {
+                controller.add(channel.codec.decodeEnvelope(reply));
+              }
+            } on PlatformException catch (error) {
+              if (!controller.isClosed) {
+                controller.addError(error);
+              }
+            }
+          }
+          return null;
+        });
+        pendingOp = pendingOp.then((_) async {
+          if (gen != listenerGen || controller.isClosed) return;
+          try {
+            await methodChannel.invokeMethod<void>('listen');
+          } on MissingPluginException {
+            if (gen == listenerGen) {
+              messenger.setMessageHandler(channel.name, null);
+            }
+          } on PlatformException {
+            if (gen == listenerGen) {
+              messenger.setMessageHandler(channel.name, null);
+            }
+          } on Object {
+            if (gen == listenerGen) {
+              messenger.setMessageHandler(channel.name, null);
+            }
+          }
+        });
+      } on Object {
+        // Ignore non-Android / uninitialized binding environments.
+      }
+    },
+    onCancel: () {
+      final gen = ++listenerGen;
+      if (controller.isClosed) return;
+      try {
+        final messenger = channel.binaryMessenger;
+        final methodChannel = MethodChannel(channel.name, channel.codec, messenger);
+        messenger.setMessageHandler(channel.name, null);
+        pendingOp = pendingOp.then((_) async {
+          // Never let a delayed cancel tear down a newly attached native sink.
+          if (gen != listenerGen || controller.hasListener || controller.isClosed) return;
+          try {
+            await methodChannel.invokeMethod<void>('cancel');
+          } on MissingPluginException {
+            // Ignore when no native plugin is attached (unit tests / non-Android).
+          } on PlatformException {
+            // Best-effort cancel.
+          } on Object {
+            // Ignore cleanup errors.
+          }
+        });
+      } on Object {
+        // Ignore cleanup errors.
+      }
+    },
+  );
+  return controller.stream;
+}
+
 /// MethodChannel / EventChannel implementation backed by `FeatherRuntimePlugin.kt`.
 class MethodChannelRuntimeBridge implements FeatherRuntimeBridge {
   MethodChannelRuntimeBridge({
     MethodChannel? methodChannel,
-    EventChannel? eventChannel,
-  }) : _methodChannel = methodChannel ?? const MethodChannel(kFeatherRuntimeMethodChannel),
-       _eventChannel = eventChannel ?? const EventChannel(kFeatherRuntimeEventChannel);
+    this._eventChannel,
+  }) : _methodChannel = methodChannel ?? const MethodChannel(kFeatherRuntimeMethodChannel);
 
   final MethodChannel _methodChannel;
-  final EventChannel _eventChannel;
+  final EventChannel? _eventChannel;
+  Stream<Object?>? _statusRawSource;
   Stream<RuntimeStatus>? _statusStream;
 
   @override
-  Stream<RuntimeStatus> get statusStream => _statusStream ??= _createStatusStream();
+  Stream<RuntimeStatus> get statusStream {
+    if (_eventChannel == null) {
+      final shared = _sharedDefaultRuntimeEventStream();
+      if (!identical(_statusRawSource, shared) || _statusStream == null) {
+        _statusRawSource = shared;
+        _statusStream = _wrapStatusStream(shared);
+      }
+      return _statusStream!;
+    }
+    return _statusStream ??= _wrapStatusStream(_openSafeEventStream(_eventChannel));
+  }
 
-  Stream<RuntimeStatus> _createStatusStream() {
-    return _eventChannel
-        .receiveBroadcastStream()
+  Stream<RuntimeStatus> _wrapStatusStream(Stream<Object?> rawStream) {
+    return rawStream
         .map(_tryParseStatusEvent)
         .where((status) => status != null)
         .cast<RuntimeStatus>()
@@ -44,6 +172,7 @@ class MethodChannelRuntimeBridge implements FeatherRuntimeBridge {
 
   static RuntimeStatus? _tryParseStatusEvent(Object? raw) {
     if (raw is! Map<Object?, Object?>) return null;
+    if (raw['type'] == kFeatherEventTypeNetworkChanged) return null;
     if (raw.containsKey('phase')) {
       return RuntimeStatus.fromMap(raw);
     }
@@ -144,4 +273,138 @@ class MethodChannelRuntimeBridge implements FeatherRuntimeBridge {
   }
 }
 
+/// Hardware-backed secret encryption helper backed by Android Keystore via
+/// `MethodChannel(kFeatherRuntimeMethodChannel)` (`encryptSecret` / `decryptSecret`).
+///
+/// Transparently falls back to plaintext when the native plugin is unavailable
+/// (unit tests and non-Android hosts).
+class FeatherSecureStorage {
+  const FeatherSecureStorage({
+    MethodChannel? methodChannel,
+  }) : _methodChannel = methodChannel ?? const MethodChannel(kFeatherRuntimeMethodChannel);
+
+  /// Prefix marking persisted values encrypted by [encryptSecret].
+  static const String encryptedPrefix = 'enc:v1:';
+
+  final MethodChannel _methodChannel;
+
+  static bool isEncrypted(String? value) => value != null && value.startsWith(encryptedPrefix);
+
+  /// Encrypts [plaintext] using the native Keystore channel, returning
+  /// [plaintext] unchanged when unavailable or already encrypted.
+  Future<String> encryptSecret(String plaintext) async {
+    if (plaintext.isEmpty || isEncrypted(plaintext)) return plaintext;
+    try {
+      final encrypted = await _methodChannel.invokeMethod<String>(
+        kFeatherMethodEncryptSecret,
+        <String, Object?>{
+          'plaintext': plaintext,
+          'value': plaintext,
+          'text': plaintext,
+        },
+      );
+      if (encrypted == null || encrypted.isEmpty || encrypted == plaintext) {
+        return plaintext;
+      }
+      return isEncrypted(encrypted) ? encrypted : '$encryptedPrefix$encrypted';
+    } on MissingPluginException {
+      return plaintext;
+    } on PlatformException {
+      return plaintext;
+    }
+  }
+
+  /// Decrypts [stored] if it carries [encryptedPrefix].
+  ///
+  /// Returns [stored] unchanged for unencrypted entries or when the native
+  /// plugin is unavailable ([MissingPluginException]). Returns `null` when
+  /// native decryption fails or throws [PlatformException] so callers never
+  /// mistake ciphertext for plaintext.
+  Future<String?> decryptSecret(String stored) async {
+    if (stored.isEmpty || !isEncrypted(stored)) return stored;
+    try {
+      return await _methodChannel.invokeMethod<String>(
+        kFeatherMethodDecryptSecret,
+        <String, Object?>{
+          'ciphertext': stored,
+          'value': stored,
+          'text': stored,
+        },
+      );
+    } on MissingPluginException {
+      return stored;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  Future<String?> encryptNullable(String? plaintext) async {
+    if (plaintext == null || plaintext.isEmpty) return plaintext;
+    return encryptSecret(plaintext);
+  }
+
+  Future<String?> decryptNullable(String? stored) async {
+    if (stored == null || stored.isEmpty) return stored;
+    return decryptSecret(stored);
+  }
+
+  Future<String> encrypt(String plaintext) => encryptSecret(plaintext);
+
+  Future<String?> decrypt(String stored) => decryptSecret(stored);
+}
+
+/// Streams Android network availability transitions (`{'type': 'networkChanged', 'available': bool}`)
+/// from [kFeatherRuntimeEventChannel], gracefully returning an empty stream when
+/// no native plugin is attached.
+class FeatherNetworkMonitor {
+  FeatherNetworkMonitor({this._eventChannel});
+
+  final EventChannel? _eventChannel;
+  Stream<Object?>? _networkRawSource;
+  Stream<bool>? _networkChanges;
+
+  Stream<bool> get networkChanges {
+    if (_eventChannel == null) {
+      final shared = _sharedDefaultRuntimeEventStream();
+      if (!identical(_networkRawSource, shared) || _networkChanges == null) {
+        _networkRawSource = shared;
+        _networkChanges = _wrapNetworkChangesStream(shared);
+      }
+      return _networkChanges!;
+    }
+    return _networkChanges ??= _wrapNetworkChangesStream(_openSafeEventStream(_eventChannel));
+  }
+
+  Stream<bool> _wrapNetworkChangesStream(Stream<Object?> rawStream) {
+    try {
+      return rawStream
+          .map(_tryParseNetworkChanged)
+          .where((available) => available != null)
+          .cast<bool>()
+          .handleError(
+            (Object _, StackTrace _) {},
+            test: (error) => error is MissingPluginException || error is PlatformException,
+          );
+    } on MissingPluginException {
+      return const Stream<bool>.empty();
+    } on PlatformException {
+      return const Stream<bool>.empty();
+    } on Object {
+      return const Stream<bool>.empty();
+    }
+  }
+
+  static bool? _tryParseNetworkChanged(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    if (raw['type'] == kFeatherEventTypeNetworkChanged && raw['available'] is bool) {
+      return raw['available'] as bool;
+    }
+    return null;
+  }
+}
+
 final runtimeBridgeProvider = Provider<FeatherRuntimeBridge>((ref) => MethodChannelRuntimeBridge());
+
+final secureStorageProvider = Provider<FeatherSecureStorage>((ref) => const FeatherSecureStorage());
+
+final networkMonitorProvider = Provider<FeatherNetworkMonitor>((ref) => FeatherNetworkMonitor());

@@ -35,15 +35,17 @@ class PerformanceRulesTest {
     }
 
     @Test
-    fun optimizeForSizeDisabledAboveSixGiBWhenNotLowRam() {
+    fun optimizeForSizeRestrictedToLowRamOrFourGiBAndBelow() {
         val gib = PerformanceRules.GIB
         assertTrue(PerformanceRules.shouldOptimizeForSize(null))
         assertTrue(PerformanceRules.shouldOptimizeForSize(0L))
         assertTrue(PerformanceRules.shouldOptimizeForSize(4L * gib))
-        assertTrue(PerformanceRules.shouldOptimizeForSize(6L * gib))
+        assertFalse(PerformanceRules.shouldOptimizeForSize(4L * gib + 1L))
+        assertFalse(PerformanceRules.shouldOptimizeForSize(6L * gib))
         assertFalse(PerformanceRules.shouldOptimizeForSize(6L * gib + 1L))
         assertFalse(PerformanceRules.shouldOptimizeForSize(8L * gib))
         assertFalse(PerformanceRules.shouldOptimizeForSize(12L * gib))
+        assertTrue(PerformanceRules.shouldOptimizeForSize(6L * gib, lowRam = true))
         assertTrue(PerformanceRules.shouldOptimizeForSize(8L * gib, lowRam = true))
         assertTrue(PerformanceRules.shouldOptimizeForSize(16L * gib, lowRam = true))
     }
@@ -56,7 +58,7 @@ class PerformanceRulesTest {
             PerformanceRules.nodeOptions(4L * gib),
         )
         assertEquals(
-            "--max-old-space-size=384 --optimize-for-size",
+            "--max-old-space-size=384",
             PerformanceRules.nodeOptions(6L * gib),
         )
         assertEquals(
@@ -79,6 +81,10 @@ class PerformanceRulesTest {
         assertEquals(
             "--dns-result-order=ipv4first --max-old-space-size=256 --optimize-for-size",
             PerformanceRules.nodeOptions(4L * gib, existing = "--dns-result-order=ipv4first"),
+        )
+        assertEquals(
+            "--dns-result-order=ipv4first --max-old-space-size=384",
+            PerformanceRules.nodeOptions(6L * gib, existing = "--dns-result-order=ipv4first"),
         )
         assertEquals(
             "--dns-result-order=ipv4first --max-old-space-size=512",
@@ -160,7 +166,7 @@ class PerformanceRulesTest {
             cpuCount = 8,
         )
         assertEquals(
-            "--dns-result-order=ipv4first --max-old-space-size=384 --optimize-for-size",
+            "--dns-result-order=ipv4first --max-old-space-size=384",
             midRam["NODE_OPTIONS"],
         )
         assertEquals("2", midRam["UV_THREADPOOL_SIZE"])

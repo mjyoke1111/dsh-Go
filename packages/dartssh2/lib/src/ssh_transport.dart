@@ -330,6 +330,12 @@ class SSHTransport {
   /// OpenSSH ChaCha20-Poly1305 context for packets received from the other side.
   OpenSSHChaCha20Poly1305? _remoteChaChaCipher;
 
+  /// Reusable AES-GCM cipher for outgoing AEAD packets.
+  GCMBlockCipher? _localAeadCipher;
+
+  /// Reusable AES-GCM cipher for incoming AEAD packets.
+  GCMBlockCipher? _remoteAeadCipher;
+
   /// The cipher key derived for encrypting outgoing data.
   Uint8List? _localCipherKey;
 
@@ -615,11 +621,11 @@ class SSHTransport {
       forEncryption: true,
     );
 
-    final buffer = BytesBuilder(copy: false)
-      ..add(aad)
-      ..add(encrypted);
+    final out = Uint8List(4 + encrypted.length)
+      ..setRange(0, 4, aad)
+      ..setRange(4, 4 + encrypted.length, encrypted);
 
-    _writeSocket(buffer.takeBytes());
+    _writeSocket(out);
   }
 
   /// Computes the correct padding length required to align the total packet size to [align] blocks.
@@ -637,7 +643,9 @@ class SSHTransport {
     required Uint8List input,
     required bool forEncryption,
   }) {
-    final cipher = GCMBlockCipher(AESEngine());
+    final cipher = forEncryption
+        ? (_localAeadCipher ??= GCMBlockCipher(AESEngine()))
+        : (_remoteAeadCipher ??= GCMBlockCipher(AESEngine()));
     final nonce = _nonceForSequence(iv, sequence);
     cipher.init(
       forEncryption,
@@ -1049,23 +1057,16 @@ class SSHTransport {
         return null;
       }
 
-      // Get the packet length bytes
-      final packetLengthBytes = _buffer.view(0, 4);
-
-      // Get the encrypted payload and MAC
-      final encryptedPayload = _buffer.view(4, packetLength);
+      // Views are safe here: packet length and encrypted payload are contiguous
+      // in _buffer and read synchronously by _verifyPacketMac and processAll.
+      final packetForMac = _buffer.view(0, 4 + packetLength);
+      final encryptedPayload = Uint8List.sublistView(packetForMac, 4);
       final mac = _buffer.view(4 + packetLength, macLength);
 
       // Verify the MAC on the packet length and encrypted payload
-      final packetForMac = Uint8List(4 + packetLength);
-      packetForMac.setRange(0, 4, packetLengthBytes);
-      packetForMac.setRange(4, 4 + packetLength, encryptedPayload);
       _verifyPacketMac(packetForMac, mac, isEncrypted: true);
 
-      // Consume the packet and MAC from the buffer. The bytes we actually
-      // need (packetLengthBytes/encryptedPayload/mac) were already taken as
-      // views above and are fully used by this point, so there is nothing
-      // left to allocate here.
+      // Consume the packet and MAC from the buffer.
       _buffer.skip(4 + packetLength + macLength);
 
       // Ensure the encrypted payload length is a multiple of the block size
@@ -1174,15 +1175,10 @@ class SSHTransport {
       return null;
     }
 
-    // Views are safe here: aad is only read synchronously by _processAead
-    // below, and ciphertext/tag are copied into encryptedInput immediately.
+    // Views are safe here: aad and encryptedInput (ciphertext || tag) are
+    // contiguous in _buffer and only read synchronously by _processAead below.
     final aad = _buffer.consumeView(4);
-    final ciphertext = _buffer.consumeView(packetLength);
-    final tag = _buffer.consumeView(tagLength);
-
-    final encryptedInput = Uint8List(packetLength + tagLength)
-      ..setRange(0, packetLength, ciphertext)
-      ..setRange(packetLength, packetLength + tagLength, tag);
+    final encryptedInput = _buffer.consumeView(packetLength + tagLength);
 
     late Uint8List plaintext;
     try {
@@ -1314,6 +1310,7 @@ class SSHTransport {
       _localCipherType = cipherType;
       _localMacType = null;
       _localChaChaCipher = chachaCipher;
+      _localAeadCipher = null;
       _localCipherKey = null;
       _localIV = null;
       _encryptCipher = null;
@@ -1335,6 +1332,7 @@ class SSHTransport {
       _localCipherType = cipherType;
       _localMacType = null;
       _localChaChaCipher = null;
+      _localAeadCipher = GCMBlockCipher(AESEngine());
       _localCipherKey = cipherKey;
       _localIV = iv;
       _encryptCipher = null;
@@ -1361,6 +1359,7 @@ class SSHTransport {
     _localCipherType = cipherType;
     _localMacType = macType;
     _localChaChaCipher = null;
+    _localAeadCipher = null;
     _localCipherKey = cipherKey;
     _localIV = iv;
     _encryptCipher = encryptCipher;
@@ -1383,6 +1382,7 @@ class SSHTransport {
       _remoteCipherType = cipherType;
       _remoteMacType = null;
       _remoteChaChaCipher = chachaCipher;
+      _remoteAeadCipher = null;
       _remoteCipherKey = null;
       _remoteIV = null;
       _decryptCipher = null;
@@ -1404,6 +1404,7 @@ class SSHTransport {
       _remoteCipherType = cipherType;
       _remoteMacType = null;
       _remoteChaChaCipher = null;
+      _remoteAeadCipher = GCMBlockCipher(AESEngine());
       _remoteCipherKey = cipherKey;
       _remoteIV = iv;
       _decryptCipher = null;
@@ -1430,6 +1431,7 @@ class SSHTransport {
     _remoteCipherType = cipherType;
     _remoteMacType = macType;
     _remoteChaChaCipher = null;
+    _remoteAeadCipher = null;
     _remoteCipherKey = cipherKey;
     _remoteIV = iv;
     _decryptCipher = decryptCipher;

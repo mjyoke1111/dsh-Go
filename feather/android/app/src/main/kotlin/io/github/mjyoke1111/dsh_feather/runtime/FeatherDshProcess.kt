@@ -14,6 +14,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -84,8 +85,16 @@ internal class FeatherLogRedactor {
             """(?<![A-Za-z0-9_])(Bearer|Basic)\s+(?!•)[A-Za-z0-9._~+/=-]+""",
             RegexOption.IGNORE_CASE,
         )
+        private val JSON_TOKEN = Regex(
+            """(["'](?:[A-Za-z0-9_.-]*[_.-])?token["']\s*:\s*["'])(?!•)([^"'\s]+)(["'])""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val DSH_AUTH_COOKIE = Regex(
+            """(?<![A-Za-z0-9_])(dsh-auth-[A-Za-z0-9_-]*=)(?!•)([^;\s"',]+)|(?<![A-Za-z0-9_])((?:Set-)?Cookie\s*:\s*dsh-auth-)(?!•)([^;\s"',=]+)(?=[;\s"',]|$)""",
+            RegexOption.IGNORE_CASE,
+        )
         private val SECRET_ASSIGN = Regex(
-            """(?<![A-Za-z0-9_])([A-Za-z0-9_.-]*(?:api[_-]?key|apikey|access[_-]?key|private[_-]?key|secret|passw(?:or)?d|authorization)[A-Za-z0-9_.-]*)(\s*[:=]\s*["']?)([^\s"',;&]+)""",
+            """(?<![A-Za-z0-9_])([A-Za-z0-9_.-]*(?:api[_-]?key|apikey|access[_-]?key|private[_-]?key|secret|passw(?:or)?d|authorization|(?:access|auth|refresh|session|api|id|bearer|csrf)[_-]?token)[A-Za-z0-9_.-]*)(["']?\s*[:=]\s*["']?)(?!•)([^\s"',;&}\]]+)""",
             RegexOption.IGNORE_CASE,
         )
         private val URL_PASSWORD = Regex("""(?<![A-Za-z0-9_])([a-z][a-z0-9+.-]{1,15}://[^\s/:@?#]{1,128}:)([^\s/@?#]+)@""")
@@ -97,6 +106,15 @@ internal class FeatherLogRedactor {
             }
             if (text.indexOf('=') >= 0 && text.contains("token", ignoreCase = true)) {
                 text = TOKEN_QUERY.replace(text) { "${it.groupValues[1]}=$MARK" }
+            }
+            if (text.indexOf(':') >= 0 && text.contains("token", ignoreCase = true)) {
+                text = JSON_TOKEN.replace(text) { "${it.groupValues[1]}$MARK${it.groupValues[3]}" }
+            }
+            if (text.contains("dsh-auth-", ignoreCase = true)) {
+                text = DSH_AUTH_COOKIE.replace(text) { m ->
+                    if (m.groupValues[1].isNotEmpty()) "${m.groupValues[1]}$MARK"
+                    else "${m.groupValues[3]}$MARK"
+                }
             }
             if (text.indexOf('-') >= 0 ||
                 text.indexOf('_') >= 0 ||
@@ -121,7 +139,15 @@ internal class FeatherLogRedactor {
             if (text.contains("://") && text.indexOf('@') >= 0) {
                 text = URL_PASSWORD.replace(text) { "${it.groupValues[1]}$MARK@" }
             }
-            if (text.indexOf('=') >= 0 || text.indexOf(':') >= 0) {
+            if ((text.indexOf('=') >= 0 || text.indexOf(':') >= 0) &&
+                (
+                    text.contains("key", ignoreCase = true) ||
+                        text.contains("secret", ignoreCase = true) ||
+                        text.contains("pass", ignoreCase = true) ||
+                        text.contains("auth", ignoreCase = true) ||
+                        text.contains("token", ignoreCase = true)
+                    )
+            ) {
                 text = SECRET_ASSIGN.replace(text) { "${it.groupValues[1]}${it.groupValues[2]}$MARK" }
             }
             return text
@@ -152,8 +178,13 @@ class FeatherDshProcess(
     @Volatile private var stopping = false
     @Volatile private var expectedExit = false
     @Volatile private var readyReported = false
+    @Volatile private var readyProbeStarted = false
     @Volatile private var waiter: Thread? = null
     @Volatile private var stopper: Thread? = null
+
+    private val canonicalRootPath: String by lazy {
+        runCatching { rootfs.canonicalPath }.getOrDefault(rootfs.absolutePath)
+    }
 
     private val startupSignal = CountDownLatch(1)
     private val logLock = Any()
@@ -184,19 +215,19 @@ class FeatherDshProcess(
     ) {
         check(process == null) { "FeatherDshProcess already started" }
 
-        // Clean any leftover processes or pid files referencing this rootfs before spawning.
-        reapOwnedProcesses()
+        // Skip full /proc scan when the previous stop() succeeded cleanly and pidfile is absent.
         val pidFile = File(rootfs, "tmp/dsh-web.pid")
+        val hadCleanStop = cleanStoppedRoots.remove(canonicalRootPath)
+        val pidFilePresent = Files.exists(pidFile.toPath(), LinkOption.NOFOLLOW_LINKS)
+        if (!hadCleanStop || pidFilePresent) {
+            reapOwnedProcesses()
+        }
         pidFile.delete()
         check(!Files.exists(pidFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             "Cannot remove stale runtime pid file"
         }
 
         val prootTmp = File(context.cacheDir, "proot-tmp").apply { mkdirs() }
-        val reclaimed = FeatherLaunch.pruneProotTempFiles(prootTmp) { pid -> procUid(pid) == null }
-        if (reclaimed > 0) {
-            recordLog("[feather] reclaimed $reclaimed stale proot temporary directories")
-        }
 
         val chosenPort = FeatherLaunch.pickPort()
         port = chosenPort
@@ -224,7 +255,7 @@ class FeatherDshProcess(
             apiLevel = Build.VERSION.SDK_INT,
             directFailed = directFailed,
             tawcFailed = tawcFailed,
-            onLog = ::recordLog,
+            onLog = ::recordUnredactedLog,
         )
         launchMethod = plan.method
 
@@ -245,6 +276,14 @@ class FeatherDshProcess(
 
         val started = builder.start()
         process = started
+
+        // Defer stale proot temp cleanup off the launch critical path.
+        thread(name = "feather-proot-prune", isDaemon = true) {
+            val reclaimed = FeatherLaunch.pruneProotTempFiles(prootTmp) { pid -> procUid(pid) == null }
+            if (reclaimed > 0) {
+                recordLog("[feather] reclaimed $reclaimed stale proot temporary directories")
+            }
+        }
 
         val stdoutPump = pump(started.inputStream.bufferedReader(), "stdout")
         val stderrPump = pump(started.errorStream.bufferedReader(), "stderr")
@@ -267,7 +306,12 @@ class FeatherDshProcess(
             }
             activeStopper?.join()
             if (activeStopper == null) {
-                reapOwnedProcesses()
+                val reapedCleanly = reapOwnedProcesses()
+                val pidFile = File(rootfs, "tmp/dsh-web.pid")
+                pidFile.delete()
+                if (reapedCleanly && expectedExit && !Files.exists(pidFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    cleanStoppedRoots.add(canonicalRootPath)
+                }
             }
             listener.onExit(this, code, expectedExit, readyReported)
         }
@@ -297,7 +341,7 @@ class FeatherDshProcess(
             return
         }
         startupError = message
-        recordLog("[feather] startup failed: $message")
+        recordUnredactedLog("[feather] startup failed: $message")
         stop(expected = false)
     }
 
@@ -335,8 +379,13 @@ class FeatherDshProcess(
                 try {
                     if (active.isAlive) active.destroyForcibly()
                 } finally {
-                    reapOwnedProcesses()
+                    val reapedCleanly = reapOwnedProcesses()
                     runCatching { active.waitFor() }
+                    val pidFile = File(rootfs, "tmp/dsh-web.pid")
+                    pidFile.delete()
+                    if (reapedCleanly && !active.isAlive && !Files.exists(pidFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                        cleanStoppedRoots.add(canonicalRootPath)
+                    }
                 }
             }
         }
@@ -348,7 +397,7 @@ class FeatherDshProcess(
             try {
                 reader.useLines { lines ->
                     lines.forEach { rawLine ->
-                        if (!readyReported) detectReadyToken(rawLine)
+                        if (!readyProbeStarted && !readyReported) detectReadyToken(rawLine)
                         recordLog(redactor.redactLine(rawLine))
                     }
                 }
@@ -358,45 +407,69 @@ class FeatherDshProcess(
 
     @Synchronized
     private fun detectReadyToken(rawLine: String) {
-        if (readyReported || stopping) return
+        if (readyReported || readyProbeStarted || stopping) return
         val cleanLine = if (rawLine.indexOf('\u001B') >= 0) ANSI_ESCAPE.replace(rawLine, "") else rawLine
         val match = TOKEN_URL.find(cleanLine) ?: return
         val parsedPort = match.groupValues[1].toIntOrNull()?.takeIf { it in 1..65535 } ?: port
         val token = match.groupValues[2]
         if (token.isEmpty()) return
 
-        readyReported = true
+        readyProbeStarted = true
         port = parsedPort
-        startupSignal.countDown()
         val baseUrl = "http://127.0.0.1:$parsedPort"
+
+        // Probe loopback inline once before spawning a polling thread; only mark ready after connect succeeds
+        // so premature crashes still trigger direct -> tawcroot -> proot fallback.
+        if (canConnectLoopback(parsedPort)) {
+            readyReported = true
+            startupSignal.countDown()
+            listener.onReady(this, baseUrl, token)
+            return
+        }
 
         thread(name = "feather-dsh-ready", isDaemon = true) {
             val deadline = System.currentTimeMillis() + PORT_READY_TIMEOUT_MS
             var delayMs = 15L
             while (System.currentTimeMillis() < deadline && !stopping && process?.isAlive == true) {
                 if (canConnectLoopback(parsedPort)) {
-                    listener.onReady(this, baseUrl, token)
+                    val shouldNotify = synchronized(this@FeatherDshProcess) {
+                        if (stopping || readyReported) {
+                            false
+                        } else {
+                            readyReported = true
+                            startupSignal.countDown()
+                            true
+                        }
+                    }
+                    if (shouldNotify) {
+                        listener.onReady(this@FeatherDshProcess, baseUrl, token)
+                    }
                     return@thread
                 }
                 try {
                     Thread.sleep(delayMs)
                 } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
                     break
                 }
                 delayMs = minOf(delayMs * 2L, 100L)
             }
-            if (!stopping && process?.isAlive == true) {
+            if (!stopping && process?.isAlive == true && !readyReported) {
                 failStart("Startup token received but 127.0.0.1:$parsedPort did not accept connections")
             }
         }
     }
 
-    private fun recordLog(line: String) {
+    private fun recordUnredactedLog(rawLine: String) {
+        recordLog(FeatherLogRedactor.redactStateless(rawLine))
+    }
+
+    private fun recordLog(redactedLine: String) {
         synchronized(logLock) {
             if (ringBuffer.size >= MAX_LOG_LINES) ringBuffer.removeFirst()
-            ringBuffer.addLast(line)
+            ringBuffer.addLast(redactedLine)
         }
-        listener.onLog(line)
+        listener.onLog(redactedLine)
     }
 
     private fun waitExit(p: Process, millis: Long): Boolean = try {
@@ -433,22 +506,28 @@ class FeatherDshProcess(
         return matched
     }
 
-    private fun reapOwnedProcesses() {
+    private fun reapOwnedProcesses(): Boolean {
         val myUid = AndroidProcess.myUid()
         val myPid = AndroidProcess.myPid()
-        val roots = setOf(rootfs.absolutePath, runCatching { rootfs.canonicalPath }.getOrDefault(rootfs.absolutePath))
+        val roots = setOf(rootfs.absolutePath, canonicalRootPath)
         val deadline = System.nanoTime() + 1_500_000_000L
         var first = true
         while (System.nanoTime() < deadline) {
             val owned = findOwnedPids(myUid, myPid, roots)
-            if (owned.isEmpty()) return
+            if (owned.isEmpty()) return true
             for ((pid, isProot) in owned) {
                 val sig = if (first && isProot) OsConstants.SIGQUIT else OsConstants.SIGKILL
                 runCatching { Os.kill(pid, sig) }
             }
             first = false
-            Thread.sleep(30L)
+            try {
+                Thread.sleep(30L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
         }
+        return findOwnedPids(myUid, myPid, roots).isEmpty()
     }
 
     private fun findOwnedPids(myUid: Int, myPid: Int, roots: Set<String>): List<Pair<Int, Boolean>> {
@@ -500,6 +579,7 @@ class FeatherDshProcess(
         const val MAX_LOG_LINES = 500
         private const val TOKEN_TIMEOUT_MS = 180_000L
         private const val PORT_READY_TIMEOUT_MS = 90_000L
+        private val cleanStoppedRoots = ConcurrentHashMap.newKeySet<String>()
 
         private val ANSI_ESCAPE = Regex("""\u001B\[[0-9;]*[A-Za-z]""")
         private val TOKEN_URL = Regex("""https?://(?:127\.0\.0\.1|localhost):(\d+)[^\s'"]*[?&#]token=([A-Za-z0-9._~%-]+)""")

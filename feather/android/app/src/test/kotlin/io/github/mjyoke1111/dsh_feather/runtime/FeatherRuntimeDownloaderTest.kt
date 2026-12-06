@@ -8,7 +8,9 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URL
 import java.nio.file.Files
+import java.nio.file.Paths
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -571,6 +573,294 @@ class FeatherRuntimeDownloaderTest {
         assertNull(FeatherRuntimeDownloader.parseContentRange("bytes 0-2000/2000"))
     }
 
+    @Test
+    fun segmentedParallelDownloadVerifiesPipelinedSha256AndRemovesState() {
+        val payload = samplePayload(160 * 1024 + 777)
+        val expectedSha = sha256(payload)
+        val segDownloader = FeatherRuntimeDownloader(
+            segmentedThresholdBytes = 64 * 1024L,
+            segmentSizeBytes = 16 * 1024L,
+            maxSegmentWorkers = 4,
+        )
+        val target = File(tempDir, "rootfs-seg.tar.xz")
+        val part = File(tempDir, "${target.name}.part")
+        val state = FeatherRuntimeDownloader.segmentStateFile(part)
+        val headCount = AtomicInteger(0)
+        val rangeRequests = CopyOnWriteArrayList<String>()
+        val progressEvents = CopyOnWriteArrayList<Pair<Long, Long>>()
+
+        withServer(
+            configure = { server ->
+                server.createContext("/rootfs-seg.tar.xz") { exchange ->
+                    if (exchange.method == "HEAD") {
+                        headCount.incrementAndGet()
+                    } else {
+                        exchange.requestHeaders.getFirst("Range")?.let { rangeRequests += it }
+                    }
+                    serveRangePayload(exchange, payload, advertiseRanges = true, etag = "\"seg-v1\"")
+                }
+            },
+        ) { baseUrl ->
+            segDownloader.downloadFile(
+                urlString = "$baseUrl/rootfs-seg.tar.xz",
+                targetFile = target,
+                expectedSha256 = expectedSha,
+                fallbackTotalBytes = payload.size.toLong(),
+                onProgress = { done, total -> progressEvents += done to total },
+                resumable = true,
+            )
+        }
+
+        assertTrue("Expected HEAD probe", headCount.get() >= 1)
+        assertEquals(11, rangeRequests.size)
+        assertTrue(target.isFile)
+        assertFalse(part.exists())
+        assertFalse(state.exists())
+        assertArrayEquals(payload, target.readBytes())
+        assertTrue(progressEvents.isNotEmpty())
+        assertEquals(payload.size.toLong() to payload.size.toLong(), progressEvents.last())
+    }
+
+    @Test
+    fun segmentedDownloadResumesOnlyIncompleteChunksFromStateFile() {
+        val chunkSize = 16 * 1024
+        val payload = samplePayload(chunkSize * 8 + 123) // 9 chunks (0..8)
+        val expectedSha = sha256(payload)
+        val segDownloader = FeatherRuntimeDownloader(
+            segmentedThresholdBytes = 64 * 1024L,
+            segmentSizeBytes = chunkSize.toLong(),
+            maxSegmentWorkers = 4,
+        )
+        val target = File(tempDir, "rootfs-resume.tar.xz")
+        val part = File(tempDir, "${target.name}.part")
+        val state = FeatherRuntimeDownloader.segmentStateFile(part)
+
+        // Pre-populate chunks 0, 2, 4 in the part file and persist matching .state bitset.
+        val partialBytes = ByteArray(payload.size)
+        val preCompleted = booleanArrayOf(true, false, true, false, true, false, false, false, false)
+        for (idx in preCompleted.indices) {
+            if (preCompleted[idx]) {
+                val start = idx * chunkSize
+                val end = minOf(start + chunkSize, payload.size)
+                System.arraycopy(payload, start, partialBytes, start, end - start)
+            }
+        }
+        part.writeBytes(partialBytes)
+        FeatherRuntimeDownloader.persistSegmentState(
+            stateFile = state,
+            totalBytes = payload.size.toLong(),
+            segmentSize = chunkSize.toLong(),
+            etag = "\"resume-etag\"",
+            expectedSha256 = expectedSha,
+            completed = preCompleted,
+        )
+
+        val fetchedRanges = CopyOnWriteArrayList<String>()
+        withServer(
+            configure = { server ->
+                server.createContext("/rootfs-resume.tar.xz") { exchange ->
+                    if (exchange.method == "GET") {
+                        exchange.requestHeaders.getFirst("Range")?.let { fetchedRanges += it }
+                    }
+                    serveRangePayload(exchange, payload, advertiseRanges = true, etag = "\"resume-etag\"")
+                }
+            },
+        ) { baseUrl ->
+            segDownloader.downloadFile(
+                urlString = "$baseUrl/rootfs-resume.tar.xz",
+                targetFile = target,
+                expectedSha256 = expectedSha,
+                fallbackTotalBytes = payload.size.toLong(),
+                onProgress = { _, _ -> },
+                resumable = true,
+            )
+        }
+
+        // Only the 6 incomplete chunks (1, 3, 5, 6, 7, 8) should have been fetched.
+        assertEquals(6, fetchedRanges.size)
+        assertFalse(fetchedRanges.contains("bytes=0-${chunkSize - 1}"))
+        assertTrue(target.isFile)
+        assertFalse(part.exists())
+        assertFalse(state.exists())
+        assertArrayEquals(payload, target.readBytes())
+    }
+
+    @Test
+    fun segmentedDownloadReResolvesUrlOnHttp403SasExpiry() {
+        val payload = samplePayload(80 * 1024 + 51)
+        val expectedSha = sha256(payload)
+        val segDownloader = FeatherRuntimeDownloader(
+            segmentedThresholdBytes = 32 * 1024L,
+            segmentSizeBytes = 16 * 1024L,
+            maxSegmentWorkers = 3,
+        )
+        val target = File(tempDir, "rootfs-sas.tar.xz")
+        val redirectCount = AtomicInteger(0)
+        val expiredHits = AtomicInteger(0)
+        val freshHits = AtomicInteger(0)
+
+        withServer(
+            configure = { server ->
+                server.createContext("/release/rootfs.tar.xz") { exchange ->
+                    val hop = redirectCount.incrementAndGet()
+                    val dest = if (hop == 1) "/sas-expired" else "/sas-fresh"
+                    exchange.responseHeaders.set("Location", dest)
+                    exchange.sendResponseHeaders(302, -1L)
+                    exchange.close()
+                }
+                server.createContext("/sas-expired") { exchange ->
+                    if (exchange.method == "HEAD") {
+                        serveRangePayload(exchange, payload, advertiseRanges = true)
+                    } else {
+                        expiredHits.incrementAndGet()
+                        exchange.sendResponseHeaders(403, 0L)
+                        exchange.close()
+                    }
+                }
+                server.createContext("/sas-fresh") { exchange ->
+                    if (exchange.method == "GET") freshHits.incrementAndGet()
+                    serveRangePayload(exchange, payload, advertiseRanges = true)
+                }
+            },
+        ) { baseUrl ->
+            segDownloader.downloadFile(
+                urlString = "$baseUrl/release/rootfs.tar.xz",
+                targetFile = target,
+                expectedSha256 = expectedSha,
+                fallbackTotalBytes = payload.size.toLong(),
+                onProgress = { _, _ -> },
+                resumable = true,
+            )
+        }
+
+        assertTrue("Expected initial SAS URL to fail with 403", expiredHits.get() >= 1)
+        assertTrue("Expected redirect re-resolution", redirectCount.get() >= 2)
+        assertTrue("Expected fresh SAS URL to serve chunks", freshHits.get() >= 5)
+        assertArrayEquals(payload, target.readBytes())
+    }
+
+    @Test
+    fun rejectsHttpsToHttpDowngradeAndNonHttpRedirects() {
+        val err = assertThrows(IOException::class.java) {
+            FeatherRuntimeDownloader.validateRedirectUrl(
+                URL("https://github.com/mjyoke1111/dsh-Go/releases/download/r15/rootfs.tar.xz"),
+                URL("http://insecure.cdn.example.com/rootfs.tar.xz"),
+            )
+        }
+        assertTrue(err.message.orEmpty().contains("HTTPS to HTTP"))
+
+        assertThrows(IOException::class.java) {
+            FeatherRuntimeDownloader.validateRedirectUrl(
+                URL("https://github.com/file"),
+                URL("file:///etc/passwd"),
+            )
+        }
+
+        // Same-scheme HTTPS and HTTP -> HTTPS upgrade are permitted.
+        FeatherRuntimeDownloader.validateRedirectUrl(
+            URL("https://github.com/file"),
+            URL("https://objects.githubusercontent.com/file"),
+        )
+        FeatherRuntimeDownloader.validateRedirectUrl(
+            URL("http://127.0.0.1:8080/a"),
+            URL("https://example.com/a"),
+        )
+    }
+
+    @Test
+    fun rejectsMissingOrMismatchedContentRangeOnHttp206() {
+        val payload = samplePayload(64 * 1024)
+        val offset = 16 * 1024
+        val target = File(tempDir, "rootfs-206.tar.xz")
+        val part = File(tempDir, "${target.name}.part")
+        part.writeBytes(payload.copyOfRange(0, offset))
+
+        withServer(
+            configure = { server ->
+                server.createContext("/missing-cr") { exchange ->
+                    exchange.sendResponseHeaders(206, (payload.size - offset).toLong())
+                    exchange.responseBody.use { out -> out.write(payload, offset, payload.size - offset) }
+                }
+                server.createContext("/wrong-cr") { exchange ->
+                    exchange.responseHeaders.set("Content-Range", "bytes 0-${payload.size - 1}/${payload.size}")
+                    exchange.sendResponseHeaders(206, payload.size.toLong())
+                    exchange.responseBody.use { out -> out.write(payload) }
+                }
+            },
+        ) { baseUrl ->
+            val errMissing = assertThrows(IOException::class.java) {
+                downloader.downloadFile(
+                    urlString = "$baseUrl/missing-cr",
+                    targetFile = target,
+                    expectedSha256 = sha256(payload),
+                    fallbackTotalBytes = payload.size.toLong(),
+                    onProgress = { _, _ -> },
+                    resumable = true,
+                )
+            }
+            assertTrue(errMissing.message.orEmpty().contains("Content-Range"))
+            assertEquals(offset.toLong(), part.length())
+
+            val errWrong = assertThrows(IOException::class.java) {
+                downloader.downloadFile(
+                    urlString = "$baseUrl/wrong-cr",
+                    targetFile = target,
+                    expectedSha256 = sha256(payload),
+                    fallbackTotalBytes = payload.size.toLong(),
+                    onProgress = { _, _ -> },
+                    resumable = true,
+                )
+            }
+            assertTrue(errWrong.message.orEmpty().contains("Content-Range"))
+            assertEquals(offset.toLong(), part.length())
+        }
+        assertFalse(target.exists())
+    }
+
+    @Test
+    fun activateRootfsRollsBackCleanlyAndKeysPartFileByShaPrefix() {
+        val baseDir = File(tempDir, "runtime").apply { mkdirs() }
+        val rootfs = File(baseDir, "rootfs").apply { mkdirs() }
+        val userHome = File(rootfs, "root").apply { mkdirs() }
+        val userWs = File(rootfs, "data/ws").apply { mkdirs() }
+        File(userHome, "profile.txt").writeText("keep-home")
+        File(userWs, "project.txt").writeText("keep-workspace")
+        val versionFile = File(baseDir, "rootfs.version").apply { writeText("r14-prev\n") }
+
+        val staging = File(baseDir, "staging").apply { mkdirs() }
+        File(staging, "root").mkdirs()
+        File(staging, "data/ws").mkdirs()
+        val missingManifestTemp = File(baseDir, "manifest.json.missing")
+
+        // Activation fails at manifest commit after retiring old rootfs & restoring carries -> must roll back!
+        assertThrows(IOException::class.java) {
+            downloader.activateRootfs(baseDir, staging, missingManifestTemp, "r15-new")
+        }
+
+        assertTrue(rootfs.isDirectory)
+        assertEquals("keep-home", File(rootfs, "root/profile.txt").readText())
+        assertEquals("keep-workspace", File(rootfs, "data/ws/project.txt").readText())
+        assertEquals("r14-prev\n", versionFile.readText())
+
+        // Symlinked root/home inside existing rootfs must not be moved as real directory.
+        val outside = File(tempDir, "outside-home").apply { mkdirs() }
+        File(outside, "secret.txt").writeText("outside")
+        FeatherRuntimeDownloader.deleteRecursivelySafely(File(rootfs, "root"))
+        Files.createSymbolicLink(File(rootfs, "root").toPath(), Paths.get(outside.absolutePath))
+        val goodManifestTemp = File(baseDir, "manifest.json.download").apply { writeText("{\"schema\":1}") }
+        downloader.activateRootfs(baseDir, staging, goodManifestTemp, "r15-new")
+        assertTrue(outside.isDirectory)
+        assertEquals("outside", File(outside, "secret.txt").readText())
+        assertEquals("keep-workspace", File(rootfs, "data/ws/project.txt").readText())
+        assertEquals("r15-new\n", versionFile.readText())
+
+        // Rootfs .part file is keyed by first 12 hex chars of rootfs SHA-256.
+        val partA = FeatherRuntimeDownloader.rootfsPartFile(baseDir, "rootfs-arm64-v8a.tar.xz", "abcdef0123456789".repeat(4))
+        val partB = FeatherRuntimeDownloader.rootfsPartFile(baseDir, "rootfs-arm64-v8a.tar.xz", "9999998888887777".repeat(4))
+        assertEquals("rootfs-arm64-v8a.tar.xz.abcdef012345.part", partA.name)
+        assertEquals("rootfs-arm64-v8a.tar.xz.999999888888.part", partB.name)
+    }
+
     private fun withServer(configure: (MiniHttpServer) -> Unit, block: (baseUrl: String) -> Unit) {
         val pool = Executors.newCachedThreadPool()
         val server = MiniHttpServer(pool)
@@ -584,25 +874,46 @@ class FeatherRuntimeDownloaderTest {
         }
     }
 
-    private fun serveRangePayload(exchange: MiniHttpExchange, payload: ByteArray) {
+    private fun serveRangePayload(
+        exchange: MiniHttpExchange,
+        payload: ByteArray,
+        advertiseRanges: Boolean = false,
+        etag: String? = null,
+    ) {
+        if (advertiseRanges) {
+            exchange.responseHeaders.set("Accept-Ranges", "bytes")
+        }
+        if (etag != null) {
+            exchange.responseHeaders.set("ETag", etag)
+        }
+        if (exchange.method == "HEAD") {
+            exchange.sendResponseHeaders(200, payload.size.toLong())
+            exchange.close()
+            return
+        }
         val rangeHeader = exchange.requestHeaders.getFirst("Range")
         if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
-            val start = rangeHeader.removePrefix("bytes=").substringBefore('-').toLongOrNull() ?: -1L
-            if (start < 0L || start >= payload.size.toLong()) {
+            val spec = rangeHeader.removePrefix("bytes=").trim()
+            val dash = spec.indexOf('-')
+            val start = if (dash >= 0) spec.substring(0, dash).toLongOrNull() ?: -1L else -1L
+            val endRaw = if (dash >= 0) spec.substring(dash + 1) else ""
+            val requestedEnd = if (endRaw.isEmpty()) payload.size.toLong() - 1L else endRaw.toLongOrNull() ?: -1L
+            if (start < 0L || start >= payload.size.toLong() || requestedEnd < start) {
                 exchange.responseHeaders.set("Content-Range", "bytes */${payload.size}")
                 exchange.sendResponseHeaders(416, -1L)
                 exchange.close()
                 return
             }
             val startInt = start.toInt()
-            val remaining = payload.size - startInt
+            val endInt = minOf(requestedEnd, payload.size.toLong() - 1L).toInt()
+            val length = endInt - startInt + 1
             exchange.responseHeaders.set(
                 "Content-Range",
-                "bytes $startInt-${payload.size - 1}/${payload.size}",
+                "bytes $startInt-$endInt/${payload.size}",
             )
-            exchange.sendResponseHeaders(206, remaining.toLong())
+            exchange.sendResponseHeaders(206, length.toLong())
             exchange.responseBody.use { out ->
-                out.write(payload, startInt, remaining)
+                out.write(payload, startInt, length)
             }
             return
         }
@@ -633,6 +944,7 @@ class FeatherRuntimeDownloaderTest {
 
     private class MiniHttpExchange(
         private val socket: Socket,
+        val method: String,
         val requestHeaders: MiniHeaders,
     ) {
         val responseHeaders = MiniHeaders()
@@ -656,6 +968,7 @@ class FeatherRuntimeDownloaderTest {
                 200 -> "OK"
                 206 -> "Partial Content"
                 302 -> "Found"
+                403 -> "Forbidden"
                 404 -> "Not Found"
                 416 -> "Range Not Satisfiable"
                 else -> "Status"
@@ -720,7 +1033,9 @@ class FeatherRuntimeDownloaderTest {
                 socket.soTimeout = 10_000
                 val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.US_ASCII))
                 val requestLine = reader.readLine() ?: return
-                val path = requestLine.split(' ').getOrNull(1)?.substringBefore('?') ?: "/"
+                val parts = requestLine.split(' ')
+                val method = parts.getOrNull(0)?.uppercase() ?: "GET"
+                val path = parts.getOrNull(1)?.substringBefore('?') ?: "/"
                 val reqHeaders = MiniHeaders()
                 while (true) {
                     val line = reader.readLine() ?: break
@@ -730,7 +1045,7 @@ class FeatherRuntimeDownloaderTest {
                         reqHeaders.set(line.substring(0, colon).trim(), line.substring(colon + 1).trim())
                     }
                 }
-                val exchange = MiniHttpExchange(socket, reqHeaders)
+                val exchange = MiniHttpExchange(socket, method, reqHeaders)
                 val handler = handlers[path]
                 if (handler != null) {
                     handler(exchange)

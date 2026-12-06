@@ -1,15 +1,22 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'runtime/engine_hibernate.dart';
+import 'state/chat_state.dart';
+import 'state/connection_state.dart';
+import 'state/drafts_state.dart';
 import 'state/settings_state.dart';
 import 'theme/feather_theme.dart';
 import 'ui/chat/chat_page.dart';
+import 'ui/chat/markdown_view.dart';
 
 /// Root widget for DSH Feather.
 ///
 /// Observes app lifecycle & memory pressure to coordinate local engine
-/// auto-hibernation and keep image cache memory lean on mobile devices.
+/// auto-hibernation, connection recovery, draft flushing, and cache hygiene
+/// on mobile devices.
 class FeatherApp extends ConsumerStatefulWidget {
   const FeatherApp({super.key});
 
@@ -33,9 +40,12 @@ class _FeatherAppState extends ConsumerState<FeatherApp> with WidgetsBindingObse
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     ref.read(engineHibernatedProvider.notifier).onAppLifecycleChanged(state);
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.hidden ||
-        state == AppLifecycleState.detached) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(ref.read(connectionProvider.notifier).onAppResumed());
+    } else if (state == AppLifecycleState.paused) {
+      unawaited(ref.read(draftsProvider.notifier).flushNow());
+      PaintingBinding.instance.imageCache.clear();
+    } else if (state == AppLifecycleState.hidden || state == AppLifecycleState.detached) {
       PaintingBinding.instance.imageCache.clear();
     }
   }
@@ -44,6 +54,8 @@ class _FeatherAppState extends ConsumerState<FeatherApp> with WidgetsBindingObse
   void didHaveMemoryPressure() {
     PaintingBinding.instance.imageCache.clear();
     PaintingBinding.instance.imageCache.clearLiveImages();
+    FeatherSyntaxCache.clear();
+    ref.read(chatProvider.notifier).clearMemoryCache();
   }
 
   @override

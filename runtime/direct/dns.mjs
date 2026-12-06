@@ -53,37 +53,67 @@ function lookupError(hostname, causes) {
  */
 export function createLookup({ resolvConf, hostsFile, Resolver = dns.Resolver, watch = true } = {}) {
   let current;
+  let pendingConfig;
   let configurationError;
+  const buildCurrent = (config) => {
+    const resolver = () => {
+      const instance = new Resolver({ timeout: 2000, tries: 2 });
+      instance.setServers(config.servers);
+      return instance;
+    };
+    // One c-ares channel per family: a network that rejects every AAAA send
+    // must not fail the A query sharing its channel (#55, #152).
+    // In-flight requests retain their old resolvers. Never cancel another lookup.
+    return { ...config, resolvers: { 4: resolver(), 6: resolver() } };
+  };
   const refresh = () => {
     try {
       const config = readDnsConfig(fs.readFileSync(resolvConf, 'utf8'), fs.readFileSync(hostsFile, 'utf8'));
-      const resolver = () => {
-        const instance = new Resolver({ timeout: 2000, tries: 2 });
-        instance.setServers(config.servers);
-        return instance;
-      };
-      // One c-ares channel per family: a network that rejects every AAAA send
-      // must not fail the A query sharing its channel (#55, #152).
-      // In-flight requests retain their old resolvers. Never cancel another lookup.
-      current = { ...config, resolvers: { 4: resolver(), 6: resolver() } };
+      current = buildCurrent(config);
+      pendingConfig = undefined;
       configurationError = undefined;
     } catch (error) {
+      pendingConfig = undefined;
       configurationError = error;
       if (!current) throw error;
     }
   };
-  refresh();
+  // Validate resolv.conf and hosts synchronously so callers like proot-dns.mjs can
+  // fail open to native glibc lookup when /etc/resolv.conf is unusable, while
+  // deferring c-ares Resolver allocation until the first non-IP lookup.
+  pendingConfig = readDnsConfig(fs.readFileSync(resolvConf, 'utf8'), fs.readFileSync(hostsFile, 'utf8'));
   let watcher;
   if (watch) {
     watcher = fs.watch(dirname(resolvConf), { persistent: false }, (_event, filename) => {
-      if (filename == null || ['resolv.conf', 'hosts'].includes(String(filename))) refresh();
+      if (configurationError?.syscall !== 'watch' &&
+          (filename == null || ['resolv.conf', 'hosts'].includes(String(filename)))) {
+        pendingConfig = undefined;
+        if (current || configurationError) {
+          try { refresh(); } catch { /* stored in configurationError */ }
+        }
+      }
     });
     watcher.on('error', (error) => { configurationError = error; });
   }
 
   async function resolve(hostname, options) {
-    // A failed config read can recover without another event; a dead watcher cannot.
-    if (configurationError && configurationError.syscall !== 'watch') refresh();
+    // A dead watcher cannot recover; a deferred init or failed config read can.
+    if (configurationError?.syscall === 'watch') {
+      throw lookupError(hostname, [{ code: 'ESERVFAIL' }]);
+    }
+    if (!current || configurationError) {
+      if (pendingConfig && !configurationError) {
+        try {
+          current = buildCurrent(pendingConfig);
+          pendingConfig = undefined;
+        } catch (error) {
+          pendingConfig = undefined;
+          configurationError = error;
+        }
+      } else {
+        try { refresh(); } catch (error) { configurationError = error; }
+      }
+    }
     if (configurationError) throw lookupError(hostname, [{ code: 'ESERVFAIL' }]);
     const snapshot = current;
     const family = options.family === 'IPv4' ? 4 : options.family === 'IPv6' ? 6 : (options.family ?? 0);

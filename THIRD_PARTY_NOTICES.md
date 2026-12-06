@@ -2,10 +2,10 @@
 
 本文件集中列出 dsh-go 复制或改写进源码的第三方代码与素材，以及随 App 一起分发的字体、原生库和 Linux 运行时组件。源文件头用 `SPDX-FileCopyrightText` / `SPDX-License-Identifier` 标记版权与许可，并指向本文件；各项目的派生关系见各条目。
 
-- App 内「设置 › 开源许可」页随 APK 分发同样的声明（`app/lib/ui/common/third_party_licenses.dart`，字体在 `app/lib/ui/settings/font_licenses.dart`）。
-- Dart / Flutter 依赖应按 `app/pubspec.lock`（以及本地包的 lock）核对直接与传递依赖；Flutter 从包根 `LICENSE` 收集许可并显示在许可证页。这里不逐包重复，发行前仍须核验实际 APK 的许可资产，不能仅凭依赖声明认定已收录。
+- App 内「设置 › 开源许可」页随 APK 分发同样的声明（传统 v1 见 `app/lib/ui/common/third_party_licenses.dart` 与 `app/lib/ui/settings/font_licenses.dart`；DSH Feather v2 主工程 `feather/` 由 Flutter `LicenseRegistry` 收集 `feather/pubspec.yaml` 直接/传递依赖与 `feather/assets/fonts/OFL.txt`）。
+- Dart / Flutter 依赖应分别按 `feather/pubspec.yaml`（DSH Feather v2 主工程）及 `app/pubspec.lock`（传统 v1 参考工程与本地包的 lock）核对直接与传递依赖；Flutter 从包根 `LICENSE` 收集许可并显示在许可证页。这里不逐包重复，发行前仍须核验实际 APK 的许可资产，不能仅凭依赖声明认定已收录。
 - 许可证全文见文末「许可证全文」。
-- 本项目自己的许可见 `LICENSE`（AGPL-3.0）；品牌标识和吉祥物美术不属于第三方，也不在 AGPL 授权范围内，见 `ASSETS.md`。
+- 本项目自己的许可见 `LICENSE`（AGPL-3.0）；所有非 AGPL 的上游品牌标识与吉祥物美术均已从 DSH Feather 中移除，替换为原创 **AGPL-3.0** 的 DSH Feather 矢量图标与自适应桌面图标，见 `ASSETS.md` 与 `README.md`。
 
 ## 一、复制或改写进源码的代码
 
@@ -313,9 +313,9 @@ Libraries.dev metal-fx, translated to Flutter GLSL.
 |---|---|
 | 项目 | JetBrains Mono，https://github.com/JetBrains/JetBrainsMono |
 | 版权人 | Copyright 2020 The JetBrains Mono Project Authors |
-| 许可 | SIL Open Font License 1.1，全文见 `app/assets/fonts/OFL.txt` |
+| 许可 | SIL Open Font License 1.1，全文见 `feather/assets/fonts/OFL.txt` 与 `app/assets/fonts/OFL.txt` |
 | 用途 | 代码字体，随 App 分发，也注入网页版 |
-| 文件 | `app/assets/fonts/JetBrainsMono-*.ttf` |
+| 文件 | `feather/assets/fonts/JetBrainsMono-Regular.ttf`、`app/assets/fonts/JetBrainsMono-*.ttf` |
 
 ## 三、随 App 分发的原生库
 

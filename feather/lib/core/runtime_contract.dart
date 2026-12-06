@@ -9,8 +9,15 @@ library;
 /// MethodChannel for runtime lifecycle & management commands.
 const String kFeatherRuntimeMethodChannel = 'io.github.mjyoke1111.dsh_feather/runtime';
 
-/// EventChannel pushing live `Map<String, Object?>` runtime status & log events.
+/// EventChannel pushing live `Map<String, Object?>` runtime status & network events.
 const String kFeatherRuntimeEventChannel = 'io.github.mjyoke1111.dsh_feather/runtime_events';
+
+/// MethodChannel method names for Android Keystore secret encryption/decryption.
+const String kFeatherMethodEncryptSecret = 'encryptSecret';
+const String kFeatherMethodDecryptSecret = 'decryptSecret';
+
+/// EventChannel `type` key emitted when Android network connectivity changes.
+const String kFeatherEventTypeNetworkChanged = 'networkChanged';
 
 /// Pinned standalone arm64-v8a local runtime release hosted on GitHub Releases.
 /// Downloading this on demand keeps the APK ~15 MB instead of ~200 MB.

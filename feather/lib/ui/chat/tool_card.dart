@@ -27,6 +27,7 @@ class _ToolCardState extends State<ToolCard> {
   Timer? _resetTimer;
 
   String? _cachedArgsSource;
+  ToolStatus? _cachedArgsStatus;
   String _cachedPreview = '';
   String? _cachedPrettyArgs;
   bool _hasArgs = false;
@@ -40,7 +41,8 @@ class _ToolCardState extends State<ToolCard> {
   @override
   void didUpdateWidget(ToolCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.item.arguments != widget.item.arguments) {
+    if (oldWidget.item.arguments != widget.item.arguments ||
+        oldWidget.item.status != widget.item.status) {
       _syncArgumentsCache();
     }
   }
@@ -51,19 +53,59 @@ class _ToolCardState extends State<ToolCard> {
     super.dispose();
   }
 
+  static bool _looksLikeCompleteJson(String raw) {
+    if (raw.length < 2) return false;
+    final first = raw.codeUnitAt(0);
+    final last = raw.codeUnitAt(raw.length - 1);
+    if (!((first == 0x7B && last == 0x7D) || (first == 0x5B && last == 0x5D))) {
+      return false;
+    }
+    var depth = 0;
+    var inString = false;
+    var escaped = false;
+    for (var i = 0; i < raw.length; i++) {
+      final ch = raw.codeUnitAt(i);
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch == 0x5C) {
+          escaped = true;
+        } else if (ch == 0x22) {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch == 0x22) {
+        inString = true;
+      } else if (ch == 0x7B || ch == 0x5B) {
+        depth++;
+      } else if (ch == 0x7D || ch == 0x5D) {
+        depth--;
+        if (depth < 0) return false;
+      }
+    }
+    return !inString && depth == 0;
+  }
+
   void _syncArgumentsCache() {
     final source = widget.item.arguments;
-    if (identical(source, _cachedArgsSource) || source == _cachedArgsSource) {
+    final status = widget.item.status;
+    if ((identical(source, _cachedArgsSource) || source == _cachedArgsSource) &&
+        status == _cachedArgsStatus) {
       return;
     }
     _cachedArgsSource = source;
+    _cachedArgsStatus = status;
     _cachedPrettyArgs = null;
     final raw = source.trim();
     _hasArgs = raw.isNotEmpty;
-    _cachedPreview = _hasArgs ? _computeArgumentPreview(raw) : '';
+    _cachedPreview = _hasArgs ? _computeArgumentPreview(raw, streaming: status == ToolStatus.streaming) : '';
   }
 
-  String _computeArgumentPreview(String raw) {
+  String _computeArgumentPreview(String raw, {required bool streaming}) {
+    if (streaming || !_looksLikeCompleteJson(raw)) {
+      return _singleLine(raw);
+    }
     try {
       final decoded = jsonDecode(raw);
       if (decoded is Map) {
@@ -92,7 +134,7 @@ class _ToolCardState extends State<ToolCard> {
         }
       }
     } catch (_) {
-      // Partial streaming JSON or non-JSON string.
+      // Non-JSON or malformed tool arguments.
     }
     return _singleLine(raw);
   }
@@ -105,6 +147,9 @@ class _ToolCardState extends State<ToolCard> {
     final raw = widget.item.arguments.trim();
     if (raw.isEmpty) {
       return _cachedPrettyArgs = '';
+    }
+    if (widget.item.status == ToolStatus.streaming || !_looksLikeCompleteJson(raw)) {
+      return _cachedPrettyArgs = raw;
     }
     try {
       return _cachedPrettyArgs = _prettyJson.convert(jsonDecode(raw));

@@ -38,7 +38,7 @@ object PerformanceRules {
     }
 
     fun shouldOptimizeForSize(totalMemoryBytes: Long?, lowRam: Boolean = false): Boolean =
-        lowRam || totalMemoryBytes == null || totalMemoryBytes <= 0L || totalMemoryBytes <= MEDIUM_RAM_BYTES
+        lowRam || totalMemoryBytes == null || totalMemoryBytes <= 0L || totalMemoryBytes <= LOW_RAM_BYTES
 
     fun uvThreadpoolSize(
         totalMemoryBytes: Long?,

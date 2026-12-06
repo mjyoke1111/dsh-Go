@@ -383,6 +383,16 @@ final class _WorkerFailure {
   final String stack;
 }
 
+final _utf8Json = const Utf8Decoder(allowMalformed: true).fuse(json.decoder);
+
+Object? _tryDecodeJsonBytes(Uint8List data) {
+  try {
+    return _utf8Json.convert(data);
+  } on FormatException {
+    return null;
+  }
+}
+
 Future<void> _sessionReadWorker(_WorkerInput input) async {
   final command = ReceivePort();
   input.reply.send(_WorkerControl(command.sendPort));
@@ -404,20 +414,18 @@ Future<void> _sessionReadWorker(_WorkerInput input) async {
     }
     if (request.cookieHeader case final cookie?) req.headers.set(HttpHeaders.cookieHeader, cookie);
     req.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
-    final body = utf8.encode(
-      jsonEncode({
-        'type': 'client-request',
-        'rpcId': request.rpcId,
-        'method': endpoint,
-        'payload': {
-          'args': switch (request.kind) {
-            BackgroundListKind.sessions => {'_request': <String, Object?>{}},
-            BackgroundListKind.credentials => {'refs': request.credentialRefs},
-            _ => <String, Object?>{},
-          },
+    final body = JsonUtf8Encoder().convert({
+      'type': 'client-request',
+      'rpcId': request.rpcId,
+      'method': endpoint,
+      'payload': {
+        'args': switch (request.kind) {
+          BackgroundListKind.sessions => {'_request': <String, Object?>{}},
+          BackgroundListKind.credentials => {'refs': request.credentialRefs},
+          _ => <String, Object?>{},
         },
-      }),
-    );
+      },
+    });
     req.contentLength = body.length;
     req.add(body);
     final response = await req.close();
@@ -452,7 +460,7 @@ Future<void> _sessionReadWorker(_WorkerInput input) async {
       }
       decoded = decodeBinaryResponse(data, boundary);
     } else {
-      decoded = asMap(tryDecodeJson(utf8.decode(data, allowMalformed: true)));
+      decoded = asMap(_tryDecodeJsonBytes(data));
     }
     _checkStructure(decoded, endpoint);
     final result = readRpcEnvelope(decoded, request.rpcId, endpoint);

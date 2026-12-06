@@ -239,7 +239,26 @@ class Message {
   final Map<String, Object?> raw;
 
   /// Concatenated visible text (text parts only).
-  String get text => parts.whereType<TextPart>().map((p) => p.text).join();
+  String get text {
+    if (parts.isEmpty) return '';
+    if (parts.length == 1) {
+      final only = parts[0];
+      return only is TextPart ? only.text : '';
+    }
+    String? single;
+    StringBuffer? multi;
+    for (final part in parts) {
+      if (part is! TextPart) continue;
+      if (multi != null) {
+        multi.write(part.text);
+      } else if (single == null) {
+        single = part.text;
+      } else {
+        multi = StringBuffer(single)..write(part.text);
+      }
+    }
+    return multi?.toString() ?? single ?? '';
+  }
 
   /// Explicit final-answer text in the known pi-ai v2 replay format.
   /// Text blocks are joined for display, so any final block keeps the message.
@@ -267,7 +286,26 @@ class Message {
     return false;
   }
 
-  String get reasoning => parts.whereType<ReasoningPart>().map((p) => p.text).join();
+  String get reasoning {
+    if (parts.isEmpty) return '';
+    if (parts.length == 1) {
+      final only = parts[0];
+      return only is ReasoningPart ? only.text : '';
+    }
+    String? single;
+    StringBuffer? multi;
+    for (final part in parts) {
+      if (part is! ReasoningPart) continue;
+      if (multi != null) {
+        multi.write(part.text);
+      } else if (single == null) {
+        single = part.text;
+      } else {
+        multi = StringBuffer(single)..write(part.text);
+      }
+    }
+    return multi?.toString() ?? single ?? '';
+  }
 
   List<ToolCallPart> get toolCalls => parts.whereType<ToolCallPart>().toList(growable: false);
 }

@@ -5,6 +5,7 @@
 build/
 android/local.properties
 android/key.properties
+android/build/
 android/.gradle/
 android/captures/
 android/gradlew

@@ -3,6 +3,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'app.dart';
+import 'core/runtime_contract.dart';
+import 'runtime/runtime_bridge.dart';
+import 'runtime/runtime_controller.dart';
 import 'state/shared_prefs_provider.dart';
 
 Future<void> main() async {
@@ -12,11 +15,22 @@ Future<void> main() async {
   PaintingBinding.instance.imageCache.maximumSize = 40;
   PaintingBinding.instance.imageCache.maximumSizeBytes = 24 << 20;
 
-  final prefs = await SharedPreferences.getInstance();
+  final results = await Future.wait<Object?>([
+    SharedPreferences.getInstance(),
+    MethodChannelRuntimeBridge().getStatus().then<RuntimeStatus?>(
+      (status) => status,
+      onError: (Object _) => null,
+    ),
+  ]);
+  final prefs = results[0]! as SharedPreferences;
+  final initialStatus = results[1] as RuntimeStatus?;
 
   runApp(
     ProviderScope(
-      overrides: [sharedPreferencesProvider.overrideWithValue(prefs)],
+      overrides: [
+        sharedPreferencesProvider.overrideWithValue(prefs),
+        initialRuntimeStatusProvider.overrideWithValue(initialStatus),
+      ],
       child: const FeatherApp(),
     ),
   );

@@ -2,6 +2,48 @@
 
 This file records modifications made in the `mjyoke1111/dsh-Go` development fork relative to upstream [`ccch1mneyyy/dsh-Go`](https://github.com/ccch1mneyyy/dsh-Go).
 
+## v2.3.0 — 11× Faster Transcript Engine, Segmented Downloads, Instant Cache, Security Hardening & 12.49 MB Footprint
+
+> **Verified Release APK Size**: **`12.49 MB`** (`13,098,374 B`, **`-94.4%`** vs upstream `222.71 MB`, `-1.12 MB` vs `v2.2.0` `13.61 MB`) — `libsqlite3.so` stripped (`-845 KB`), pure vector adaptive launcher icon (`-103 KB`), unused `JetBrainsMono-Bold.ttf` removed, `--obfuscate --split-debug-info`, `localeFilters` (`en`, `zh`), V1 signing disabled (`minSdk 26`), and narrowed R8 rules.
+
+### Core Protocol & Crypto (`packages/dsh_client`, `packages/dartssh2`)
+- **11.1× Faster `ChatTranscript5000` Replay (`288.24 ms` → `25.96 ms` `append_items`; `471.28 ms` → `60.57 ms` `append_all`)**:
+  - Added O(1) `_ConcatListView` live draft projection, per-channel/per-block `_Draft` caching, materialized `_DurableFold` dirty-only tool updates with O(1) `_metaSource` getter, O(1) incremental `_openTurnEvents` turn tracing with exact oracle `tailReuse` parity, O(1) `_titleSeq` & `todos` append updates, and empty `prependHistory` fast-path.
+  - Added `WatchOptions.resumeFromSeq` for zero-flicker `isResync: true` LRU session catch-up and `ChatTranscript.clearPendingHostRequests()`.
+- **Low-Latency Framing, JSON Offload & SSH Resilience**:
+  - Lowered `carrier.dart` worker-isolate JSON threshold from 1 MiB → `96 KiB` with fused `Utf8Decoder.fuse(json.decoder)`, replaced `_socket.asyncMap` with sync-fast-path `_socket.listen`, made `_SessionWatch._onFrame` `FutureOr<void>`, added `DshMux.reconnect()` in-flight connect superseding, eliminated `asList()` `CastList` wrapping, and sped up `uuidV4()` / `Message.text` / `ToolChatItem.resultText`.
+  - Fixed `SSHKeepAlive` silent dead-socket hang on Wi-Fi↔5G transitions (`keepAliveTimeout: 10s`, `maxMissedKeepAlives: 2`), and reused per-direction `GCMBlockCipher(AESEngine())` + zero-copy `consumeView` in `SSHTransport`.
+
+### Android Native Runtime, Downloader, Extractor & Security (`feather/android/`, `runtime/`)
+- **Dynamic-Chunk Segmented Downloader (`FeatherRuntimeDownloader.kt`)**: 4–6 parallel HTTP `Range` workers with `4 MiB` work-stealing chunks, lock-free `FileChannel.write`, atomic `.part.state` chunk bitset resume, pipelined in-order SHA-256 verification, SAS 401/403 URL re-resolve, instant socket cancellation, `https -> http` downgrade blocking, strict HTTP 206 `Content-Range` validation, and crash-safe `activateRootfs` rollback preserving `/root` & `/data/ws`.
+- **Pipelined Multi-Core Extraction & Hardened Tar Security (`ParallelXZInputStream.kt`, `TarExtractor.kt`)**: Work-stealing XZ decoder pool (up to 6 cores on `>= 6 GiB` devices), 4-thread bounded producer-consumer writer pool (`Os.open(..., O_NOFOLLOW)` + `EINTR` retry + `Os.fchmod`), prefix-only symlink cache eviction (fixing 1,681-symlink cache thrash), and canonicalized `resolve()` blocking dot-segment / usr-merge symlink overwrites & hardlink escapes.
+- **Faster Boot, Keystore Encryption & `NetworkCallback` (`FeatherSecureStore.kt`, `FeatherRuntimePlugin.kt`, `FeatherLaunch.kt`, `FeatherDshProcess.kt`, `FeatherRuntimeController.kt`, `runtime/direct/*.mjs`, `runtime/boot/boot-cache.mjs`)**:
+  - Android Keystore AES-256-GCM secret encryption (`enc:v1:`), native `NetworkCallback` connectivity recovery events, cached `prepareDirect()` fingerprint, skipped `/proc` reap after clean stop, 6 GiB V8 TurboFan unlock, inline loopback ready probe, 30-minute WakeLock safety cap, expanded `FeatherLogRedactor`, Node 24 `module.flushCompileCache()` post-boot flush, immutable-root `O_NOFOLLOW` fast-path in `modules.mjs`, and deferred c-ares `Resolver` in `dns.mjs`.
+
+### Flutter UI, Instant Caching & Daily-Driver Power UX (`feather/lib/`)
+- **0ms Instant Session Switching, Frame-1 SWR Cache & 0ms Optimistic Echo**: In-memory LRU transcript cache + `resumeFromSeq`, persistent cold-start SWR previews for sessions & chat, instant optimistic `PendingUserMessage` bubbles with `requestId` reconciliation, parallel `Future.wait` attachment upload, and per-session persisted drafts (`draftsProvider`).
+- **Dual-Sliver Rendering Isolation & O(1) Markdown Fast-Path**: Split `ChatMessageList` into settled `SliverList` (`findChildIndexCallback`) + isolated live-tail `SliverToBoxAdapter`, O(1) plain-inline-delta bypass in `FeatherMarkdownSplitter`, lazy per-language `re_highlight` registration, record-keyed `FeatherSyntaxCache` cleared on memory pressure, deferred `SelectionArea` during streaming, and `Isolate.run` base64 encoding for large images.
+- **Power UX & Modular Decomposition**: Decomposed `ChatPage` and `SettingsPage` into clean scoped modules, deduplicated 3 engine log sheets, added `/` slash-command autocomplete palette, in-chat search & jump, Regenerate / Edit & Resend / Branch (`forkAt`), isolated live `TTFT · tok/s` telemetry pill, togglable subtle haptics, ETag/`304` + 6h TTL `updateCheckerProvider`, SSH TOFU host-key pinning, `HostTestCancelToken`, IME learning opt-out on secret fields, and tool-scoped "Allow Always" approvals.
+
+### CI/CD & Tooling
+- **Parallelized & Strict `feather-ci.yml` (`.github/workflows/feather-ci.yml`)**:
+  - Split the monolithic workflow into **3 parallel verification/build jobs + gated `release` job** (`dart-verify`, `kotlin-verify`, `build-apk`, `release`), cutting end-to-end CI latency ~4× while triggering on `main`, SemVer tags (`v[0-9]+.[0-9]+.[0-9]+*`), PRs (including `tooling/build-feather.sh` and `.github/workflows/feather-ci.yml`), and `workflow_dispatch`.
+  - `dart-verify`: caches `~/.pub-cache` and Flutter SDK, asserts `kFeatherAppVersion` matches `feather/pubspec.yaml` and `FeatherRuntimeRelease` matches `FeatherRuntimeDownloader.kt`, runs `flutter analyze` + `flutter test --reporter expanded` in `feather/`, and runs `dart analyze` + targeted non-companion/core `dart test` (including `feather_perf_and_resume_test.dart`) in `packages/dsh_client`.
+  - `kotlin-verify`: caches Gradle and invokes `gradle :app:testDebugUnitTest -x :app:compileFlutterBuildDebug` directly via `setup-gradle`, skipping redundant Dart compilation for a 45–60s speedup.
+  - `build-apk`: fetches the 5 tiny arm64 helpers from a compact release archive on cache miss with **unconditional SHA-256 verification of all 5 `.so` binaries**, validates all 4 signing secrets on release runs (rejecting partial or debug-signed releases), runs `tooling/build-feather.sh --strict --skip-analyze --skip-tests --max-apk-mb 14.0`, writes an APK size breakdown table to `$GITHUB_STEP_SUMMARY`, and uploads artifacts via pinned `actions/upload-artifact` (`v7.0.2`).
+  - `release`: gated on `needs: [dart-verify, kotlin-verify, build-apk]`, verifies `github.ref_name == "v${pub_ver}"` and `SHA256SUMS.txt` before publishing the clean SemVer GitHub Release.
+- **Gated Legacy & Upstream CI Workflows (`.github/workflows/ci.yml`, `.github/workflows/fork-android-apk.yml`)**:
+  - Added `github.repository == 'ccch1mneyyy/dsh-Go'` guards across all jobs in `.github/workflows/ci.yml` (including `ci-ok`) so fork pushes do not trigger 20+ failing upstream jobs.
+  - Restricted legacy v1 `.github/workflows/fork-android-apk.yml` to manual `workflow_dispatch` only; `.github/workflows/feather-ci.yml` is now the active APK CI & release workflow.
+- **Hardened & Parallel Local Builder (`tooling/build-feather.sh`)**:
+  - Fixed `--out` (and value flags) missing-argument handling under `set -u`; added `--skip-pub-get`, `--strict` (hard-fails if `aapt2`/`apksigner`/Gradle is missing), `--max-apk-mb <N>` (default `14.5`), and `--summary-md <path>`.
+  - Runs `flutter analyze && flutter test` in parallel with `./gradlew :app:testDebugUnitTest -x :app:compileFlutterBuildDebug`.
+  - Passes `--obfuscate --split-debug-info=...` for smaller release APKs, verifies both `uses-permission:` and `uses-permission-sdk-23:` against the exact 6 minimal permissions, verifies `kFeatherAppVersion` and `FeatherRuntimeRelease` Dart/Kotlin sync, asserts `libsqlite3.so` is not bundled and `assets/runtime/` has 0 entries, and documents both `bash runtime/build-runtime.sh arm64-v8a` and `python3 -I runtime/tawcroot/build.py` in helper error output.
+
+### Repo Hygiene & Documentation
+- Added `android/build/` to `feather/.gitignore`.
+- Updated `README.md`, `README.en.md`, `feather/README.md`, `ASSETS.md`, `AGENTS.md`, `CONTRIBUTING.md`, `CONTRIBUTING.en.md`, `SECURITY.md`, `SECURITY.en.md`, and `THIRD_PARTY_NOTICES.md` for `v2.3.0`: fixed stale upstream issue/security links to `mjyoke1111/dsh-Go`, added complete PRoot + Tawcroot build commands, documented `feather/` icons while removing deleted Milestone 3 ONNX speech models from `ASSETS.md`, documented `feather/` tooling & CI in `AGENTS.md`, and aligned `THIRD_PARTY_NOTICES.md` with `feather/pubspec.yaml` and AGPL-3.0 brand art licensing.
+
 ## v2.2.0 — Hyper-Speed Core, Zero-Jank Streaming & Repo Tooling Overhaul
 
 ### Performance & Architecture

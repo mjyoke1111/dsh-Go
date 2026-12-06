@@ -229,6 +229,14 @@ class SSHClient {
   /// method. Set this to null to disable automatic keep-alive messages.
   final Duration? keepAliveInterval;
 
+  /// Maximum time to wait for a single keep-alive [ping] reply before counting
+  /// it as missed.
+  final Duration keepAliveTimeout;
+
+  /// Number of consecutive missed or failed keep-alive probes before closing
+  /// the transport with a [TimeoutException].
+  final int maxMissedKeepAlives;
+
   /// Maximum time to wait for the SSH transport handshake to complete.
   final Duration? handshakeTimeout;
 
@@ -303,12 +311,15 @@ class SSHClient {
     this.onX11Forward,
     this.agentHandler,
     this.keepAliveInterval = const Duration(seconds: 10),
+    this.keepAliveTimeout = const Duration(seconds: 10),
+    this.maxMissedKeepAlives = 2,
     this.handshakeTimeout,
     this.authTimeout,
     this.disableHostkeyVerification = false,
     this.pipelineChannelRequests = false,
     String ident = 'DartSSH_2.0',
-  }) : ident = _validateIdent(ident) {
+  })  : assert(maxMissedKeepAlives >= 1, 'maxMissedKeepAlives must be at least 1'),
+        ident = _validateIdent(ident) {
     _transport = SSHTransport(
       socket,
       isServer: false,
@@ -405,7 +416,13 @@ class SSHClient {
   final _remoteForwards = <SSHRemoteForward>{};
 
   late final _keepAlive = keepAliveInterval != null
-      ? SSHKeepAlive(ping: ping, interval: keepAliveInterval!)
+      ? SSHKeepAlive(
+          ping: ping,
+          interval: keepAliveInterval!,
+          timeout: keepAliveTimeout,
+          maxMissed: maxMissedKeepAlives,
+          onTimeout: _handleKeepAliveTimeout,
+        )
       : null;
 
   SSHAuthMethod? _currentAuthMethod;
@@ -902,6 +919,7 @@ class SSHClient {
   Future<void> close() async {
     _handshakeTimeoutTimer?.cancel();
     _authTimeoutTimer?.cancel();
+    _keepAlive?.stop();
     final error = SSHStateError('SSH client closed');
     _terminatePendingOperations(error);
     _closeChannels(error);
@@ -1132,6 +1150,12 @@ class SSHClient {
       SSHAuthAbortError('Authentication timed out'),
       StackTrace.current,
     );
+  }
+
+  void _handleKeepAliveTimeout(TimeoutException error) {
+    printDebug?.call('SSHClient._handleKeepAliveTimeout: $error');
+    if (isClosed) return;
+    _transport.closeWithError(SSHSocketError(error), StackTrace.current);
   }
 
   void _handleUserauthFailure(Uint8List payload) {

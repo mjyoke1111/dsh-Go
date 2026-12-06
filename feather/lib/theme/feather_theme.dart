@@ -149,12 +149,14 @@ abstract final class FeatherStyle {
     double height = 1.5,
     FontWeight fontWeight = FontWeight.w400,
     Color? color,
+    List<FontFeature>? fontFeatures,
   }) => TextStyle(
     fontFamily: monoFamily,
     fontSize: fontSize,
     height: height,
     fontWeight: fontWeight,
     color: color,
+    fontFeatures: fontFeatures,
   );
 }
 
@@ -239,7 +241,7 @@ abstract final class FeatherTheme {
       canvasColor: c.bg,
       dividerColor: c.border,
       shadowColor: Colors.transparent,
-      splashFactory: InkSparkle.splashFactory,
+      splashFactory: InkRipple.splashFactory,
       textTheme: textTheme,
       extensions: [c],
       appBarTheme: AppBarTheme(

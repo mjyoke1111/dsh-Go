@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive launcher icon foreground (API 26+): DSH Feather vector glyph matching assets/brand/dsh_feather.svg. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:pathData="M76.4,25C79.8,31.4 79.4,40.4 76.2,48C72.6,48.8 67.2,50.8 64.4,53C68.6,53 73,53.9 75,55.2C73,67.2 64.8,77.8 52.4,79.6C43.4,80.9 34.4,79.6 27.6,80.4C26.2,80.5 25.6,79.4 26.4,78.1C28,75.6 29,73.2 28.8,70.6C27.4,62.4 29.8,52.8 36.4,44.8C40.2,44.6 45.4,43.8 48.4,43C44.6,41.2 41.4,39.8 40.2,38.8C48.8,29.8 62.2,24.4 76.4,25Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="28"
+                android:startY="78"
+                android:endX="76"
+                android:endY="26">
+                <item android:offset="0" android:color="#FFD8E5FF" />
+                <item android:offset="1" android:color="#FFFFFFFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path android:pathData="M74.8,26.8C77.2,32.2 77,39.2 74.6,46.2C67,48.6 57.6,52.6 47.8,58.6C40,63.4 34.4,68.4 30.8,72.4C29.8,64.4 31.8,55 37.8,46.8C41.8,46.4 47,45.2 51.2,43.4C47.2,41 44,39.6 42.8,38.8C50.6,31.4 62.6,26.4 74.8,26.8Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="32"
+                android:startY="68"
+                android:endX="74"
+                android:endY="28">
+                <item android:offset="0" android:color="#FFEEF4FF" />
+                <item android:offset="1" android:color="#FFFFFFFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path android:pathData="M72.8,56.6C70.8,66.2 63.4,75.8 52.2,77.7C44.6,78.9 37.6,78 32.6,76.6C37.4,71 44.4,65 53.2,60C60.4,55.8 67.4,54.8 72.8,56.6Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="34"
+                android:startY="76"
+                android:endX="72"
+                android:endY="56">
+                <item android:offset="0" android:color="#FFC3D6FF" />
+                <item android:offset="1" android:color="#FFEAF1FF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path android:pathData="M77.2,67.6C79.63,67.6 81.6,69.57 81.6,72C81.6,74.43 79.63,76.4 77.2,76.4C74.77,76.4 72.8,74.43 72.8,72C72.8,69.57 74.77,67.6 77.2,67.6Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="76"
+                android:centerY="70.5"
+                android:gradientRadius="6">
+                <item android:offset="0" android:color="#FFFFFFFF" />
+                <item android:offset="1" android:color="#FFCFE0FF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

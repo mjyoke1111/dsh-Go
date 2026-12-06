@@ -21,6 +21,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'binary_response.dart';
 import 'connection.dart';
@@ -145,17 +146,14 @@ class DshHttpCarrier extends DshCarrier {
       'method': endpoint,
       'payload': {'args': args},
     };
-    tracer?.call(DshTraceEntry('out', 'rpc', envelope));
+    if (tracer case final trace?) trace(DshTraceEntry('out', 'rpc', envelope));
     final response = await connection.postJson('/api/$endpoint', envelope, timeout: timeout);
     if (response.statusCode != 200) {
-      tracer?.call(
-        DshTraceEntry('in', 'rpc', {'endpoint': endpoint, 'status': response.statusCode, 'body': response.text}),
-      );
-      throw DshHttpException(
-        response.statusCode,
-        httpRpcStatusMessage(response.statusCode, endpoint),
-        body: response.text,
-      );
+      final text = response.text;
+      if (tracer case final trace?) {
+        trace(DshTraceEntry('in', 'rpc', {'endpoint': endpoint, 'status': response.statusCode, 'body': text}));
+      }
+      throw DshHttpException(response.statusCode, httpRpcStatusMessage(response.statusCode, endpoint), body: text);
     }
     final Map<String, Object?>? decoded;
     if (response.contentType == 'multipart/form-data') {
@@ -169,20 +167,20 @@ class DshHttpCarrier extends DshCarrier {
       }
       decoded = decodeBinaryResponse(response.body, boundary);
     } else {
-      final json = endpoint == 'session/page' && response.body.length < _largeJson
-          ? _parseJsonBody(response.body)
-          : _decodeJsonText(response.text);
+      final json = _decodeJsonBody(response.body);
       decoded = asMap(json is Future<Object?> ? await json : json);
     }
-    tracer?.call(
-      DshTraceEntry(
-        'in',
-        'rpc',
-        response.contentType == 'multipart/form-data'
-            ? {'endpoint': endpoint, 'binaryBytes': response.body.length}
-            : {'endpoint': endpoint, 'body': decoded},
-      ),
-    );
+    if (tracer case final trace?) {
+      trace(
+        DshTraceEntry(
+          'in',
+          'rpc',
+          response.contentType == 'multipart/form-data'
+              ? {'endpoint': endpoint, 'binaryBytes': response.body.length}
+              : {'endpoint': endpoint, 'body': decoded},
+        ),
+      );
+    }
     return readRpcEnvelope(decoded, rpcId, endpoint);
   }
 
@@ -207,35 +205,44 @@ class _WebSocketMuxLink implements DshMuxLink {
   final WebSocket _socket;
   final DshTracer? _tracer;
   DshMuxLossHandler? _onLost;
+  StreamSubscription<dynamic>? _sub;
   bool _lost = false;
 
   @override
   void start({required DshMuxFrameHandler onFrame, required DshMuxLossHandler onLost}) {
     _onLost = onLost;
-    final frames = _socket.asyncMap((data) => _lost ? null : _decodeMuxFrame(data));
-    frames.listen(
-      (decoded) {
+    _sub = _socket.listen(
+      (data) {
         if (_lost) return;
-        final frame = asMap(decoded);
-        final streamId = asString(frame?['streamId']);
-        final type = asString(frame?['type']);
-        if (frame == null ||
-            streamId == null ||
-            streamId.isEmpty ||
-            (type != 'item' && type != 'end' && type != 'error')) {
-          _protocolFailure('invalid Remote stream frame');
+        final FutureOr<Object?> decoded;
+        try {
+          decoded = _decodeMuxFrame(data);
+        } on Object catch (error) {
+          _handleStreamError(error);
           return;
         }
-        _tracer?.call(DshTraceEntry('in', 'mux', frame));
-        onFrame(frame);
-      },
-      onError: (Object error) {
-        if (error is DshProtocolException) {
-          _protocolFailure(error.message);
-        } else {
-          _lose(DshCarrierLostException('WebSocket error: $error'), null);
+        if (decoded is Future<Object?>) {
+          _sub?.pause();
+          unawaited(
+            decoded.then(
+              (value) {
+                if (_lost) return;
+                try {
+                  _deliverDecoded(value, onFrame);
+                } on Object catch (error, stackTrace) {
+                  Zone.current.handleUncaughtError(error, stackTrace);
+                } finally {
+                  if (!_lost) _sub?.resume();
+                }
+              },
+              onError: (Object error) => _handleStreamError(error),
+            ),
+          );
+          return;
         }
+        _deliverDecoded(decoded, onFrame);
       },
+      onError: _handleStreamError,
       onDone: () => _lose(
         DshCarrierLostException(
           'WebSocket closed (${_socket.closeCode ?? 'no code'} ${_socket.closeReason ?? ''})'.trim(),
@@ -244,11 +251,43 @@ class _WebSocketMuxLink implements DshMuxLink {
       ),
       cancelOnError: true,
     );
+    if (_lost) {
+      final sub = _sub;
+      _sub = null;
+      if (sub != null) unawaited(sub.cancel());
+    }
+  }
+
+  void _deliverDecoded(Object? decoded, DshMuxFrameHandler onFrame) {
+    if (_lost) return;
+    final frame = asMap(decoded);
+    final streamId = asString(frame?['streamId']);
+    final type = asString(frame?['type']);
+    if (frame == null ||
+        streamId == null ||
+        streamId.isEmpty ||
+        (type != 'item' && type != 'end' && type != 'error')) {
+      _protocolFailure('invalid Remote stream frame');
+      return;
+    }
+    if (_tracer case final trace?) trace(DshTraceEntry('in', 'mux', frame));
+    onFrame(frame);
+  }
+
+  void _handleStreamError(Object error) {
+    if (error is DshProtocolException) {
+      _protocolFailure(error.message);
+    } else {
+      _lose(DshCarrierLostException('WebSocket error: $error'), null);
+    }
   }
 
   void _lose(DshCarrierLostException failure, Object? cause) {
     if (_lost) return;
     _lost = true;
+    final sub = _sub;
+    _sub = null;
+    if (sub != null) unawaited(sub.cancel());
     _onLost?.call(failure, cause);
   }
 
@@ -258,7 +297,7 @@ class _WebSocketMuxLink implements DshMuxLink {
   }
 
   void _send(Map<String, Object?> frame) {
-    _tracer?.call(DshTraceEntry('out', 'mux', frame));
+    if (_tracer case final trace?) trace(DshTraceEntry('out', 'mux', frame));
     _socket.add(jsonEncode(frame));
   }
 
@@ -278,17 +317,20 @@ class _WebSocketMuxLink implements DshMuxLink {
   @override
   Future<void> close(int code, String reason) async {
     _lost = true;
+    final sub = _sub;
+    _sub = null;
+    if (sub != null) unawaited(sub.cancel());
     await _socket.close(code, reason);
   }
 }
 
 FutureOr<Object?> _decodeMuxFrame(Object? data) {
   if (data is! String) throw const DshProtocolException('binary WebSocket message');
-  // asyncMap preserves the order of small frames around the worker.
+  // Pausing the socket subscription preserves the order of small frames around the worker.
   return _decodeJsonText(data);
 }
 
-const _largeJson = 1024 * 1024;
+const _largeJson = 96 * 1024;
 final _utf8Json = const Utf8Decoder(allowMalformed: true).fuse(json.decoder);
 
 Object? _parseJsonBody(List<int> bytes) {
@@ -297,6 +339,13 @@ Object? _parseJsonBody(List<int> bytes) {
   } on FormatException {
     return null;
   }
+}
+
+/// Decodes an HTTP JSON body directly from UTF-8 bytes without an intermediate
+/// UI-thread String; large payloads run in a worker isolate.
+FutureOr<Object?> _decodeJsonBody(Uint8List bytes) {
+  if (bytes.length < _largeJson) return _parseJsonBody(bytes);
+  return Isolate.run(() => _parseJsonBody(bytes), debugName: 'dsh-large-json');
 }
 
 /// Large JSON (follow snapshots, HTTP results with images) must not block

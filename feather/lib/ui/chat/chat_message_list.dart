@@ -1,0 +1,522 @@
+import 'dart:async';
+
+import 'package:dsh_client/dsh_client.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollCacheExtent;
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../state/chat_state.dart';
+import '../../theme/feather_theme.dart';
+import 'chat_message_items.dart';
+import 'empty_chat_canvas.dart';
+
+/// High-performance chat message canvas backed by a multi-sliver [CustomScrollView].
+///
+/// Splits settled transcript history (`SliverList` with O(1) memoized
+/// `findChildIndexCallback`) from the live streaming tail + optimistic pending
+/// messages (`SliverToBoxAdapter`) so 32ms streaming deltas rebuild ZERO
+/// settled message rows.
+class ChatMessageList extends ConsumerStatefulWidget {
+  const ChatMessageList({
+    super.key,
+    required this.onViewLogs,
+    required this.onConnectRemote,
+    required this.onOpenSettings,
+    required this.onEditUserMessage,
+    required this.onRegenerate,
+    required this.onBranchFromItem,
+    this.searchMatchKeys = const <String>{},
+    this.activeSearchMatchKey,
+    this.activeSearchItemIndex = -1,
+    this.searchTotalItems = 0,
+    this.searchScrollNonce = 0,
+  });
+
+  final Future<void> Function() onViewLogs;
+  final Future<void> Function() onConnectRemote;
+  final VoidCallback onOpenSettings;
+  final ValueChanged<UserChatItem> onEditUserMessage;
+  final VoidCallback onRegenerate;
+  final ValueChanged<ChatItem> onBranchFromItem;
+  final Set<String> searchMatchKeys;
+  final String? activeSearchMatchKey;
+  final int activeSearchItemIndex;
+  final int searchTotalItems;
+  final int searchScrollNonce;
+
+  @override
+  ConsumerState<ChatMessageList> createState() => _ChatMessageListState();
+}
+
+class _ChatMessageListState extends ConsumerState<ChatMessageList> {
+  final ScrollController _scrollController = ScrollController();
+  final ValueNotifier<bool> _showScrollToBottom = ValueNotifier<bool>(false);
+  final Map<String, GlobalKey> _searchAnchorKeys = <String, GlobalKey>{};
+
+  String? _lastSessionId;
+  bool _lastWasEmpty = true;
+  int _lastSettledCount = 0;
+  int _lastPendingCount = 0;
+  bool _scrollScheduled = false;
+  bool _scrollImmediate = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _scrollController.addListener(_onScrollChanged);
+    _syncSearchAnchorKeys();
+    final initial = ref.read(chatProvider);
+    _lastSessionId = initial.sessionId;
+    _lastSettledCount = initial.settledItems.length;
+    _lastPendingCount = initial.pendingMessages.length;
+    _lastWasEmpty =
+        initial.settledItems.isEmpty &&
+        initial.liveStreamingItem == null &&
+        initial.pendingMessages.isEmpty;
+    if (!_lastWasEmpty) {
+      _scrollToBottomIfNear(immediate: true, force: true);
+    }
+  }
+
+  @override
+  void didUpdateWidget(ChatMessageList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncSearchAnchorKeys();
+    if (widget.activeSearchMatchKey != null &&
+        (widget.activeSearchMatchKey != oldWidget.activeSearchMatchKey ||
+            widget.searchScrollNonce != oldWidget.searchScrollNonce)) {
+      _scrollToMatch(
+        widget.activeSearchMatchKey!,
+        widget.activeSearchItemIndex,
+        widget.searchTotalItems,
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollController.removeListener(_onScrollChanged);
+    _scrollController.dispose();
+    _showScrollToBottom.dispose();
+    super.dispose();
+  }
+
+  void _syncSearchAnchorKeys() {
+    if (widget.searchMatchKeys.isEmpty) {
+      if (_searchAnchorKeys.isNotEmpty) {
+        _searchAnchorKeys.clear();
+      }
+      return;
+    }
+    _searchAnchorKeys.removeWhere((k, _) => !widget.searchMatchKeys.contains(k));
+    for (final key in widget.searchMatchKeys) {
+      _searchAnchorKeys.putIfAbsent(key, GlobalKey.new);
+    }
+  }
+
+  void _onScrollChanged() {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    final shouldShow = pos.maxScrollExtent - pos.pixels > 220;
+    if (shouldShow != _showScrollToBottom.value) {
+      _showScrollToBottom.value = shouldShow;
+    }
+  }
+
+  void _scrollToBottom() {
+    if (!_scrollController.hasClients) return;
+    unawaited(
+      _scrollController.animateTo(
+        _scrollController.position.maxScrollExtent,
+        duration: FeatherStyle.animMedium,
+        curve: FeatherStyle.animCurve,
+      ),
+    );
+  }
+
+  void _scrollToBottomIfNear({required bool immediate, bool force = false}) {
+    if (!force) {
+      if (!_scrollController.hasClients) return;
+      final pos = _scrollController.position;
+      if (pos.maxScrollExtent - pos.pixels >= 180) return;
+    }
+    _scrollImmediate = _scrollImmediate || immediate;
+    if (_scrollScheduled) return;
+    _scrollScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final useJump = _scrollImmediate;
+      _scrollScheduled = false;
+      _scrollImmediate = false;
+      if (!mounted || !_scrollController.hasClients) return;
+      final target = _scrollController.position.maxScrollExtent;
+      if (useJump) {
+        if (_scrollController.position.pixels != target) {
+          _scrollController.jumpTo(target);
+        }
+        if (_showScrollToBottom.value) {
+          _showScrollToBottom.value = false;
+        }
+      } else {
+        unawaited(
+          _scrollController.animateTo(
+            target,
+            duration: FeatherStyle.animFast,
+            curve: FeatherStyle.animCurve,
+          ),
+        );
+      }
+    });
+  }
+
+  void _scrollToMatch(String matchKey, int itemIndex, int totalItems) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final anchorCtx = _searchAnchorKeys[matchKey]?.currentContext;
+      if (anchorCtx != null) {
+        unawaited(
+          Scrollable.ensureVisible(
+            anchorCtx,
+            duration: FeatherStyle.animMedium,
+            curve: FeatherStyle.animCurve,
+            alignment: 0.25,
+          ),
+        );
+        return;
+      }
+      if (!_scrollController.hasClients || itemIndex < 0 || totalItems <= 1) return;
+      final fraction = (itemIndex / (totalItems - 1)).clamp(0.0, 1.0);
+      final estimate = fraction * _scrollController.position.maxScrollExtent;
+      _scrollController.jumpTo(estimate.clamp(0.0, _scrollController.position.maxScrollExtent));
+
+      // Refine once the target region mounts in the lazy sliver.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final mountedCtx = _searchAnchorKeys[matchKey]?.currentContext;
+        if (mountedCtx != null) {
+          unawaited(
+            Scrollable.ensureVisible(
+              mountedCtx,
+              duration: FeatherStyle.animFast,
+              curve: FeatherStyle.animCurve,
+              alignment: 0.25,
+            ),
+          );
+        }
+      });
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen<(String?, int, AssistantChatItem?, int, bool)>(
+      chatProvider.select(
+        (s) => (
+          s.sessionId,
+          s.settledItems.length,
+          s.liveStreamingItem,
+          s.pendingMessages.length,
+          s.running,
+        ),
+      ),
+      (previous, next) {
+        final (sessionId, settledCount, liveItem, pendingCount, running) = next;
+        final isEmpty = settledCount == 0 && liveItem == null && pendingCount == 0;
+        final prevSessionId = previous != null ? previous.$1 : _lastSessionId;
+        final prevWasEmpty = previous != null
+            ? (previous.$2 == 0 && previous.$3 == null && previous.$4 == 0)
+            : _lastWasEmpty;
+        final sessionChanged = sessionId != prevSessionId;
+        final becameNonEmpty = prevWasEmpty && !isEmpty;
+
+        if ((isEmpty || sessionChanged) && _showScrollToBottom.value) {
+          _showScrollToBottom.value = false;
+        }
+        final addedPending = pendingCount > _lastPendingCount;
+        final countChanged = settledCount != _lastSettledCount || pendingCount != _lastPendingCount;
+        _lastSessionId = sessionId;
+        _lastWasEmpty = isEmpty;
+        _lastSettledCount = settledCount;
+        _lastPendingCount = pendingCount;
+
+        if (!isEmpty && (sessionChanged || becameNonEmpty)) {
+          _scrollToBottomIfNear(immediate: true, force: true);
+        } else if (addedPending) {
+          _scrollToBottomIfNear(immediate: false, force: true);
+        } else if (countChanged || liveItem != null || running) {
+          _scrollToBottomIfNear(immediate: liveItem != null || running);
+        }
+      },
+    );
+
+    final isEmpty = ref.watch(
+      chatProvider.select(
+        (s) => s.settledItems.isEmpty && s.liveStreamingItem == null && s.pendingMessages.isEmpty,
+      ),
+    );
+
+    if (isEmpty) {
+      return EmptyChatCanvas(
+        onViewLogs: widget.onViewLogs,
+        onConnectRemote: widget.onConnectRemote,
+        onOpenSettings: widget.onOpenSettings,
+      );
+    }
+
+    return Stack(
+      children: [
+        CustomScrollView(
+          controller: _scrollController,
+          scrollCacheExtent: const ScrollCacheExtent.pixels(600),
+          slivers: [
+            const SliverToBoxAdapter(child: SizedBox(height: 12)),
+            const _HistoryHeaderSliver(),
+            _SettledItemsSliver(
+              searchMatchKeys: widget.searchMatchKeys,
+              activeSearchMatchKey: widget.activeSearchMatchKey,
+              searchAnchorKeys: _searchAnchorKeys,
+              onEditUserMessage: widget.onEditUserMessage,
+              onRegenerate: widget.onRegenerate,
+              onBranchFromItem: widget.onBranchFromItem,
+            ),
+            _LiveTailSliver(
+              searchMatchKeys: widget.searchMatchKeys,
+              activeSearchMatchKey: widget.activeSearchMatchKey,
+              searchAnchorKeys: _searchAnchorKeys,
+            ),
+            const SliverToBoxAdapter(child: SizedBox(height: 16)),
+          ],
+        ),
+        Positioned(
+          bottom: 12,
+          left: 0,
+          right: 0,
+          child: ValueListenableBuilder<bool>(
+            valueListenable: _showScrollToBottom,
+            builder: (context, show, _) {
+              if (!show) return const SizedBox.shrink();
+              final colors = context.featherColors;
+              return Center(
+                child: Tooltip(
+                  message: 'Scroll to bottom',
+                  child: Material(
+                    color: colors.surface,
+                    shape: CircleBorder(side: BorderSide(color: colors.border, width: 1)),
+                    child: InkWell(
+                      customBorder: const CircleBorder(),
+                      onTap: _scrollToBottom,
+                      child: SizedBox.square(
+                        dimension: 34,
+                        child: Icon(Icons.arrow_downward_rounded, size: 18, color: colors.inkSecondary),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _HistoryHeaderSliver extends ConsumerWidget {
+  const _HistoryHeaderSliver();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final (hasMoreHistory, loadingHistory) = ref.watch(
+      chatProvider.select((s) => (s.hasMoreHistory, s.loadingHistory)),
+    );
+    if (!hasMoreHistory) {
+      return const SliverToBoxAdapter(child: SizedBox.shrink());
+    }
+    final c = context.featherColors;
+    return SliverToBoxAdapter(
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: Center(
+          child: OutlinedButton(
+            onPressed: loadingHistory
+                ? null
+                : () => unawaited(ref.read(chatProvider.notifier).loadOlderHistory()),
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(0, 34),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              textStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
+            ),
+            child: loadingHistory
+                ? SizedBox.square(
+                    dimension: 14,
+                    child: CircularProgressIndicator(strokeWidth: 1.7, color: c.accent),
+                  )
+                : const Text('Load earlier messages'),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SettledItemsSliver extends ConsumerStatefulWidget {
+  const _SettledItemsSliver({
+    required this.searchMatchKeys,
+    required this.activeSearchMatchKey,
+    required this.searchAnchorKeys,
+    required this.onEditUserMessage,
+    required this.onRegenerate,
+    required this.onBranchFromItem,
+  });
+
+  final Set<String> searchMatchKeys;
+  final String? activeSearchMatchKey;
+  final Map<String, GlobalKey> searchAnchorKeys;
+  final ValueChanged<UserChatItem> onEditUserMessage;
+  final VoidCallback onRegenerate;
+  final ValueChanged<ChatItem> onBranchFromItem;
+
+  @override
+  ConsumerState<_SettledItemsSliver> createState() => _SettledItemsSliverState();
+}
+
+class _SettledItemsSliverState extends ConsumerState<_SettledItemsSliver> {
+  List<ChatItem>? _memoizedItems;
+  Map<String, int> _indexByKey = const <String, int>{};
+  String? _lastAssistantKey;
+
+  void _syncIndexCache(List<ChatItem> items) {
+    if (identical(_memoizedItems, items)) return;
+    _memoizedItems = items;
+    final map = <String, int>{};
+    String? lastAssistant;
+    for (var i = 0; i < items.length; i++) {
+      final item = items[i];
+      map[item.key] = i;
+      if (item is AssistantChatItem) {
+        lastAssistant = item.key;
+      }
+    }
+    _indexByKey = map;
+    _lastAssistantKey = lastAssistant;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final (settledItems, hasLiveStreaming, running) = ref.watch(
+      chatProvider.select((s) => (s.settledItems, s.liveStreamingItem != null, s.running)),
+    );
+    _syncIndexCache(settledItems);
+
+    final indexByKey = _indexByKey;
+    final lastAssistantKey = _lastAssistantKey;
+
+    return SliverList(
+      delegate: SliverChildBuilderDelegate(
+        (context, index) {
+          final item = settledItems[index];
+          final keyStr = item.key;
+          final isMatch = widget.searchMatchKeys.contains(keyStr);
+          final isActiveMatch = widget.activeSearchMatchKey == keyStr;
+          final anchorKey = isMatch ? widget.searchAnchorKeys[keyStr] : null;
+          final itemView = ChatItemView(
+            item: item,
+            isLastAssistant: !hasLiveStreaming && keyStr == lastAssistantKey,
+            running: running,
+            isSearchMatch: isMatch,
+            isActiveSearchMatch: isActiveMatch,
+            onEditUserMessage: widget.onEditUserMessage,
+            onRegenerate: widget.onRegenerate,
+            onBranchFromItem: widget.onBranchFromItem,
+          );
+
+          return RepaintBoundary(
+            key: ValueKey<String>(keyStr),
+            child: anchorKey == null
+                ? itemView
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SizedBox(key: anchorKey, height: 0),
+                      itemView,
+                    ],
+                  ),
+          );
+        },
+        childCount: settledItems.length,
+        addAutomaticKeepAlives: false,
+        findChildIndexCallback: (Key key) {
+          if (key is ValueKey<String>) {
+            return indexByKey[key.value];
+          }
+          return null;
+        },
+      ),
+    );
+  }
+}
+
+class _LiveTailSliver extends ConsumerWidget {
+  const _LiveTailSliver({
+    required this.searchMatchKeys,
+    required this.activeSearchMatchKey,
+    required this.searchAnchorKeys,
+  });
+
+  final Set<String> searchMatchKeys;
+  final String? activeSearchMatchKey;
+  final Map<String, GlobalKey> searchAnchorKeys;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final (liveItem, pendingMessages) = ref.watch(
+      chatProvider.select((s) => (s.liveStreamingItem, s.pendingMessages)),
+    );
+
+    if (liveItem == null && pendingMessages.isEmpty) {
+      return const SliverToBoxAdapter(child: SizedBox.shrink());
+    }
+
+    return SliverToBoxAdapter(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (liveItem != null)
+            RepaintBoundary(
+              key: ValueKey<String>(liveItem.key),
+              child: _wrapLiveWithAnchor(liveItem),
+            ),
+          for (final msg in pendingMessages)
+            RepaintBoundary(
+              key: ValueKey<String>('pending-${msg.requestId}'),
+              child: PendingUserMessageBubble(message: msg),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _wrapLiveWithAnchor(AssistantChatItem liveItem) {
+    final keyStr = liveItem.key;
+    final isMatch = searchMatchKeys.contains(keyStr);
+    final isActiveMatch = activeSearchMatchKey == keyStr;
+    final anchorKey = isMatch ? searchAnchorKeys[keyStr] : null;
+    final view = ChatItemView(
+      item: liveItem,
+      isLastAssistant: true,
+      running: true,
+      isSearchMatch: isMatch,
+      isActiveSearchMatch: isActiveMatch,
+    );
+    if (anchorKey == null) return view;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(key: anchorKey, height: 0),
+        view,
+      ],
+    );
+  }
+}

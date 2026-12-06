@@ -122,8 +122,24 @@ final class ToolChatItem extends ChatItem {
     this.failure,
     this.approvalOutcome,
     this.pendingApproval,
-    this.meta,
-  });
+    Object? meta,
+  }) : _meta = meta,
+       _metaSource = null;
+
+  const ToolChatItem._({
+    required this.callId,
+    required this.name,
+    required this.arguments,
+    required this.status,
+    this.seq,
+    this.phoneRunId,
+    this.resultParts = const [],
+    this.failure,
+    this.approvalOutcome,
+    this.pendingApproval,
+    ToolResultEvent? metaSource,
+  }) : _meta = null,
+       _metaSource = metaSource;
 
   final String callId;
   final String name;
@@ -139,9 +155,31 @@ final class ToolChatItem extends ChatItem {
 
   /// Answer this with `DshClient.respondApproval` to unblock the call.
   final ApprovalRequest? pendingApproval;
-  final Object? meta;
+  final Object? _meta;
+  final ToolResultEvent? _metaSource;
 
-  String get resultText => resultParts.whereType<TextPart>().map((p) => p.text).join();
+  Object? get meta => _metaSource != null ? _metaSource.meta : _meta;
+
+  String get resultText {
+    if (resultParts.isEmpty) return '';
+    if (resultParts.length == 1) {
+      final only = resultParts[0];
+      return only is TextPart ? only.text : '';
+    }
+    String? single;
+    StringBuffer? multi;
+    for (final part in resultParts) {
+      if (part is! TextPart) continue;
+      if (multi != null) {
+        multi.write(part.text);
+      } else if (single == null) {
+        single = part.text;
+      } else {
+        multi = StringBuffer(single)..write(part.text);
+      }
+    }
+    return multi?.toString() ?? single ?? '';
+  }
 
   @override
   String get key => name == 'mcp__phone__task' && seq != null ? 'phone-call:$seq:$callId' : 't$callId';
@@ -182,6 +220,7 @@ class ChatTranscript {
   List<TurnTrace>? _traces;
   List<TurnTrace> _previousTraces = const [];
   List<TurnTrace>? _completedTracePrefix;
+  List<SessionLogEvent>? _openTurnEvents;
   ({List<TodoItem>? todos})? _todos;
   ({GoalProjection? goal})? _goal;
   bool? _runningOverride;
@@ -189,6 +228,7 @@ class ChatTranscript {
   SessionProjections projections = SessionProjections.empty;
   SessionHeader? header;
   String? _title;
+  int? _titleSeq;
   int cursor = -1;
 
   /// Older history exists before [oldestSeq]; load it with `history()`.
@@ -202,6 +242,15 @@ class ChatTranscript {
   /// Pending approvals for this session, keyed by eventId.
   Map<String, ApprovalRequest> get pendingApprovals => Map.unmodifiable(_approvals);
   Map<String, UserQuestionRequest> get pendingQuestions => Map.unmodifiable(_questions);
+
+  /// Clears pending host requests (`_approvals` and `_questions`) and invalidates
+  /// cached item views so a resumed session watch repopulates only live requests.
+  void clearPendingHostRequests() {
+    _approvals.clear();
+    _questions.clear();
+    _durable = null;
+    _items = null;
+  }
 
   /// Prompts accepted by the Host but not yet in the transcript: steering
   /// messages (picked up at the running turn's next step) first, then those
@@ -236,13 +285,64 @@ class ChatTranscript {
 
   List<TurnTrace> _buildTraces() {
     final prefix = _completedTracePrefix;
-    final traces = prefix == null || prefix.isEmpty
-        ? traceTurns(_log.values, reuse: _previousTraces)
-        : [...prefix, ...traceTurns(_traceEventsAfter(prefix.last.endSeq!), reuse: _previousTraces)];
-    // Own this list: callers may mutate the growable result returned by turns.
-    // An implicit interrupted turn has no endSeq and cannot bound a prefix.
-    _completedTracePrefix = traces.takeWhile((trace) => trace.endSeq != null).toList(growable: false);
-    return traces;
+    if (prefix == null) {
+      final traces = traceTurns(_log.values, reuse: _previousTraces);
+      // Own this list: callers may mutate the growable result returned by turns.
+      // An implicit interrupted turn has no endSeq and cannot bound a prefix.
+      final completed = <TurnTrace>[];
+      for (final trace in traces) {
+        if (trace.endSeq == null) break;
+        completed.add(trace);
+      }
+      _completedTracePrefix = completed;
+      _openTurnEvents = completed.isEmpty
+          ? List<SessionLogEvent>.of(_log.values)
+          : _traceEventsAfter(completed.last.endSeq!).toList();
+      return traces;
+    }
+
+    final openEvents = _openTurnEvents!;
+    if (openEvents.isEmpty) {
+      return List<TurnTrace>.of(prefix);
+    }
+    List<TurnTrace> tailReuse = const [];
+    if (_previousTraces.length > prefix.length) {
+      List<TurnTrace>? extra;
+      for (var i = prefix.length; i < _previousTraces.length; i++) {
+        final prev = _previousTraces[i];
+        if (!prev.running) {
+          (extra ??= <TurnTrace>[]).add(prev);
+        }
+      }
+      if (extra != null) tailReuse = extra;
+    }
+    final tail = traceTurns(openEvents, reuse: tailReuse);
+    var settled = 0;
+    while (settled < tail.length && tail[settled].endSeq != null) {
+      settled++;
+    }
+    if (settled > 0) {
+      for (var i = 0; i < settled; i++) {
+        prefix.add(tail[i]);
+      }
+      final cutoff = prefix.last.endSeq!;
+      var keepFrom = 0;
+      while (keepFrom < openEvents.length && openEvents[keepFrom].seq <= cutoff) {
+        keepFrom++;
+      }
+      if (keepFrom >= openEvents.length) {
+        openEvents.clear();
+      } else if (keepFrom > 0) {
+        openEvents.removeRange(0, keepFrom);
+      }
+    }
+    if (settled >= tail.length) {
+      return List<TurnTrace>.of(prefix);
+    }
+    return <TurnTrace>[
+      ...prefix,
+      for (var i = settled; i < tail.length; i++) tail[i],
+    ];
   }
 
   Iterable<SessionLogEvent> _traceEventsAfter(int boundary) sync* {
@@ -277,11 +377,13 @@ class ChatTranscript {
   void _logChanged({SessionLogEvent? appended}) {
     if (appended == null) {
       _completedTracePrefix = null;
+      _openTurnEvents = null;
       _durableFold = null;
       _durableTail.clear();
       _derivedRunning = null;
     } else {
       if (_durableFold != null) _durableTail.add(appended);
+      if (_openTurnEvents != null) _openTurnEvents!.add(appended);
       if (_derivedRunning != null) {
         if (appended is TurnStartedEvent) _derivedRunning = true;
         if (appended is TurnEndedEvent) _derivedRunning = false;
@@ -297,7 +399,18 @@ class ChatTranscript {
     _traces = null;
     // Only these appended events change the two projections. Snapshots,
     // history and replacements still invalidate both through appended == null.
-    if (appended == null || appended is TodoWriteEvent || appended is TurnStartedEvent) _todos = null;
+    if (appended == null) {
+      _todos = null;
+    } else if (_todos != null) {
+      final after = projections.has('todos') ? projections.asOfSeq : -1;
+      if (appended.seq > after) {
+        if (appended is TodoWriteEvent) {
+          _todos = (todos: appended.todos);
+        } else if (appended is TurnStartedEvent) {
+          _todos = (todos: null);
+        }
+      }
+    }
     if (appended == null ||
         appended.type == 'goal/change' ||
         (appended.type == 'user/message' && asMap(appended.data['source'])?['kind'] == 'goal')) {
@@ -311,14 +424,24 @@ class ChatTranscript {
     if (_items case final cached?) return cached;
     // A draft shares its step's row key with the message it commits to; keys stay unique when a step
     // is already committed or has more than one live attempt (the latest keeps the key).
-    final latest = {for (final draft in _drafts.values) draft.rowKey: draft};
-    for (final item in durable.whereType<AssistantChatItem>()) {
-      latest.remove(item.key);
+    final durableKeys = _durableFold!.messageKeys;
+    final List<ChatItem> draftItems;
+    if (_drafts.length == 1) {
+      final draft = _drafts.values.first;
+      draftItems = draft.items(useRowKey: !durableKeys.contains(draft.rowKey));
+    } else {
+      final latest = <String, _Draft>{};
+      for (final draft in _drafts.values) {
+        if (!durableKeys.contains(draft.rowKey)) {
+          latest[draft.rowKey] = draft;
+        }
+      }
+      draftItems = [
+        for (final draft in _drafts.values) ...draft.items(useRowKey: identical(latest[draft.rowKey], draft)),
+      ];
     }
-    return _items = [
-      ...durable,
-      for (final draft in _drafts.values) ...draft.items(useRowKey: identical(latest[draft.rowKey], draft)),
-    ];
+    if (draftItems.isEmpty) return _items = durable;
+    return _items = _ConcatListView(durable, draftItems);
   }
 
   /// Applies one event; returns `true` when [items] may have changed.
@@ -359,7 +482,12 @@ class ChatTranscript {
           case InboxSplicedEvent() when fresh:
             _spliceInbox(event);
           case TitleChangedEvent():
-            _recomputeTitle();
+            if (_titleSeq == null || event.seq >= _titleSeq!) {
+              _title = event.title;
+              _titleSeq = event.seq;
+            } else if (_log[_titleSeq!] is! TitleChangedEvent) {
+              _recomputeTitle();
+            }
           case TurnStartedEvent():
             _runningOverride = true;
           case TurnEndedEvent():
@@ -430,10 +558,11 @@ class ChatTranscript {
 
   /// Merges an older page from `DshClient.history(beforeSeq: oldestSeq)`.
   void prependHistory(HistoryPage page) {
+    hasMoreHistory = page.hasMore;
+    if (page.events.isEmpty) return;
     for (final e in page.events) {
       _log[e.seq] = e;
     }
-    hasMoreHistory = page.hasMore;
     _recomputeTitle();
     _logChanged();
   }
@@ -441,8 +570,12 @@ class ChatTranscript {
   /// Latest `session/title` in the merged log wins; else the projection.
   void _recomputeTitle() {
     _title = null;
+    _titleSeq = null;
     for (final e in _log.values) {
-      if (e is TitleChangedEvent) _title = e.title;
+      if (e is TitleChangedEvent) {
+        _title = e.title;
+        _titleSeq = e.seq;
+      }
     }
   }
 
@@ -484,14 +617,18 @@ class ChatTranscript {
 class _DurableFold {
   _DurableFold(this.showSyntheticUserMessages);
 
+  static const ChatItem _toolSlotPlaceholder = NoticeChatItem(seq: -1, kind: '', text: '');
+
   final bool showSyntheticUserMessages;
-  final items = <Object>[];
+  final List<ChatItem> _built = [];
   final tools = <String, _ToolBuilder>{};
   final phoneCallsBySeq = <int, _ToolBuilder>{};
   final splitCallIds = <String>{};
   final approvalCalls = <String, ({String callId, _ToolBuilder? owner})>{};
   final messageKeys = <String>{};
   final unresolved = <_ToolBuilder>{};
+  final Set<_ToolBuilder> _dirtyTools = {};
+  Map<_ToolBuilder, ApprovalRequest> _previousPendingOwners = const {};
 
   /// Whether [apply] can change what [build] gives for [event].
   static bool folds(SessionLogEvent event, bool showSyntheticUserMessages) => switch (event) {
@@ -513,10 +650,11 @@ class _DurableFold {
       return previous;
     }
     if (previous != null) splitCallIds.add(callId);
-    final builder = _ToolBuilder(callId, name, arguments, seq);
+    final builder = _ToolBuilder(callId, name, arguments, seq, _built.length);
     tools[callId] = builder;
-    items.add(_ToolPlaceholder(builder));
+    _built.add(_toolSlotPlaceholder);
     unresolved.add(builder);
+    _dirtyTools.add(builder);
     return builder;
   }
 
@@ -529,7 +667,7 @@ class _DurableFold {
     switch (event) {
       case UserMessageEvent(:final message):
         if (!event.isHumanPrompt && !showSyntheticUserMessages) break;
-        items.add(
+        _built.add(
           UserChatItem(
             seq: event.seq,
             time: event.time,
@@ -547,7 +685,7 @@ class _DurableFold {
         final saidAt = screenLine ? asEpochMs(event.data['saidAtUtc']) : null;
         if (text.trim().isNotEmpty || reasoning.trim().isNotEmpty || event.interrupted) {
           final rowKey = 'm${event.turn}.${event.step}';
-          items.add(
+          _built.add(
             AssistantChatItem(
               id: 'a${event.seq}',
               rowKey: messageKeys.add(rowKey) ? rowKey : null,
@@ -572,6 +710,7 @@ class _DurableFold {
           builder.phoneRunId = event.phoneRunId;
           builder.phoneCallSeq = event.seq;
           phoneCallsBySeq[event.seq] = builder;
+          _dirtyTools.add(builder);
         }
       case ToolResultEvent():
         final referenced = phoneCallsBySeq[event.callSeq];
@@ -587,25 +726,33 @@ class _DurableFold {
         builder
           ..result = event
           ..dispatched = true;
+        _dirtyTools.add(builder);
       case ApprovalAskedEvent(:final callId?):
         final owner = approvalOwner(callId);
         approvalCalls[event.approvalId] = (callId: callId, owner: owner);
-        owner?.approvalAsked = true;
+        if (owner != null) {
+          owner.approvalAsked = true;
+          _dirtyTools.add(owner);
+        }
       case ApprovalDecidedEvent():
         final asked = approvalCalls[event.approvalId];
         if (asked != null) {
           final owner = asked.owner ?? (splitCallIds.contains(asked.callId) ? null : tools[asked.callId]);
-          owner?.approvalOutcome = event.outcome;
+          if (owner != null) {
+            owner.approvalOutcome = event.outcome;
+            _dirtyTools.add(owner);
+          }
         }
       case TurnEndedEvent(:final reason):
         for (final builder in unresolved) {
           builder.turnEnded = true;
+          _dirtyTools.add(builder);
         }
         unresolved.clear();
         final notice = ChatTranscript._turnNotice(event.seq, reason);
-        if (notice != null) items.add(notice);
+        if (notice != null) _built.add(notice);
       case LlmRetryEvent():
-        items.add(
+        _built.add(
           NoticeChatItem(
             seq: event.seq,
             kind: 'retry',
@@ -621,32 +768,49 @@ class _DurableFold {
   }
 
   List<ChatItem> build(Iterable<ApprovalRequest> approvals) {
-    final pendingByOwner = <_ToolBuilder, ApprovalRequest>{};
-    for (final request in approvals) {
-      final callId = request.callId;
-      if (callId == null) continue;
-      final owner = approvalOwner(callId);
-      if (owner != null) pendingByOwner[owner] = request;
+    Map<_ToolBuilder, ApprovalRequest> pendingByOwner = const {};
+    if (approvals.isNotEmpty) {
+      pendingByOwner = <_ToolBuilder, ApprovalRequest>{};
+      for (final request in approvals) {
+        final callId = request.callId;
+        if (callId == null) continue;
+        final owner = approvalOwner(callId);
+        if (owner != null) pendingByOwner[owner] = request;
+      }
     }
-    return [
-      for (final item in items)
-        if (item is _ToolPlaceholder) item.builder.build(pendingByOwner[item.builder]) else item as ChatItem,
-    ];
+    if (_previousPendingOwners.isNotEmpty || pendingByOwner.isNotEmpty) {
+      for (final entry in _previousPendingOwners.entries) {
+        if (!identical(pendingByOwner[entry.key], entry.value)) {
+          _dirtyTools.add(entry.key);
+        }
+      }
+      for (final entry in pendingByOwner.entries) {
+        if (!identical(_previousPendingOwners[entry.key], entry.value)) {
+          _dirtyTools.add(entry.key);
+        }
+      }
+      _previousPendingOwners = pendingByOwner;
+    }
+    if (_dirtyTools.isNotEmpty) {
+      for (final builder in _dirtyTools) {
+        _built[builder.index] = builder.build(pendingByOwner[builder]);
+      }
+      _dirtyTools.clear();
+    }
+    // Growable copy keeps published snapshots isolated from _built while
+    // remaining compatible with callers/tests that mutate the returned list.
+    return List<ChatItem>.of(_built);
   }
 }
 
-class _ToolPlaceholder {
-  const _ToolPlaceholder(this.builder);
-  final _ToolBuilder builder;
-}
-
 class _ToolBuilder {
-  _ToolBuilder(this.callId, this.name, this.arguments, this.seq);
+  _ToolBuilder(this.callId, this.name, this.arguments, this.seq, this.index);
 
   final String callId;
   final String name;
   final String arguments;
   final int seq;
+  final int index;
   String? phoneRunId;
   int? phoneCallSeq;
   bool dispatched = false;
@@ -686,7 +850,7 @@ class _ToolBuilder {
       return built;
     }
     _itemResult = result;
-    return _item = ToolChatItem(
+    return _item = ToolChatItem._(
       callId: callId,
       name: name,
       arguments: arguments,
@@ -697,9 +861,32 @@ class _ToolBuilder {
       failure: result?.failure,
       approvalOutcome: approvalOutcome,
       pendingApproval: pending,
-      meta: result?.meta,
+      metaSource: result,
     );
   }
+}
+
+/// Immutable O(1) concatenation view over a durable prefix and live draft suffix.
+final class _ConcatListView extends ListBase<ChatItem> {
+  _ConcatListView(this._prefix, this._suffix);
+
+  final List<ChatItem> _prefix;
+  final List<ChatItem> _suffix;
+
+  @override
+  int get length => _prefix.length + _suffix.length;
+
+  @override
+  set length(int newLength) => throw UnsupportedError('Cannot change the length of an unmodifiable list');
+
+  @override
+  ChatItem operator [](int index) {
+    final prefixLen = _prefix.length;
+    return index < prefixLen ? _prefix[index] : _suffix[index - prefixLen];
+  }
+
+  @override
+  void operator []=(int index, ChatItem value) => throw UnsupportedError('Cannot modify an unmodifiable list');
 }
 
 class _DraftBlock {
@@ -709,6 +896,8 @@ class _DraftBlock {
   String? toolId;
   String? toolName;
   Part? finished;
+  ToolChatItem? cachedTool;
+  int? cachedToolOrdinal;
 }
 
 class _Draft {
@@ -721,23 +910,63 @@ class _Draft {
   final SplayTreeMap<int, _DraftBlock> blocks = SplayTreeMap();
   int nextIndex = 0;
   bool streaming = true;
+  String _cachedText = '';
+  String _cachedReasoning = '';
+  bool _textDirty = false;
+  bool _reasoningDirty = false;
 
   void apply(StreamChunk chunk) {
     switch (chunk) {
       case BlockStartChunk(:final blockIndex, :final blockType):
+        final previous = blocks[blockIndex];
         blocks[blockIndex] = _DraftBlock(blockType);
+        if (previous != null) {
+          _textDirty = true;
+          _reasoningDirty = true;
+        }
       case TextDeltaChunk(:final blockIndex, :final text):
-        (blocks[blockIndex] ??= _DraftBlock('text')).text.write(text);
+        final block = blocks[blockIndex] ??= _DraftBlock('text');
+        block.text.write(text);
+        if (text.isNotEmpty) {
+          if (block.type == 'reasoning') {
+            _reasoningDirty = true;
+          } else if (block.type == 'tool-call') {
+            block.cachedTool = null;
+          } else {
+            _textDirty = true;
+          }
+        }
       case ReasoningDeltaChunk(:final blockIndex, :final text):
-        (blocks[blockIndex] ??= _DraftBlock('reasoning')).text.write(text);
+        final block = blocks[blockIndex] ??= _DraftBlock('reasoning');
+        block.text.write(text);
+        if (text.isNotEmpty) {
+          if (block.type == 'text') {
+            _textDirty = true;
+          } else if (block.type == 'tool-call') {
+            block.cachedTool = null;
+          } else {
+            _reasoningDirty = true;
+          }
+        }
       case ToolCallDeltaChunk(:final blockIndex, :final id, :final name, :final argumentsDelta):
         final block = blocks[blockIndex] ??= _DraftBlock('tool-call');
         block
           ..toolId = id
           ..toolName = name ?? block.toolName
-          ..text.write(argumentsDelta);
+          ..text.write(argumentsDelta)
+          ..cachedTool = null;
+        if (block.type == 'text') _textDirty = true;
+        if (block.type == 'reasoning') _reasoningDirty = true;
       case BlockEndChunk(:final blockIndex, :final block):
-        (blocks[blockIndex] ??= _DraftBlock('unknown')).finished = block;
+        final entry = blocks[blockIndex] ??= _DraftBlock('unknown');
+        final previousFinished = entry.finished;
+        entry
+          ..finished = block
+          ..cachedTool = null;
+        if (block is TextPart || entry.type == 'text' || previousFinished is TextPart) _textDirty = true;
+        if (block is ReasoningPart || entry.type == 'reasoning' || previousFinished is ReasoningPart) {
+          _reasoningDirty = true;
+        }
       case FinishChunk():
         streaming = false;
       default:
@@ -747,59 +976,108 @@ class _Draft {
 
   String get rowKey => 'm$turn.$step';
 
-  List<ChatItem> items({required bool useRowKey}) {
-    final text = StringBuffer();
-    final reasoning = StringBuffer();
-    final tools = <ChatItem>[];
+  String _resolveText() {
+    if (!_textDirty) return _cachedText;
+    _textDirty = false;
+    String? single;
+    StringBuffer? multi;
     for (final block in blocks.values) {
       final finished = block.finished;
-      switch (finished) {
-        case TextPart(text: final t):
-          text.write(t);
-          continue;
-        case ReasoningPart(text: final t):
-          reasoning.write(t);
-          continue;
-        case ToolCallPart():
-          tools.add(
-            ToolChatItem(
-              callId: finished.id,
-              name: finished.name,
-              arguments: finished.arguments,
-              status: ToolStatus.running,
-            ),
-          );
-          continue;
-        default:
-          break;
+      final String? chunk;
+      if (finished is TextPart) {
+        chunk = finished.text;
+      } else if (finished is ReasoningPart || finished is ToolCallPart) {
+        continue;
+      } else if (block.type == 'text') {
+        chunk = block.text.isEmpty ? null : block.text.toString();
+      } else {
+        continue;
       }
-      switch (block.type) {
-        case 'text':
-          text.write(block.text);
-        case 'reasoning':
-          reasoning.write(block.text);
-        case 'tool-call':
-          tools.add(
-            ToolChatItem(
-              callId: block.toolId ?? '$attemptId#${tools.length}',
-              name: block.toolName ?? '',
-              arguments: block.text.toString(),
-              status: ToolStatus.streaming,
-            ),
-          );
+      if (chunk == null || chunk.isEmpty) continue;
+      if (multi != null) {
+        multi.write(chunk);
+      } else if (single == null) {
+        single = chunk;
+      } else {
+        multi = StringBuffer(single)..write(chunk);
       }
     }
-    return [
-      if (text.isNotEmpty || reasoning.isNotEmpty)
+    return _cachedText = multi?.toString() ?? single ?? '';
+  }
+
+  String _resolveReasoning() {
+    if (!_reasoningDirty) return _cachedReasoning;
+    _reasoningDirty = false;
+    String? single;
+    StringBuffer? multi;
+    for (final block in blocks.values) {
+      final finished = block.finished;
+      final String? chunk;
+      if (finished is ReasoningPart) {
+        chunk = finished.text;
+      } else if (finished is TextPart || finished is ToolCallPart) {
+        continue;
+      } else if (block.type == 'reasoning') {
+        chunk = block.text.isEmpty ? null : block.text.toString();
+      } else {
+        continue;
+      }
+      if (chunk == null || chunk.isEmpty) continue;
+      if (multi != null) {
+        multi.write(chunk);
+      } else if (single == null) {
+        single = chunk;
+      } else {
+        multi = StringBuffer(single)..write(chunk);
+      }
+    }
+    return _cachedReasoning = multi?.toString() ?? single ?? '';
+  }
+
+  List<ChatItem> items({required bool useRowKey}) {
+    final text = _resolveText();
+    final reasoning = _resolveReasoning();
+    List<ChatItem>? out;
+    if (text.isNotEmpty || reasoning.isNotEmpty) {
+      out = [
         AssistantChatItem(
           id: 'd$attemptId',
           rowKey: useRowKey ? rowKey : null,
-          text: text.toString(),
-          reasoning: reasoning.toString(),
+          text: text,
+          reasoning: reasoning,
           streaming: streaming,
         ),
-      ...tools,
-    ];
+      ];
+    }
+    var toolOrdinal = 0;
+    for (final block in blocks.values) {
+      final finished = block.finished;
+      if (finished is ToolCallPart) {
+        final tool = block.cachedTool ??= ToolChatItem(
+          callId: finished.id,
+          name: finished.name,
+          arguments: finished.arguments,
+          status: ToolStatus.running,
+        );
+        (out ??= []).add(tool);
+        toolOrdinal++;
+      } else if (finished is! TextPart && finished is! ReasoningPart && block.type == 'tool-call') {
+        var tool = block.cachedTool;
+        if (tool == null || (block.toolId == null && block.cachedToolOrdinal != toolOrdinal)) {
+          tool = ToolChatItem(
+            callId: block.toolId ?? '$attemptId#$toolOrdinal',
+            name: block.toolName ?? '',
+            arguments: block.text.toString(),
+            status: ToolStatus.streaming,
+          );
+          block.cachedTool = tool;
+          block.cachedToolOrdinal = toolOrdinal;
+        }
+        (out ??= []).add(tool);
+        toolOrdinal++;
+      }
+    }
+    return out ?? const [];
   }
 }
 

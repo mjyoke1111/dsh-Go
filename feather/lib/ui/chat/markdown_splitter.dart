@@ -23,12 +23,23 @@ class FeatherMarkdownSplitter {
   final MarkdownHtml html;
 
   String? _source;
+  int _prevSourceLen = 0;
+  bool _prevHadCarriageReturn = false;
+
   List<String> _result = const [];
   List<_Segment> _segments = const [];
 
   /// Prefix of [_source] up to its second-to-last segment. Unchanged prefix
   /// segments are reused directly without re-scanning on streaming appends.
   String _settled = '';
+
+  /// Cached segment-walk state after processing the first
+  /// [_cachedPrefixSegmentCount] settled segments so streaming ticks only walk
+  /// the live tail segments in O(1) amortized time.
+  int _cachedPrefixSegmentCount = 0;
+  List<int> _cachedPrefixStarts = const [];
+  _Run _cachedPrefixRun = _Run();
+  bool _cachedPrefixHasDefinitions = false;
 
   List<int> _starts = const [];
   List<String> _blocks = const [];
@@ -37,52 +48,137 @@ class FeatherMarkdownSplitter {
   /// instances for unchanged settled blocks across calls.
   List<String> update(String source) {
     if (identical(source, _source)) return _result;
+
+    final prevSource = _source;
+    final canReuseSettled = _segments.length >= 3 && source.startsWith(_settled);
+    final isAppend = prevSource != null &&
+        source.length >= _prevSourceLen &&
+        (canReuseSettled
+            ? _regionEquals(source, prevSource, _settled.length, _prevSourceLen)
+            : (_settled.isEmpty && source.startsWith(prevSource)));
+
+    final bool hasCarriageReturn;
+    if (isAppend) {
+      hasCarriageReturn = _prevHadCarriageReturn || source.indexOf('\r', _prevSourceLen) >= 0;
+    } else if (canReuseSettled) {
+      hasCarriageReturn = source.indexOf('\r', _settled.length) >= 0;
+    } else {
+      hasCarriageReturn = source.contains('\r');
+    }
+
     _source = source;
-    if (source.length < minBlockLength || source.contains('\r')) {
+    if (source.length < minBlockLength || hasCarriageReturn) {
       _reset();
+      _prevSourceLen = source.length;
+      _prevHadCarriageReturn = hasCarriageReturn;
       return _result = [source];
     }
 
-    var keep = 0;
-    if (_segments.length >= 3 && source.startsWith(_settled)) {
-      keep = _segments.length - 2;
+    // O(1) inline streaming fast-path: when appending plain inline tokens onto
+    // an already-started last block (no newline or Markdown boundary trigger
+    // characters in the newly appended slice), no segment boundary or earlier
+    // block can change—only the final block tail string extends.
+    if (isAppend &&
+        _blocks.length >= 2 &&
+        _segments.length >= 3 &&
+        _prevSourceLen > _segments.last.start &&
+        _isPlainInlineDelta(source, _prevSourceLen, source.length) &&
+        source.indexOf('\n', _segments.last.start) >= 0 &&
+        source.indexOf('\n', _segments.last.start) < _prevSourceLen) {
+      _prevSourceLen = source.length;
+      final updated = List<String>.of(_blocks);
+      updated[updated.length - 1] = source.substring(_starts.last);
+      _blocks = updated;
+      return _result = updated;
     }
+
+    final keep = canReuseSettled ? _segments.length - 2 : 0;
     final from = keep == 0 ? 0 : _segments[keep].start;
-    final segments = _segments.sublist(0, keep);
+    final prevPenultimate = keep < _segments.length ? _segments[keep] : null;
+    final prevLast = keep + 1 < _segments.length ? _segments[keep + 1] : null;
+    final List<_Segment> segments;
+    if (keep > 0) {
+      _segments.length = keep;
+      segments = _segments;
+    } else {
+      segments = <_Segment>[];
+    }
     final tail = from == 0 ? source : source.substring(from);
 
     var at = 0;
+    var tailIndex = 0;
     for (final text in splitStreamSegments(tail, html: html)) {
       final found = tail.indexOf(text, at);
       if (found < 0) {
         _reset();
+        _prevSourceLen = source.length;
+        _prevHadCarriageReturn = false;
         return _result = [source];
       }
       at = found + text.length;
-      segments.add(_Segment(text, from + found, html));
+      final absStart = from + found;
+      if (tailIndex == 0 && prevPenultimate != null && prevPenultimate.start == absStart && prevPenultimate.text == text) {
+        segments.add(prevPenultimate);
+      } else if (tailIndex == 1 && prevLast != null && prevLast.start == absStart && prevLast.text == text) {
+        segments.add(prevLast);
+      } else {
+        segments.add(_Segment(text, absStart, html));
+      }
+      tailIndex++;
     }
     _segments = segments;
     if (segments.isEmpty) {
       _reset();
+      _prevSourceLen = source.length;
+      _prevHadCarriageReturn = false;
       return _result = [source];
     }
 
-    final open = segments.length >= 3 ? segments[segments.length - 2].start : 0;
+    final nextSettledCount = segments.length >= 3 ? segments.length - 2 : 0;
+    final open = nextSettledCount > 0 ? segments[nextSettledCount].start : 0;
     if (keep == 0 || open != from) {
       _settled = source.substring(0, open);
     }
 
-    final starts = <int>[0];
-    var run = _Run();
-    var hasDefinitions = false;
-    for (final segment in segments) {
+    final List<int> starts;
+    _Run run;
+    bool hasDefinitions;
+    final int startIndex;
+
+    if (keep > 0 && keep == _cachedPrefixSegmentCount) {
+      starts = List<int>.of(_cachedPrefixStarts);
+      run = _cachedPrefixRun.clone();
+      hasDefinitions = _cachedPrefixHasDefinitions;
+      startIndex = keep;
+    } else {
+      starts = <int>[0];
+      run = _Run();
+      hasDefinitions = false;
+      startIndex = 0;
+    }
+
+    for (var i = startIndex; i < segments.length; i++) {
+      final segment = segments[i];
       hasDefinitions = hasDefinitions || segment.definitions;
       if (run.started && segment.start - starts.last >= minBlockLength && run.canCutBefore(segment)) {
         starts.add(segment.start);
         run = _Run();
       }
       run.add(segment);
+      if (nextSettledCount > 0 && i == nextSettledCount - 1) {
+        _cachedPrefixSegmentCount = nextSettledCount;
+        _cachedPrefixStarts = List<int>.of(starts);
+        _cachedPrefixRun = run.clone();
+        _cachedPrefixHasDefinitions = hasDefinitions;
+      }
     }
+
+    if (nextSettledCount == 0 || nextSettledCount < startIndex) {
+      _clearPrefixCache();
+    }
+
+    _prevSourceLen = source.length;
+    _prevHadCarriageReturn = false;
 
     if (hasDefinitions || starts.length < 2) {
       _starts = const [];
@@ -106,9 +202,44 @@ class FeatherMarkdownSplitter {
     return _result = blocks;
   }
 
+  static bool _isPlainInlineDelta(String s, int start, int end) {
+    for (var i = start; i < end; i++) {
+      switch (s.codeUnitAt(i)) {
+        case 0x0A: // \n
+        case 0x0D: // \r
+        case 0x3A: // :
+        case 0x7C: // |
+        case 0x3C: // <
+        case 0x60: // `
+        case 0x7E: // ~
+        case 0x24: // $
+        case 0x5C: // \
+          return false;
+      }
+    }
+    return true;
+  }
+
+  static bool _regionEquals(String a, String b, int start, int end) {
+    for (var i = start; i < end; i++) {
+      if (a.codeUnitAt(i) != b.codeUnitAt(i)) return false;
+    }
+    return true;
+  }
+
+  void _clearPrefixCache() {
+    _cachedPrefixSegmentCount = 0;
+    _cachedPrefixStarts = const [];
+    _cachedPrefixRun = _Run();
+    _cachedPrefixHasDefinitions = false;
+  }
+
   void _reset() {
+    _prevSourceLen = 0;
+    _prevHadCarriageReturn = false;
     _segments = const [];
     _settled = '';
+    _clearPrefixCache();
     _starts = const [];
     _blocks = const [];
   }
@@ -121,6 +252,14 @@ class _Run {
   int displayDollars = 0;
   int detailsDepth = 0;
   _Segment? last;
+
+  _Run clone() => _Run()
+    ..started = started
+    ..content = content
+    ..mathDepth = mathDepth
+    ..displayDollars = displayDollars
+    ..detailsDepth = detailsDepth
+    ..last = last;
 
   void add(_Segment segment) {
     started = true;
@@ -145,8 +284,9 @@ class _Run {
 }
 
 class _Segment {
-  _Segment(String text, this.start, MarkdownHtml html) {
-    final opening = _fenceOpen.firstMatch(text);
+  _Segment(this.text, this.start, MarkdownHtml html) {
+    final mayHaveFence = text.contains('`') || text.contains('~');
+    final opening = mayHaveFence ? _fenceOpen.firstMatch(text) : null;
     final run = opening?.group(1);
     // An unclosed streaming fence cannot contain a matching closing run; only
     // scan its opening line instead of splitting potentially thousands of lines.
@@ -166,22 +306,26 @@ class _Segment {
       final line = lines[i];
       final open = fenceRun;
       if (open != null) {
-        final close = _fenceClose.firstMatch(line)?.group(1);
-        if (close != null && close[0] == open[0] && close.length >= open.length) {
-          fenceRun = null;
-          endsWithFence = i == lines.length - 1;
+        if (line.contains(open[0])) {
+          final close = _fenceClose.firstMatch(line)?.group(1);
+          if (close != null && close[0] == open[0] && close.length >= open.length) {
+            fenceRun = null;
+            endsWithFence = i == lines.length - 1;
+          }
         }
         continue;
       }
 
-      final fence = i == 0 ? opening : _fenceOpen.firstMatch(line);
-      if (fence != null) {
-        fenceRun = fence.group(1);
-        continue;
+      if (mayHaveFence) {
+        final fence = i == 0 ? opening : ((line.contains('`') || line.contains('~')) ? _fenceOpen.firstMatch(line) : null);
+        if (fence != null) {
+          fenceRun = fence.group(1);
+          continue;
+        }
       }
 
-      if (_listLine.hasMatch(line)) hasList = true;
-      if (line.contains('|') && _delimiterRow.hasMatch(line)) table = true;
+      if (!hasList && _mightStartList(line) && _listLine.hasMatch(line)) hasList = true;
+      if (!table && line.contains('|') && _delimiterRow.hasMatch(line)) table = true;
       if (line.contains(r'\')) {
         mathDepth += r'\['.allMatches(line).length - r'\]'.allMatches(line).length;
       }
@@ -202,7 +346,7 @@ class _Segment {
     } else {
       final head = first.codeUnitAt(0);
       content = head != _openBracket && head != _lessThan;
-      opensList = _listLine.hasMatch(first);
+      opensList = _mightStartList(first) && _listLine.hasMatch(first);
       if (table || _edgeChars.contains(head) || _reachesEdge(first)) {
         safeStart = false;
       }
@@ -225,7 +369,21 @@ class _Segment {
     definitions = text.contains(']:') && !MarkdownDefinitions.collect(text, html: html).isEmpty;
   }
 
+  final String text;
   final int start;
+
+  static bool _mightStartList(String line) {
+    var i = 0;
+    final len = line.length;
+    while (i < len) {
+      final c = line.codeUnitAt(i);
+      if (c != 0x20 && c != 0x09) {
+        return c == 0x2D || c == 0x2A || c == 0x2B || (c >= 0x30 && c <= 0x39);
+      }
+      i++;
+    }
+    return false;
+  }
   late final bool content;
   bool safeStart = true;
   late final bool safeEnd;

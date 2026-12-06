@@ -13,6 +13,7 @@ class FeatherSettingsState {
   const FeatherSettingsState({
     this.themeMode = ThemeMode.system,
     this.autoHibernate = true,
+    this.hapticsEnabled = true,
     this.deepseekKeyConfigured = false,
     this.deepseekKeyPreview,
     this.customProviders = const [],
@@ -22,6 +23,7 @@ class FeatherSettingsState {
 
   final ThemeMode themeMode;
   final bool autoHibernate;
+  final bool hapticsEnabled;
   final bool deepseekKeyConfigured;
   final String? deepseekKeyPreview;
   final List<ProviderProfile> customProviders;
@@ -31,6 +33,7 @@ class FeatherSettingsState {
   FeatherSettingsState copyWith({
     ThemeMode? themeMode,
     bool? autoHibernate,
+    bool? hapticsEnabled,
     bool? deepseekKeyConfigured,
     String? deepseekKeyPreview,
     bool clearDeepseekKeyPreview = false,
@@ -42,6 +45,7 @@ class FeatherSettingsState {
     return FeatherSettingsState(
       themeMode: themeMode ?? this.themeMode,
       autoHibernate: autoHibernate ?? this.autoHibernate,
+      hapticsEnabled: hapticsEnabled ?? this.hapticsEnabled,
       deepseekKeyConfigured: deepseekKeyConfigured ?? this.deepseekKeyConfigured,
       deepseekKeyPreview: clearDeepseekKeyPreview
           ? null
@@ -53,11 +57,13 @@ class FeatherSettingsState {
   }
 }
 
-/// Manages local preferences (`themeMode`, `autoHibernate`) and synchronizes
-/// DeepSeek API credentials and custom `llm-pi-ai` providers with the connected host.
+/// Manages local preferences (`themeMode`, `autoHibernate`, `hapticsEnabled`) and
+/// synchronizes DeepSeek API credentials and custom `llm-pi-ai` providers with
+/// the connected host.
 class SettingsController extends Notifier<FeatherSettingsState> {
   static const _themeModeKey = 'feather.theme_mode.v1';
   static const _autoHibernateKey = 'feather.auto_hibernate.v1';
+  static const _hapticsKey = 'feather.haptics.v1';
   static const _deepseekKeyRef = 'DEEPSEEK_API_KEY';
 
   int _generation = 0;
@@ -67,28 +73,51 @@ class SettingsController extends Notifier<FeatherSettingsState> {
     final prefs = ref.watch(sharedPreferencesProvider);
     final themeMode = _parseThemeMode(prefs.getString(_themeModeKey));
     final autoHibernate = prefs.getBool(_autoHibernateKey) ?? true;
+    final hapticsEnabled = prefs.getBool(_hapticsKey) ?? true;
 
-    ref.listen<DshClient?>(
-      connectionProvider.select((c) => c.isConnected ? c.client : null),
+    ref.listen<({String hostId, DshClient? client, bool isUnauthorized})>(
+      connectionProvider.select(
+        (c) => (
+          hostId: c.host.id,
+          client: c.client,
+          isUnauthorized: c.muxState == DshConnectionState.unauthorized,
+        ),
+      ),
       (previous, next) {
-        if (identical(previous, next)) return;
+        final prevClient = (previous == null || previous.isUnauthorized) ? null : previous.client;
+        final nextClient = next.isUnauthorized ? null : next.client;
+        final hostChanged = previous != null && previous.hostId != next.hostId;
+        if (!hostChanged && identical(prevClient, nextClient)) return;
+
         _generation++;
-        if (next == null) {
-          state = state.copyWith(
-            deepseekKeyConfigured: false,
-            clearDeepseekKeyPreview: true,
-            customProviders: const [],
-            loadingProviders: false,
-            clearProviderError: true,
-          );
+        if (nextClient == null) {
+          if (hostChanged || next.isUnauthorized) {
+            state = state.copyWith(
+              deepseekKeyConfigured: false,
+              clearDeepseekKeyPreview: true,
+              customProviders: const [],
+              loadingProviders: false,
+              clearProviderError: true,
+            );
+          } else {
+            state = state.copyWith(loadingProviders: false);
+          }
         } else {
+          if (hostChanged) {
+            state = state.copyWith(
+              deepseekKeyConfigured: false,
+              clearDeepseekKeyPreview: true,
+              customProviders: const [],
+              clearProviderError: true,
+            );
+          }
           unawaited(refreshProviders());
         }
       },
     );
 
     final conn = ref.read(connectionProvider);
-    if (conn.isConnected && conn.client != null) {
+    if (conn.client != null && conn.muxState != DshConnectionState.unauthorized) {
       Future<void>.microtask(() {
         if (!ref.mounted) return;
         unawaited(refreshProviders());
@@ -98,6 +127,7 @@ class SettingsController extends Notifier<FeatherSettingsState> {
     return FeatherSettingsState(
       themeMode: themeMode,
       autoHibernate: autoHibernate,
+      hapticsEnabled: hapticsEnabled,
     );
   }
 
@@ -113,8 +143,15 @@ class SettingsController extends Notifier<FeatherSettingsState> {
     await ref.read(sharedPreferencesProvider).setBool(_autoHibernateKey, enabled);
   }
 
+  Future<void> setHapticsEnabled(bool enabled) async {
+    if (state.hapticsEnabled == enabled) return;
+    state = state.copyWith(hapticsEnabled: enabled);
+    await ref.read(sharedPreferencesProvider).setBool(_hapticsKey, enabled);
+  }
+
   Future<void> refreshProviders() async {
-    final client = ref.read(connectionProvider).client;
+    final conn = ref.read(connectionProvider);
+    final client = conn.muxState == DshConnectionState.unauthorized ? null : conn.client;
     if (client == null) return;
     final gen = ++_generation;
 
@@ -167,19 +204,20 @@ class SettingsController extends Notifier<FeatherSettingsState> {
       throw StateError('Connect to a host before saving an API key.');
     }
 
+    final gen = ++_generation;
     state = state.copyWith(loadingProviders: true, clearProviderError: true);
     try {
       await client.setProviderKey(trimmed, ref: _deepseekKeyRef);
-      if (!ref.mounted) return;
+      if (!ref.mounted || gen != _generation) return;
       state = state.copyWith(
         deepseekKeyConfigured: true,
         deepseekKeyPreview: _maskKey(trimmed),
         loadingProviders: false,
         clearProviderError: true,
       );
-      _refreshChatModelsIfActive();
+      _refreshChatModelsFallbackIfDisconnected(client);
     } on Object catch (error) {
-      if (ref.mounted) {
+      if (ref.mounted && gen == _generation) {
         state = state.copyWith(
           loadingProviders: false,
           providerError: _formatError(error),
@@ -196,19 +234,20 @@ class SettingsController extends Notifier<FeatherSettingsState> {
       throw StateError('Connect to a host before clearing the API key.');
     }
 
+    final gen = ++_generation;
     state = state.copyWith(loadingProviders: true, clearProviderError: true);
     try {
       await client.clearProviderKey(ref: _deepseekKeyRef);
-      if (!ref.mounted) return;
+      if (!ref.mounted || gen != _generation) return;
       state = state.copyWith(
         deepseekKeyConfigured: false,
         clearDeepseekKeyPreview: true,
         loadingProviders: false,
         clearProviderError: true,
       );
-      _refreshChatModelsIfActive();
+      _refreshChatModelsFallbackIfDisconnected(client);
     } on Object catch (error) {
-      if (ref.mounted) {
+      if (ref.mounted && gen == _generation) {
         state = state.copyWith(
           loadingProviders: false,
           providerError: _formatError(error),
@@ -228,6 +267,7 @@ class SettingsController extends Notifier<FeatherSettingsState> {
       throw StateError('Connect to a host before saving custom providers.');
     }
 
+    final gen = ++_generation;
     state = state.copyWith(loadingProviders: true, clearProviderError: true);
     try {
       var effectiveProfile = profile;
@@ -237,6 +277,7 @@ class SettingsController extends Notifier<FeatherSettingsState> {
             ? profile.apiKeyEnv!.trim()
             : deriveProviderKeyRef(profile.route);
         await client.setProviderKey(trimmedKey, ref: keyRef);
+        if (!ref.mounted || gen != _generation) return;
         if (profile.apiKeyEnv != keyRef) {
           effectiveProfile = ProviderProfile(
             route: profile.route,
@@ -255,15 +296,15 @@ class SettingsController extends Notifier<FeatherSettingsState> {
       }
 
       final updated = await client.saveProvider(effectiveProfile);
-      if (!ref.mounted) return;
+      if (!ref.mounted || gen != _generation) return;
       state = state.copyWith(
         customProviders: List<ProviderProfile>.unmodifiable(updated.profiles),
         loadingProviders: false,
         clearProviderError: true,
       );
-      _refreshChatModelsIfActive();
+      _refreshChatModelsFallbackIfDisconnected(client);
     } on Object catch (error) {
-      if (ref.mounted) {
+      if (ref.mounted && gen == _generation) {
         state = state.copyWith(
           loadingProviders: false,
           providerError: _formatError(error),
@@ -280,18 +321,19 @@ class SettingsController extends Notifier<FeatherSettingsState> {
       throw StateError('Connect to a host before removing custom providers.');
     }
 
+    final gen = ++_generation;
     state = state.copyWith(loadingProviders: true, clearProviderError: true);
     try {
       final updated = await client.removeProvider(route);
-      if (!ref.mounted) return;
+      if (!ref.mounted || gen != _generation) return;
       state = state.copyWith(
         customProviders: List<ProviderProfile>.unmodifiable(updated.profiles),
         loadingProviders: false,
         clearProviderError: true,
       );
-      _refreshChatModelsIfActive();
+      _refreshChatModelsFallbackIfDisconnected(client);
     } on Object catch (error) {
-      if (ref.mounted) {
+      if (ref.mounted && gen == _generation) {
         state = state.copyWith(
           loadingProviders: false,
           providerError: _formatError(error),
@@ -318,8 +360,16 @@ class SettingsController extends Notifier<FeatherSettingsState> {
     );
   }
 
-  void _refreshChatModelsIfActive() {
-    unawaited(ref.read(chatProvider.notifier).refreshModels().catchError((Object _) {}));
+  /// Host `$events` (`CredentialUpdatedEvent` / `SettingsUpdatedEvent`) already
+  /// trigger a catalog refresh in [ChatController]; only issue a manual fallback
+  /// when the mux event stream is not currently connected.
+  void _refreshChatModelsFallbackIfDisconnected(DshClient client) {
+    if (client.mux.state == DshConnectionState.connected) return;
+    try {
+      unawaited(ref.read(chatProvider.notifier).refreshModels().catchError((Object _) {}));
+    } on Object {
+      // Best-effort fallback only.
+    }
   }
 
   static ThemeMode _parseThemeMode(String? raw) {

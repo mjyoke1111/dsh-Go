@@ -1,21 +1,23 @@
 # AGENTS.md
 
-dsh-Go 是 DeepSeek Harness 的手机应用：Flutter 原生界面 + 纯 Dart 客户端 + 打过补丁的 DSH 引擎运行时。Android 版在 PRoot 里运行 `dsh web`；鸿蒙版共用同一套 Dart，宿主是 ArkTS（`app/ohos/`），引擎跑在 App 进程内的 Node 里（`runtime/ohos/`，见 [docs/architecture.md §3B](docs/architecture.md)）。改动前先读 [CONTRIBUTING.md](CONTRIBUTING.md)（贡献与验证契约）与 [docs/architecture.md](docs/architecture.md)。
+dsh-Go（本 Fork 为 **DSH Feather**，`mjyoke1111/dsh-Go`）是 DeepSeek Harness 的手机应用：当前主工程为 `feather/`（极简 Flutter 客户端 + 6 权限 Android 宿主 + 按需下载的本机 Linux/Node/DSH 运行时），同时保留继承自上游的传统完整版 `app/`（含 PRoot 与鸿蒙 ArkTS 宿主 `app/ohos/`，引擎跑在 App 进程内的 Node 里，见 [docs/architecture.md §3B](docs/architecture.md)）。改动前先读 [CONTRIBUTING.md](CONTRIBUTING.md)（贡献与验证契约）与 [docs/architecture.md](docs/architecture.md)。
 
 ## 仓库布局
 
 ```
-app/                         Flutter App：原生界面、Riverpod 状态、l10n、手机操控
-app/lib/l10n/parts/          界面文案的中英文 ARB 输入
+feather/                     DSH Feather v2 主工程：极简 Flutter 客户端、6 权限 Android 工程与按需运行时插件
+app/                         继承自上游的传统完整版 Flutter App（v1 参考）：原生界面、Riverpod 状态、l10n、手机操控
+app/lib/l10n/parts/          传统 v1 界面文案的中英文 ARB 输入
 app/ohos/                    鸿蒙 ArkTS 宿主工程（Android 不读）
 packages/dsh_client/         纯 Dart 客户端：HTTP/SSE、mux、会话与删除 API
+packages/dartssh2/           内置纯 Dart SSH 客户端与本地端口转发
 packages/dsh_remote/         远程传输：WebRTC / LAN / TURN / 中继
-runtime/                     打补丁的 DSH 引擎运行时
+runtime/                     打补丁的 DSH 引擎运行时（PRoot / Tawcroot 辅助二进制与 rootfs 构建）
 runtime/bridge/dsh-go-bridge/  App ↔ 引擎的 HTTP 桥（/dsh-go/v1/*，含会话删除路由）
 runtime/patches/             引擎补丁及其 pins.json（补丁与版本钉死，targetSets 分 android / ohos）
 runtime/ohos/                鸿蒙本机引擎：Node 宿主、虚拟进程、生命周期、运行时组成
 sdk/plugin-kit/              插件 SDK
-tooling/                     APK 构建与构建号脚本；tooling/ohos/ 是鸿蒙构建、ArkTS 检查与门禁
+tooling/                     DSH Feather 构建/审计脚本（`tooling/build-feather.sh`）与传统构建脚本；tooling/ohos/ 是鸿蒙构建、ArkTS 检查与门禁
 docs/                        架构、发布、路线图、用户指南（鸿蒙版在 docs/guide/harmony/，设计在 docs/design/harmonyos/）
 ```
 
@@ -24,19 +26,25 @@ docs/                        架构、发布、路线图、用户指南（鸿蒙
 按改动面选择验证，在 PR/报告里写实际执行的命令和结果。完整说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ```bash
-(cd app && flutter pub get && flutter analyze && flutter test)   # Flutter 应用
+# DSH Feather v2 主工程（优先）
+(cd feather && flutter pub get && flutter analyze && flutter test)
+(cd feather/android && ./gradlew :app:testDebugUnitTest -x :app:compileFlutterBuildDebug --no-daemon)
+bash tooling/build-feather.sh --strict --out dist/                 # 契约核验 + 并行单测 + 混淆剥离 APK + 严格 6 权限/体积审计
+
+# 共享 Dart 包与传统 v1 工程
 (cd packages/dsh_client && dart pub get && dart analyze && dart test)
+(cd app && flutter pub get && flutter analyze && flutter test)     # 传统 v1 Flutter 应用
 (cd packages/dsh_remote && dart pub get && dart analyze && dart test)
 (cd sdk/plugin-kit && npm install && npm test)
 node --test runtime/tests/*.test.mjs                               # 引擎桥/补丁测试
 python3 app/tool/l10n_merge.py --check                             # 文案生成检查
 python3 app/tool/guide_sync.py --check                             # 用户指南同步检查
-tooling/build-apk.sh --build-name <x.y.z>                          # 构建 APK
+tooling/build-apk.sh --build-name <x.y.z>                          # 构建传统 v1 APK
 tooling/ohos/check-arkts.sh --sdk <OpenHarmony SDK> --hms-stubs    # 鸿蒙严格 ArkTS 编译
 bash tooling/ohos/run-gates.sh --config <inputs.json> --out <dir>  # 鸿蒙全量门禁（tooling/ohos/GATES.zh.md）
 ```
 
-CI（`.github/workflows/ci.yml`）在 PR 上跑通用检查和改动涉及的部分，在 `main` 上跑全量，结果看 `CI OK`。它不碰真机和真实账号，绿了不等于手机上没问题。
+DSH Feather v2 的活跃 CI 与 SemVer 发布工作流为 `.github/workflows/feather-ci.yml`（`dart-verify`、`kotlin-verify`、`build-apk` 三路并行 + `release` 门禁发布）。上游 `.github/workflows/ci.yml` 已按 `github.repository == 'ccch1mneyyy/dsh-Go'` 门控，不在本 Fork 自动触发；`.github/workflows/fork-android-apk.yml` 仅保留手动 `workflow_dispatch` 供传统 v1 使用。CI 不碰真机和真实账号，绿了不等于手机上没问题。
 
 ## 硬规则
 

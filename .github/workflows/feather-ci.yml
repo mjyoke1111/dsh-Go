@@ -1,4 +1,4 @@
-# Fast cached CI & SemVer 2.0.0 release workflow for DSH Feather v2 (`feather/`).
+# Fast parallel CI & SemVer 2.0.0 release workflow for DSH Feather v2 (`feather/`).
 name: DSH Feather CI & Release
 
 on:
@@ -11,12 +11,14 @@ on:
       - 'tooling/build-feather.sh'
       - '.github/workflows/feather-ci.yml'
     tags:
-      - 'v2.*'
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
   pull_request:
     paths:
       - 'feather/**'
       - 'packages/dsh_client/**'
       - 'packages/dartssh2/**'
+      - 'tooling/build-feather.sh'
+      - '.github/workflows/feather-ci.yml'
   workflow_dispatch:
     inputs:
       publish_release:
@@ -26,7 +28,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: feather-ci-${{ github.ref }}
@@ -39,9 +41,183 @@ env:
   TZ: Asia/Shanghai
 
 jobs:
-  verify-and-build:
+  dart-verify:
     if: github.repository != 'ccch1mneyyy/dsh-Go'
-    name: Analyze, Test & Build arm64 APK
+    name: Dart & Flutter Verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Cache Dart & Flutter pub packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pub-cache
+          key: feather-pub-cache-v2-${{ env.FLUTTER_VERSION }}-${{ hashFiles('feather/pubspec.yaml', 'packages/dsh_client/pubspec.yaml', 'packages/dartssh2/pubspec.yaml') }}
+          restore-keys: |
+            feather-pub-cache-v2-${{ env.FLUTTER_VERSION }}-
+
+      - name: Verify Feather version & Dart/Kotlin runtime contract sync
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(".")
+          pubspec = (root / "feather/pubspec.yaml").read_text(encoding="utf-8")
+          m_pub = re.search(r"^version:\s*([^+\s]+)", pubspec, re.MULTILINE)
+          assert m_pub, "Failed to parse version from feather/pubspec.yaml"
+          pub_ver = m_pub.group(1)
+
+          updater = (root / "feather/lib/state/update_checker.dart").read_text(encoding="utf-8")
+          m_app = re.search(r"const\s+String\s+kFeatherAppVersion\s*=\s*'([^']+)'", updater)
+          assert m_app, "Failed to parse kFeatherAppVersion from feather/lib/state/update_checker.dart"
+          app_ver = m_app.group(1)
+          assert app_ver == pub_ver, (
+              f"Version mismatch: kFeatherAppVersion={app_ver!r} != feather/pubspec.yaml version={pub_ver!r}"
+          )
+          print(f"VERSION_SYNC=PASS (v{pub_ver})")
+
+          dart_src = (root / "feather/lib/core/runtime_contract.dart").read_text(encoding="utf-8")
+          kt_src = (
+              root
+              / "feather/android/app/src/main/kotlin/io/github/mjyoke1111/dsh_feather/runtime/FeatherRuntimeDownloader.kt"
+          ).read_text(encoding="utf-8")
+
+          pairs = [
+              ("releaseTag", "RELEASE_TAG", "str"),
+              ("runtimeVersion", "RUNTIME_VERSION", "str"),
+              ("dshVersion", "DSH_VERSION", "str"),
+              ("nodeVersion", "NODE_VERSION", "str"),
+              ("manifestUrl", "MANIFEST_URL", "str"),
+              ("manifestSha256", "MANIFEST_SHA256", "str"),
+              ("rootfsUrl", "ROOTFS_URL", "str"),
+              ("rootfsSha256", "ROOTFS_SHA256", "str"),
+              ("rootfsSizeBytes", "ROOTFS_SIZE_BYTES", "int"),
+          ]
+          for dart_name, kt_name, kind in pairs:
+              if kind == "str":
+                  md = re.search(rf"static\s+const\s+String\s+{dart_name}\s*=\s*'([^']+)'", dart_src)
+                  mk = re.search(rf'const\s+val\s+{kt_name}\s*=\s*"([^"]+)"', kt_src)
+              else:
+                  md = re.search(rf"static\s+const\s+int\s+{dart_name}\s*=\s*([0-9_]+)", dart_src)
+                  mk = re.search(rf"const\s+val\s+{kt_name}\s*=\s*([0-9_]+)L?", kt_src)
+              assert md, f"Missing {dart_name} in feather/lib/core/runtime_contract.dart"
+              assert mk, f"Missing {kt_name} in FeatherRuntimeDownloader.kt"
+              dv = md.group(1).replace("_", "")
+              kv = mk.group(1).replace("_", "")
+              assert dv == kv, (
+                  f"Runtime contract mismatch for {dart_name}/{kt_name}: Dart={dv!r} != Kotlin={kv!r}"
+              )
+          print(f"RUNTIME_CONTRACT_SYNC=PASS ({len(pairs)} constants verified)")
+          PY
+
+      - name: Flutter pub get, analyze & unit/widget tests (feather/)
+        working-directory: feather
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter analyze
+          flutter test --reporter expanded
+
+      - name: Dart pub get, analyze & core tests (packages/dsh_client)
+        working-directory: packages/dsh_client
+        run: |
+          set -euo pipefail
+          dart pub get
+          dart analyze
+          core_tests=(
+            test/client_test.dart
+            test/carrier_test.dart
+            test/connection_abort_test.dart
+            test/engine_url_test.dart
+            test/http_body_timeout_test.dart
+            test/http_late_open_test.dart
+            test/http_mux_decode_test.dart
+            test/background_list_read_test.dart
+            test/background_read_queue_test.dart
+            test/background_session_read_test.dart
+            test/models_test.dart
+            test/providers_api_test.dart
+            test/reasoning_fragments_test.dart
+            test/final_answer_test.dart
+            test/deliverables_test.dart
+            test/session_deletion_api_test.dart
+            test/session_watch_close_gap_test.dart
+            test/transcript_test.dart
+            test/transcript_incremental_test.dart
+            test/transcript_projection_cache_test.dart
+            test/transcript_reuse_test.dart
+            test/transcript_turn_prefix_test.dart
+            test/upload_file_test.dart
+            test/watch_activation_test.dart
+            test/watch_client_close_gap_test.dart
+            test/watch_format_error_test.dart
+            test/watch_generation_recovery_test.dart
+            test/watch_history_fill_test.dart
+            test/watch_history_ownership_test.dart
+            test/watch_window_test.dart
+            test/websocket_ownership_test.dart
+            test/feather_perf_and_resume_test.dart
+          )
+          dart test --reporter expanded "${core_tests[@]}"
+
+  kotlin-verify:
+    if: github.repository != 'ccch1mneyyy/dsh-Go'
+    name: Kotlin Android Unit Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Cache Dart & Flutter pub packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pub-cache
+          key: feather-pub-cache-v2-${{ env.FLUTTER_VERSION }}-${{ hashFiles('feather/pubspec.yaml', 'packages/dsh_client/pubspec.yaml', 'packages/dartssh2/pubspec.yaml') }}
+          restore-keys: |
+            feather-pub-cache-v2-${{ env.FLUTTER_VERSION }}-
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-read-only: false
+
+      - name: Prepare Flutter plugin metadata & local.properties
+        working-directory: feather
+        run: |
+          set -euo pipefail
+          flutter pub get
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
+
+      - name: Run Kotlin JUnit 4 tests (skip Dart compile)
+        working-directory: feather/android
+        run: gradle --stacktrace --no-daemon :app:testDebugUnitTest -x :app:compileFlutterBuildDebug
+
+  build-apk:
+    if: github.repository != 'ccch1mneyyy/dsh-Go'
+    name: Build & Audit Release arm64 APK
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -60,6 +236,14 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Cache Dart & Flutter pub packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pub-cache
+          key: feather-pub-cache-v2-${{ env.FLUTTER_VERSION }}-${{ hashFiles('feather/pubspec.yaml', 'packages/dsh_client/pubspec.yaml', 'packages/dartssh2/pubspec.yaml') }}
+          restore-keys: |
+            feather-pub-cache-v2-${{ env.FLUTTER_VERSION }}-
+
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
@@ -72,27 +256,34 @@ jobs:
           path: |
             runtime/out/arm64-v8a/jniLibs/arm64-v8a
             runtime/out-tawcroot/jniLibs/arm64-v8a
-          key: feather-native-helpers-arm64-v1-${{ hashFiles('runtime/tawcroot/source.json') }}
+          key: feather-native-helpers-arm64-v2-${{ hashFiles('runtime/tawcroot/source.json') }}
 
-      - name: Fetch 5 tiny arm64 native helpers (~0.25 MB)
+      - name: Fetch 5 tiny arm64 native helpers on cache miss
         if: steps.helpers-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import pathlib, urllib.request, zipfile
-          url = "https://github.com/mjyoke1111/dsh-Go/releases/download/v1.7.0-dev.de1d9fe/dsh-go-dev-1.7.0-dev.de1d9fe-arm64.apk"
+          import hashlib, pathlib, urllib.request, zipfile
+
+          url = "https://github.com/mjyoke1111/dsh-Go/releases/download/v2.2.0/dsh-feather-v2.2.0-android-arm64.apk"
+          expected_apk_sha256 = "6e3d9223412de54f6b8e75506345c2a9877a70cd1453427842aa9fbc5a522471"
           tmp = pathlib.Path("/tmp/helpers-src.apk")
           urllib.request.urlretrieve(url, tmp)
+          actual_apk_sha256 = hashlib.sha256(tmp.read_bytes()).hexdigest()
+          assert actual_apk_sha256 == expected_apk_sha256, (
+              f"Helper source APK SHA-256 mismatch: expected {expected_apk_sha256}, got {actual_apk_sha256}"
+          )
+
           rt_jni = pathlib.Path("runtime/out/arm64-v8a/jniLibs/arm64-v8a")
           tc_jni = pathlib.Path("runtime/out-tawcroot/jniLibs/arm64-v8a")
           rt_jni.mkdir(parents=True, exist_ok=True)
           tc_jni.mkdir(parents=True, exist_ok=True)
-          want = {"libproot.so", "libproot-loader.so", "libtalloc.so", "libandroid-shmem.so"}
+          proot_libs = {"libproot.so", "libproot-loader.so", "libtalloc.so", "libandroid-shmem.so"}
           found = 0
           with zipfile.ZipFile(tmp) as z:
               for name in z.namelist():
                   base = pathlib.Path(name).name
-                  if name.startswith("lib/arm64-v8a/") and base in want:
+                  if name.startswith("lib/arm64-v8a/") and base in proot_libs:
                       (rt_jni / base).write_bytes(z.read(name))
                       found += 1
                   elif name == "lib/arm64-v8a/libtawcroot.so":
@@ -102,70 +293,168 @@ jobs:
           assert found == 5, f"Expected 5 native helpers, extracted {found}"
           PY
 
-      - name: Flutter pub get, analyze & unit/widget tests
-        working-directory: feather
+      - name: Verify SHA-256 of all 5 arm64 native helpers
         run: |
           set -euo pipefail
-          flutter pub get
-          flutter analyze
-          flutter test
+          sha256sum -c - <<'EOF'
+          68e93c171e7c4e00ce1083ec7b6bf6b8c3a28c6c59cd17a06b625062913be527  runtime/out/arm64-v8a/jniLibs/arm64-v8a/libproot.so
+          1da54355333cca3fb6ee10e3b82a24df24fb230c99241ce83809bf9e240609b5  runtime/out/arm64-v8a/jniLibs/arm64-v8a/libproot-loader.so
+          160d39bc0d7ed946f22310d1d6f20addda21b02b0972dffe929fe49951543941  runtime/out/arm64-v8a/jniLibs/arm64-v8a/libtalloc.so
+          84475798e07c8174dbbfaec70a827fdb02f19ffa69a589380c13e7507fd0e731  runtime/out/arm64-v8a/jniLibs/arm64-v8a/libandroid-shmem.so
+          1e4386d32bbb0d25a8c66c21ccf092ebe279ded999e7b3f81ab26f7602656767  runtime/out-tawcroot/jniLibs/arm64-v8a/libtawcroot.so
+          EOF
 
-      - name: Kotlin JUnit 4 unit tests
-        working-directory: feather/android
-        run: |
-          set -euo pipefail
-          gradle wrapper --gradle-version "${GRADLE_VERSION}" --no-daemon
-          ./gradlew :app:testDebugUnitTest --no-daemon
-
-      - name: Configure persistent signing key (when secrets are present)
-        if: env.HAS_SIGNING == 'true'
+      - name: Configure persistent release signing key (strict on release)
+        id: signing
         env:
-          HAS_SIGNING: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true) }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/feather-release.jks"
-          chmod 600 "$RUNNER_TEMP/feather-release.jks"
-          cat > feather/android/key.properties <<EOF
+          present=0
+          missing=()
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -n "${!var:-}" ]; then
+              present=$((present + 1))
+            else
+              missing+=("$var")
+            fi
+          done
+
+          if [ "$present" -eq 4 ]; then
+            umask 077
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/feather-release.jks"
+            cat > feather/android/key.properties <<EOF
           storeFile=$RUNNER_TEMP/feather-release.jks
           storePassword=$ANDROID_KEYSTORE_PASSWORD
           keyAlias=$ANDROID_KEY_ALIAS
           keyPassword=$ANDROID_KEY_PASSWORD
           EOF
-          chmod 600 feather/android/key.properties
+            umask 022
+            echo "mode=persistent-release-keystore" >> "$GITHUB_OUTPUT"
+            echo "Signing with persistent release keystore (alias: $ANDROID_KEY_ALIAS)"
+          elif [ "$present" -gt 0 ]; then
+            echo "::error::Partial signing secret configuration; missing: ${missing[*]}" >&2
+            exit 1
+          elif [ "$IS_RELEASE" = "true" ]; then
+            echo "::error::Release builds require all 4 signing secrets (${missing[*]}). Refusing to publish a debug-signed APK." >&2
+            exit 1
+          else
+            echo "mode=debug-fallback" >> "$GITHUB_OUTPUT"
+            echo "No release signing secrets configured for non-release CI build; using debug signing fallback."
+          fi
 
-      - name: Build, audit & package release arm64 APK
-        run: bash tooling/build-feather.sh --skip-analyze --skip-tests --out dist
+      - name: Prepare Gradle wrapper for Flutter release build
+        working-directory: feather/android
+        run: gradle wrapper --gradle-version "${GRADLE_VERSION}" --distribution-type bin --no-daemon
+
+      - name: Build, strictly audit & package release arm64 APK
+        run: >-
+          bash tooling/build-feather.sh
+          --strict
+          --skip-analyze
+          --skip-tests
+          --max-apk-mb 14.0
+          --out dist
+          --summary-md dist/apk-breakdown.md
 
       - name: Shred temporary signing files
         if: always()
         run: rm -f feather/android/key.properties "$RUNNER_TEMP/feather-release.jks"
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: dsh-feather-android-arm64
-          path: dist/*
-          retention-days: 14
-
-      - name: Publish SemVer GitHub Release
-        if: github.ref_type == 'tag' || inputs.publish_release == true
+      - name: Write APK build summary
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: |
           set -euo pipefail
           pub_ver=$(sed -n 's/^version:[[:space:]]*\([^+[:space:]]*\).*/\1/p' feather/pubspec.yaml | head -n1)
+          apk="dist/dsh-feather-v${pub_ver}-android-arm64.apk"
+          sha=$(awk '{print $1}' dist/SHA256SUMS.txt)
+          size_mb=$(awk -v b="$(stat -c%s "$apk")" 'BEGIN { printf "%.2f", b / 1048576 }')
+          {
+            echo "## DSH Feather v${pub_ver} — Release arm64 APK"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Version | \`v${pub_ver}\` |"
+            echo "| Package ID | \`io.github.mjyoke1111.dsh_feather\` |"
+            echo "| APK Size | \`${size_mb} MB\` (gate: \`<= 14.0 MB\`) |"
+            echo "| Signing | \`${SIGNING_MODE}\` |"
+            echo "| SHA-256 | \`${sha}\` |"
+            if [ -s dist/apk-breakdown.md ]; then
+              echo ""
+              cat dist/apk-breakdown.md
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-feather-android-arm64
+          path: |
+            dist/dsh-feather-v*-android-arm64.apk
+            dist/SHA256SUMS.txt
+            dist/apk-breakdown.md
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    needs: [dart-verify, kotlin-verify, build-apk]
+    if: >-
+      github.repository != 'ccch1mneyyy/dsh-Go' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_release == true))
+    name: Publish SemVer GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download verified APK artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dsh-feather-android-arm64
+          path: dist
+
+      - name: Assert SemVer tag sync & publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          set -euo pipefail
+          pub_ver=$(sed -n 's/^version:[[:space:]]*\([^+[:space:]]*\).*/\1/p' feather/pubspec.yaml | head -n1)
+          if [[ ! "$pub_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid SemVer version in feather/pubspec.yaml: $pub_ver" >&2
+            exit 1
+          fi
           tag="v${pub_ver}"
+          if [ "$IS_TAG" = "true" ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
+            echo "::error::Git tag '$GITHUB_REF_NAME' does not match feather/pubspec.yaml version '$tag'" >&2
+            exit 1
+          fi
+
           apk="dist/dsh-feather-${tag}-android-arm64.apk"
+          test -f "$apk"
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
           pre_flag=()
           if [[ "$pub_ver" == *-* ]]; then
             pre_flag+=(--prerelease)
           fi
-          gh release create "$tag" "$apk" dist/SHA256SUMS.txt \
-            --title "DSH Feather ${tag}" \
-            --generate-notes \
-            "${pre_flag[@]}" \
-            || gh release upload "$tag" "$apk" dist/SHA256SUMS.txt --clobber
+
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "$apk" dist/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" "$apk" dist/SHA256SUMS.txt \
+              --title "DSH Feather ${tag}" \
+              --generate-notes \
+              "${pre_flag[@]}" \
+              --repo "$GITHUB_REPOSITORY"
+          fi

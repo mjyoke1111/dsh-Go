@@ -187,6 +187,7 @@ class _QuestionBannerState extends State<QuestionBanner> {
   late List<Set<int>> _selected;
   late List<TextEditingController> _customControllers;
   bool _submitting = false;
+  bool _lastCanSubmit = false;
 
   @override
   void initState() {
@@ -209,6 +210,7 @@ class _QuestionBannerState extends State<QuestionBanner> {
     final count = widget.request.questions.length;
     _selected = List.generate(count, (_) => <int>{});
     _customControllers = List.generate(count, (_) => TextEditingController());
+    _lastCanSubmit = false;
   }
 
   @override
@@ -239,6 +241,7 @@ class _QuestionBannerState extends State<QuestionBanner> {
           ..add(optIndex);
         _customControllers[qIndex].clear();
       }
+      _lastCanSubmit = _canSubmit;
     });
   }
 
@@ -393,10 +396,17 @@ class _QuestionBannerState extends State<QuestionBanner> {
         TextField(
           controller: _customControllers[qIndex],
           onChanged: (value) {
+            var needsRebuild = false;
             if (!q.multiSelect && value.trim().isNotEmpty && _selected[qIndex].isNotEmpty) {
               _selected[qIndex].clear();
+              needsRebuild = true;
             }
-            setState(() {});
+            final nextCanSubmit = _canSubmit;
+            if (nextCanSubmit != _lastCanSubmit) {
+              _lastCanSubmit = nextCanSubmit;
+              needsRebuild = true;
+            }
+            if (needsRebuild) setState(() {});
           },
           style: TextStyle(fontSize: 13, color: c.ink),
           decoration: InputDecoration(

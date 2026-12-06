@@ -33,31 +33,54 @@ import 'markdown_splitter.dart';
 const int _kHighlightMaxChars = 16000;
 const int _kStreamingPlainCodeThreshold = 200;
 
-/// Focused 21-language highlighter keeping AOT binary size lean.
-final Highlight _highlight = Highlight()
-  ..registerLanguages({
-    'bash': langBash,
-    'c': langC,
-    'cpp': langCpp,
-    'css': langCss,
-    'dart': langDart,
-    'diff': langDiff,
-    'dockerfile': langDockerfile,
-    'go': langGo,
-    'java': langJava,
-    'javascript': langJavascript,
-    'json': langJson,
-    'kotlin': langKotlin,
-    'markdown': langMarkdown,
-    'python': langPython,
-    'rust': langRust,
-    'shell': langShell,
-    'sql': langSql,
-    'swift': langSwift,
-    'typescript': langTypescript,
-    'xml': langXml,
-    'yaml': langYaml,
-  });
+/// Lazily-populated 21-language highlighter keeping startup and AOT size lean.
+final Highlight _highlight = Highlight();
+final Set<String> _loadedLanguages = <String>{};
+
+final Map<String, Mode Function()> _languageLoaders = {
+  'bash': () => langBash,
+  'c': () => langC,
+  'cpp': () => langCpp,
+  'css': () => langCss,
+  'dart': () => langDart,
+  'diff': () => langDiff,
+  'dockerfile': () => langDockerfile,
+  'go': () => langGo,
+  'java': () => langJava,
+  'javascript': () => langJavascript,
+  'json': () => langJson,
+  'kotlin': () => langKotlin,
+  'markdown': () => langMarkdown,
+  'python': () => langPython,
+  'rust': () => langRust,
+  'shell': () => langShell,
+  'sql': () => langSql,
+  'swift': () => langSwift,
+  'typescript': () => langTypescript,
+  'xml': () => langXml,
+  'yaml': () => langYaml,
+};
+
+const Map<String, List<String>> _languageSubDeps = {
+  'shell': ['bash'],
+  'markdown': ['xml'],
+  'xml': ['css', 'javascript'],
+};
+
+bool _ensureLanguageRegistered(String lang) {
+  if (_loadedLanguages.contains(lang)) return true;
+  final loader = _languageLoaders[lang];
+  if (loader == null) return false;
+  _loadedLanguages.add(lang);
+  final deps = _languageSubDeps[lang];
+  if (deps != null) {
+    for (final dep in deps) {
+      _ensureLanguageRegistered(dep);
+    }
+  }
+  _highlight.registerLanguage(lang, loader());
+  return true;
+}
 
 const Map<String, String> _languageAliases = {
   'sh': 'bash',
@@ -148,13 +171,14 @@ const Map<String, TextStyle> _darkSyntax = {
 
 /// Bounded LRU cache for syntax-highlighted code [TextSpan]s.
 ///
-/// Keyed by `'$lang|${brightness.index}|$code'` with a hard cap of [capacity]
-/// entries so scrolling and widget recycling reuse highlighted spans in O(1)
-/// without unbounded memory growth.
+/// Keyed by record `(lang, brightness, code)` (avoiding large string-concat
+/// copies per lookup) with a hard cap of [capacity] entries so scrolling and
+/// widget recycling reuse highlighted spans in O(1) without unbounded growth.
 abstract final class FeatherSyntaxCache {
   static const int capacity = 96;
 
-  static final Map<String, TextSpan> _entries = <String, TextSpan>{};
+  static final Map<(String, Brightness, String), TextSpan> _entries =
+      <(String, Brightness, String), TextSpan>{};
 
   @visibleForTesting
   static int hits = 0;
@@ -165,17 +189,17 @@ abstract final class FeatherSyntaxCache {
   @visibleForTesting
   static int get length => _entries.length;
 
-  @visibleForTesting
+  /// Clears all cached syntax-highlighted spans (called on memory pressure and tests).
   static void clear() {
     _entries.clear();
     hits = 0;
     misses = 0;
   }
 
-  static String keyFor(String lang, Brightness brightness, String code) =>
-      '$lang|${brightness.index}|$code';
+  static (String, Brightness, String) keyFor(String lang, Brightness brightness, String code) =>
+      (lang, brightness, code);
 
-  static TextSpan? get(String key) {
+  static TextSpan? get((String, Brightness, String) key) {
     final existing = _entries.remove(key);
     if (existing == null) {
       misses++;
@@ -186,7 +210,7 @@ abstract final class FeatherSyntaxCache {
     return existing;
   }
 
-  static void put(String key, TextSpan span) {
+  static void put((String, Brightness, String) key, TextSpan span) {
     _entries.remove(key);
     _entries[key] = span;
     if (_entries.length > capacity) {
@@ -205,16 +229,20 @@ abstract final class FeatherSyntaxCache {
     if (cached != null) return cached;
 
     TextSpan span;
-    try {
-      final result = _highlight.highlight(code: code, language: lang);
-      final renderer = TextSpanRenderer(
-        baseStyle,
-        brightness == Brightness.dark ? _darkSyntax : _lightSyntax,
-      );
-      result.render(renderer);
-      span = renderer.span ?? TextSpan(text: code, style: baseStyle);
-    } catch (_) {
+    if (!_ensureLanguageRegistered(lang)) {
       span = TextSpan(text: code, style: baseStyle);
+    } else {
+      try {
+        final result = _highlight.highlight(code: code, language: lang);
+        final renderer = TextSpanRenderer(
+          baseStyle,
+          brightness == Brightness.dark ? _darkSyntax : _lightSyntax,
+        );
+        result.render(renderer);
+        span = renderer.span ?? TextSpan(text: code, style: baseStyle);
+      } catch (_) {
+        span = TextSpan(text: code, style: baseStyle);
+      }
     }
     put(key, span);
     return span;
@@ -242,30 +270,6 @@ class FeatherMarkdownView extends StatefulWidget {
   @visibleForTesting
   static int blockThreshold = 1600;
 
-  static const Set<String> _registeredLanguages = {
-    'bash',
-    'c',
-    'cpp',
-    'css',
-    'dart',
-    'diff',
-    'dockerfile',
-    'go',
-    'java',
-    'javascript',
-    'json',
-    'kotlin',
-    'markdown',
-    'python',
-    'rust',
-    'shell',
-    'sql',
-    'swift',
-    'typescript',
-    'xml',
-    'yaml',
-  };
-
   static final RegExp _wsRegex = RegExp(r'\s+');
 
   static final Map<(Brightness, bool), GptMarkdownThemeData> _themeCache = {};
@@ -275,7 +279,7 @@ class FeatherMarkdownView extends StatefulWidget {
     final token = raw.trim().toLowerCase().split(_wsRegex).firstOrNull;
     if (token == null || token.isEmpty) return null;
     final mapped = _languageAliases[token] ?? token;
-    return _registeredLanguages.contains(mapped) ? mapped : null;
+    return _languageLoaders.containsKey(mapped) ? mapped : null;
   }
 
   static void _onLinkTap(String url, String title) {
@@ -486,7 +490,8 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
       ),
     );
 
-    if (widget.selectable && SelectionContainer.maybeOf(context) == null) {
+    final effectiveSelectable = widget.selectable && !widget.streaming;
+    if (effectiveSelectable && SelectionContainer.maybeOf(context) == null) {
       content = SelectionArea(child: content);
     }
     return content;

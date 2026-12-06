@@ -5,10 +5,12 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -38,6 +40,12 @@ class ExtractionAndFastPathTest {
         assertEquals(4, ParallelXZInputStream.workerCount(4))
         assertEquals(4, ParallelXZInputStream.workerCount(8))
         assertEquals(4, ParallelXZInputStream.workerCount(16))
+
+        val sixGib = 6L * 1024L * 1024L * 1024L
+        assertEquals(4, ParallelXZInputStream.workerCount(4, sixGib))
+        assertEquals(6, ParallelXZInputStream.workerCount(6, sixGib))
+        assertEquals(6, ParallelXZInputStream.workerCount(8, sixGib))
+        assertEquals(4, ParallelXZInputStream.workerCount(8, sixGib - 1L))
     }
 
     @Test
@@ -303,6 +311,259 @@ class ExtractionAndFastPathTest {
             "prefix ••• suffix",
             redactor.redactLine("prefix ${pemBegin}abc123${pemEnd} suffix"),
         )
+
+        // JSON "token", access_token:, and Cookie: dsh-auth-... redaction.
+        assertEquals(
+            """{"token": "•••", "ok": true}""",
+            redactor.redactLine("""{"token": "launchSecretToken999", "ok": true}"""),
+        )
+        assertEquals(
+            """{"launch_token":"•••"}""",
+            redactor.redactLine("""{"launch_token":"abc_XYZ_123"}"""),
+        )
+        assertEquals(
+            "access_token: •••",
+            redactor.redactLine("access_token: superSecretAccessToken42"),
+        )
+        assertEquals(
+            "Cookie: dsh-auth-3080=•••; theme=dark",
+            redactor.redactLine("Cookie: dsh-auth-3080=cookieSecretValue123; theme=dark"),
+        )
+        assertEquals(
+            "Set-Cookie: dsh-auth-3080=•••; HttpOnly",
+            redactor.redactLine("Set-Cookie: dsh-auth-3080=cookieSecretValue123; HttpOnly"),
+        )
+        assertEquals(
+            "Cookie: dsh-auth-•••",
+            redactor.redactLine("Cookie: dsh-auth-rawSessionId999"),
+        )
+        // Benign LLM token counters remain untouched.
+        assertEquals(
+            """{"prompt_tokens": 512, "completion_tokens": 128}""",
+            redactor.redactLine("""{"prompt_tokens": 512, "completion_tokens": 128}"""),
+        )
+    }
+
+    @Test
+    fun tarExtractorRejectsHardlinkViaSymlinkEscapeAndAllowsSafeHardlink() {
+        val extractRoot = File(tempDir, "rootfs-hl").apply { mkdirs() }
+        val outsideFile = File(tempDir, "outside-secret.txt").apply { writeText("TOP_SECRET_DATA") }
+
+        val tarBytes = buildTar(
+            listOf(
+                TarSpec.symlink("escape_link", outsideFile.absolutePath),
+                TarSpec.hardlink("stolen.txt", "escape_link"),
+                TarSpec.file("safe/orig.txt", "legitimate-payload".toByteArray()),
+                TarSpec.hardlink("safe/copy.txt", "safe/orig.txt"),
+            ),
+        )
+
+        TarExtractor(extractRoot).extractDecoded(ByteArrayInputStream(tarBytes))
+
+        assertFalse(File(extractRoot, "stolen.txt").exists())
+        assertEquals("legitimate-payload", File(extractRoot, "safe/orig.txt").readText())
+        assertEquals("legitimate-payload", File(extractRoot, "safe/copy.txt").readText())
+    }
+
+    @Test
+    fun tarExtractorSkipsDeferredDirChmodWhenReplacedBySymlink() {
+        val extractRoot = File(tempDir, "rootfs-chmod").apply { mkdirs() }
+        val outsideFile = File(tempDir, "outside-target.txt").apply { writeText("keep-perms") }
+        val strictPerms = PosixFilePermissions.fromString("rw-------")
+        Files.setPosixFilePermissions(outsideFile.toPath(), strictPerms)
+
+        val tarBytes = buildTar(
+            listOf(
+                TarSpec.dir("victim", mode = 0x1FF), // 0777 queued in deferredDirModes
+                TarSpec.symlink("victim", outsideFile.absolutePath),
+            ),
+        )
+
+        TarExtractor(extractRoot).extractDecoded(ByteArrayInputStream(tarBytes))
+
+        assertTrue(Files.isSymbolicLink(File(extractRoot, "victim").toPath()))
+        assertEquals(strictPerms, Files.getPosixFilePermissions(outsideFile.toPath()))
+    }
+
+    @Test
+    fun tarExtractorRejectsOversizedNegativeExtendedHeadersAndNulBytePaths() {
+        // 1. Oversized GNU long name ('L') > 65536 bytes must throw IOException.
+        val oversizedHeader = buildRawTarHeader(name = "././@LongLink", type = 'L', size = 70_000L)
+        assertThrows(IOException::class.java) {
+            TarExtractor(File(tempDir, "root-oversize").apply { mkdirs() })
+                .extractDecoded(ByteArrayInputStream(oversizedHeader + ByteArray(1024)))
+        }
+
+        // 2. Zero-length GNU long name ('L') must throw IOException.
+        val zeroLenHeader = buildRawTarHeader(name = "././@LongLink", type = 'L', size = 0L)
+        assertThrows(IOException::class.java) {
+            TarExtractor(File(tempDir, "root-zero").apply { mkdirs() })
+                .extractDecoded(ByteArrayInputStream(zeroLenHeader + ByteArray(1024)))
+        }
+
+        // 3. Negative GNU base-256 size on 'L' must throw IOException.
+        val negativeHeader = buildRawTarHeader(name = "././@LongLink", type = 'L', size = 0L).apply {
+            for (i in 124 until 136) this[i] = 0xFF.toByte()
+        }
+        assertThrows(IOException::class.java) {
+            TarExtractor(File(tempDir, "root-neg").apply { mkdirs() })
+                .extractDecoded(ByteArrayInputStream(negativeHeader + ByteArray(1024)))
+        }
+
+        // 4. NUL byte in PAX path must be rejected while valid siblings extract cleanly.
+        val nulRoot = File(tempDir, "root-nul").apply { mkdirs() }
+        val nulTar = buildTar(
+            listOf(
+                TarSpec.pax(mapOf("path" to "evil\u0000injected.txt")),
+                TarSpec.file("placeholder.txt", "bad".toByteArray()),
+                TarSpec.file("clean/good.txt", "ok".toByteArray()),
+            ),
+        )
+        TarExtractor(nulRoot).extractDecoded(ByteArrayInputStream(nulTar))
+        assertFalse(File(nulRoot, "placeholder.txt").exists())
+        assertEquals("ok", File(nulRoot, "clean/good.txt").readText())
+    }
+
+    @Test
+    fun tarExtractorPrefixOnlyEvictionPreservesUnrelatedDirsWhileBlockingEscape() {
+        val extractRoot = File(tempDir, "rootfs-prefix").apply { mkdirs() }
+        val outsideDir = File(tempDir, "outside-prefix").apply { mkdirs() }
+
+        val tarBytes = buildTar(
+            listOf(
+                TarSpec.dir("safe_dir"),
+                TarSpec.file("safe_dir/first.txt", "one".toByteArray()),
+                TarSpec.dir("victim_dir/nested"),
+                TarSpec.file("victim_dir/nested/legit.txt", "two".toByteArray()),
+                // Replace victim_dir with symlink outside root -> must evict victim_dir and victim_dir/nested.
+                TarSpec.symlink("victim_dir", outsideDir.absolutePath),
+                TarSpec.file("victim_dir/pwned.txt", "escape1".toByteArray()),
+                TarSpec.file("victim_dir/nested/pwned2.txt", "escape2".toByteArray()),
+                // Unrelated cached safe_dir continues extracting cleanly.
+                TarSpec.file("safe_dir/second.txt", "three".toByteArray()),
+            ),
+        )
+
+        TarExtractor(extractRoot).extractDecoded(ByteArrayInputStream(tarBytes))
+
+        assertFalse(File(outsideDir, "pwned.txt").exists())
+        assertFalse(File(outsideDir, "nested/pwned2.txt").exists())
+        assertEquals("one", File(extractRoot, "safe_dir/first.txt").readText())
+        assertEquals("three", File(extractRoot, "safe_dir/second.txt").readText())
+    }
+
+    @Test
+    fun tarExtractorCanonicalizesDotSegmentsAndUsrMergeSymlinks() {
+        val extractRoot = File(tempDir, "rootfs-canon").apply { mkdirs() }
+        val outsideVictim = File(tempDir, "outside-victim.txt").apply { writeText("UNTOUCHED_SECRET") }
+        val outsideMergeVictim = File(tempDir, "outside-merge-victim.txt").apply { writeText("UNTOUCHED_MERGE") }
+
+        val tarBytes = buildTar(
+            listOf(
+                // 1. Symlink at sub/pwn -> outsideVictim, then overwrite via non-normalized `sub/./pwn`.
+                // Canonical target path must hit writtenPaths and unlink the symlink instead of following it.
+                TarSpec.dir("sub"),
+                TarSpec.symlink("sub/pwn", outsideVictim.absolutePath),
+                TarSpec.file("sub/./pwn", "safe-local-replacement".toByteArray()),
+                // 2. Usr-merge layout: `bin` -> `usr/bin`.
+                // Both symlink overwrite (`usr/bin/escape` -> outside, then `bin/escape` file) and
+                // regular-file overwrite (`usr/bin/tool` then `bin/tool`) must canonicalize to `usr/bin/...`.
+                TarSpec.dir("usr"),
+                TarSpec.dir("usr/bin"),
+                TarSpec.symlink("bin", "usr/bin"),
+                TarSpec.symlink("usr/bin/escape", outsideMergeVictim.absolutePath),
+                TarSpec.file("bin/escape", "safe-merged-file".toByteArray()),
+                TarSpec.file("usr/bin/tool", "v1-original".toByteArray()),
+                TarSpec.file("bin/tool", "v2-overwritten".toByteArray()),
+                TarSpec.file("bin/./nested-dot.txt", "dot-via-merge".toByteArray()),
+            ),
+        )
+
+        TarExtractor(extractRoot).extractDecoded(ByteArrayInputStream(tarBytes))
+
+        // Outside targets must remain completely untouched.
+        assertEquals("UNTOUCHED_SECRET", outsideVictim.readText())
+        assertEquals("UNTOUCHED_MERGE", outsideMergeVictim.readText())
+
+        // Symlinks must have been unlinked and replaced with regular local files.
+        val localPwn = File(extractRoot, "sub/pwn")
+        assertFalse(Files.isSymbolicLink(localPwn.toPath()))
+        assertEquals("safe-local-replacement", localPwn.readText())
+
+        val localMergeEscape = File(extractRoot, "usr/bin/escape")
+        assertFalse(Files.isSymbolicLink(localMergeEscape.toPath()))
+        assertEquals("safe-merged-file", localMergeEscape.readText())
+
+        // Usr-merge writes must resolve deterministically into usr/bin/.
+        assertEquals("v2-overwritten", File(extractRoot, "usr/bin/tool").readText())
+        assertEquals("dot-via-merge", File(extractRoot, "usr/bin/nested-dot.txt").readText())
+    }
+
+    @Test
+    fun benchmarkMultiBlockTarXzExtractionAndTenThousandLineRedaction() {
+        // Build a multi-block .tar.xz with 200 small files + 1 larger (>256 KiB) file.
+        val entries = ArrayList<TarSpec>(202)
+        val expectedFiles = LinkedHashMap<String, ByteArray>()
+        for (i in 0 until 200) {
+            val path = "opt/dsh/node_modules/pkg_${i / 20}/file_$i.js"
+            val data = patternBytes(1024 + (i % 7) * 512, seed = i + 1)
+            entries += TarSpec.file(path, data)
+            expectedFiles[path] = data
+        }
+        val largeData = patternBytes(300 * 1024, seed = 999)
+        entries += TarSpec.file("opt/node/bin/blob.bin", largeData)
+        expectedFiles["opt/node/bin/blob.bin"] = largeData
+
+        val rawTar = buildTar(entries)
+        val blockCount = 8
+        val blockChunkSize = (rawTar.size + blockCount - 1) / blockCount
+        val tarBlocks = (0 until rawTar.size step blockChunkSize).map { start ->
+            rawTar.copyOfRange(start, minOf(start + blockChunkSize, rawTar.size))
+        }
+        val xzBytes = buildMultiBlockXz(tarBlocks)
+        val xzFile = File(tempDir, "bench.tar.xz").apply { writeBytes(xzBytes) }
+        val benchRoot = File(tempDir, "bench-rootfs").apply { mkdirs() }
+
+        val extractStartNs = System.nanoTime()
+        ParallelXZInputStream.openFile(xzFile, probeHeaders = false, workersCount = 4).use { decoded ->
+            TarExtractor(benchRoot).extractDecoded(decoded)
+        }
+        val extractMs = (System.nanoTime() - extractStartNs) / 1_000_000L
+
+        for ((rel, expected) in expectedFiles) {
+            val actualFile = File(benchRoot, rel)
+            assertTrue("Missing extracted file: $rel", actualFile.isFile)
+            assertArrayEquals("Content mismatch for $rel", expected, actualFile.readBytes())
+        }
+        assertTrue("Multi-block .tar.xz extraction took too long: ${extractMs}ms", extractMs < 30_000L)
+
+        // Benchmark 10,000-line redaction throughput (80% benign + 20% secret lines).
+        val redactor = FeatherLogRedactor()
+        val lines = Array(10_000) { idx ->
+            when (idx % 10) {
+                0 -> """{"event":"ready","token":"secretTokenVal$idx","port":3080}"""
+                5 -> "Cookie: dsh-auth-3080=sessionSecret$idx; Bearer sk-proj1234567890abcdef"
+                else -> "2026-12-06T21:00:00Z INFO worker-$idx completed request in 4ms status=ok"
+            }
+        }
+        val redactStartNs = System.nanoTime()
+        var secretHits = 0
+        for (i in lines.indices) {
+            val out = redactor.redactLine(lines[i])
+            if (i % 10 == 0) {
+                assertFalse(out.contains("secretTokenVal"))
+                secretHits++
+            } else if (i % 10 == 5) {
+                assertFalse(out.contains("sessionSecret"))
+                assertFalse(out.contains("sk-proj1234567890abcdef"))
+                secretHits++
+            } else {
+                assertEquals(lines[i], out)
+            }
+        }
+        val redactMs = (System.nanoTime() - redactStartNs) / 1_000_000L
+        assertEquals(2_000, secretHits)
+        assertTrue("10k-line redaction benchmark took too long: ${redactMs}ms", redactMs < 10_000L)
     }
 
     private fun patternBytes(size: Int, seed: Int): ByteArray = ByteArray(size) { i ->
@@ -360,9 +621,43 @@ class ExtractionAndFastPathTest {
     ) {
         companion object {
             fun file(name: String, data: ByteArray) = TarSpec(name = name, type = '0', data = data, mode = 0x1A4)
-            fun dir(name: String) = TarSpec(name = name, type = '5', mode = 0x1ED)
+            fun dir(name: String, mode: Int = 0x1ED) = TarSpec(name = name, type = '5', mode = mode)
             fun symlink(name: String, target: String) = TarSpec(name = name, type = '2', linkTarget = target, mode = 0x1FF)
+            fun hardlink(name: String, target: String) = TarSpec(name = name, type = '1', linkTarget = target, mode = 0x1A4)
+            fun pax(records: Map<String, String>) = TarSpec(name = "PaxHeader", type = 'x', data = encodePax(records), mode = 0x1A4)
+
+            private fun encodePax(records: Map<String, String>): ByteArray {
+                val out = ByteArrayOutputStream()
+                for ((k, v) in records) {
+                    val body = " $k=$v\n".toByteArray(Charsets.UTF_8)
+                    var len = body.size + 1
+                    while (len.toString().length + body.size != len) {
+                        len = len.toString().length + body.size
+                    }
+                    out.write(len.toString().toByteArray(Charsets.US_ASCII))
+                    out.write(body)
+                }
+                return out.toByteArray()
+            }
         }
+    }
+
+    private fun buildRawTarHeader(name: String, type: Char, size: Long, mode: Int = 0x1A4): ByteArray {
+        val header = ByteArray(512)
+        writeAscii(header, 0, 100, name)
+        writeAscii(header, 100, 8, "%07o\u0000".format(mode))
+        writeAscii(header, 108, 8, "0000000\u0000")
+        writeAscii(header, 116, 8, "0000000\u0000")
+        writeAscii(header, 124, 12, "%011o\u0000".format(size))
+        writeAscii(header, 136, 12, "00000000000\u0000")
+        for (i in 148 until 156) header[i] = ' '.code.toByte()
+        header[156] = type.code.toByte()
+        writeAscii(header, 257, 6, "ustar\u0000")
+        writeAscii(header, 263, 2, "00")
+        var sum = 0
+        for (b in header) sum += b.toInt() and 0xFF
+        writeAscii(header, 148, 8, "%06o\u0000 ".format(sum))
+        return header
     }
 
     private fun buildTar(entries: List<TarSpec>): ByteArray {

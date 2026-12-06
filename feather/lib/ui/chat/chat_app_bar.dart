@@ -1,0 +1,306 @@
+import 'package:dsh_client/dsh_client.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../core/runtime_contract.dart';
+import '../../runtime/engine_hibernate.dart';
+import '../../runtime/runtime_controller.dart';
+import '../../state/chat_state.dart';
+import '../../state/connection_state.dart';
+import '../../state/hosts_state.dart';
+import '../../theme/feather_theme.dart';
+
+enum ChatMenuAction { compact, copyMarkdown, settings }
+
+/// Top bar for [ChatPage] with drawer toggle, host/engine pill, in-chat search
+/// toggle, new-chat action, and overflow menu.
+class ChatAppBar extends StatelessWidget implements PreferredSizeWidget {
+  const ChatAppBar({
+    super.key,
+    required this.searchOpen,
+    required this.onTapHostPill,
+    required this.onToggleSearch,
+    required this.onNewChat,
+    required this.onMenuAction,
+  });
+
+  final bool searchOpen;
+  final VoidCallback onTapHostPill;
+  final VoidCallback onToggleSearch;
+  final VoidCallback onNewChat;
+  final ValueChanged<ChatMenuAction> onMenuAction;
+
+  @override
+  Size get preferredSize => const Size.fromHeight(53);
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    return AppBar(
+      toolbarHeight: 52,
+      leadingWidth: 48,
+      titleSpacing: 4,
+      leading: Builder(
+        builder: (ctx) => IconButton(
+          tooltip: 'Chats',
+          onPressed: () => Scaffold.of(ctx).openDrawer(),
+          icon: const Icon(Icons.menu_rounded, size: 22),
+        ),
+      ),
+      title: _ChatAppBarTitle(onTap: onTapHostPill),
+      actions: [
+        _ChatSearchAction(searchOpen: searchOpen, onToggle: onToggleSearch),
+        IconButton(
+          tooltip: 'New Chat',
+          onPressed: onNewChat,
+          icon: const Icon(Icons.add_rounded, size: 23),
+        ),
+        _ChatAppBarMenu(onSelected: onMenuAction),
+        const SizedBox(width: 4),
+      ],
+      bottom: PreferredSize(
+        preferredSize: const Size.fromHeight(1),
+        child: Divider(color: c.border, height: 1),
+      ),
+    );
+  }
+}
+
+class _ChatSearchAction extends ConsumerWidget {
+  const _ChatSearchAction({required this.searchOpen, required this.onToggle});
+
+  final bool searchOpen;
+  final VoidCallback onToggle;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final hasItems = ref.watch(chatProvider.select((s) => s.items.isNotEmpty));
+    if (!hasItems && !searchOpen) {
+      return const SizedBox.shrink();
+    }
+    final c = context.featherColors;
+    return IconButton(
+      tooltip: searchOpen ? 'Close search' : 'Search chat',
+      onPressed: onToggle,
+      icon: Icon(
+        searchOpen ? Icons.search_off_rounded : Icons.search_rounded,
+        size: 21,
+        color: searchOpen ? c.accent : c.inkSecondary,
+      ),
+    );
+  }
+}
+
+class _ChatAppBarTitle extends ConsumerWidget {
+  const _ChatAppBarTitle({required this.onTap});
+
+  final VoidCallback onTap;
+
+  ({String label, Color dotColor}) _hostPillInfo(
+    FeatherColors c,
+    HostProfile host,
+    RuntimePhase runtimePhase,
+    ConnectionPhase connPhase,
+    bool isConnected,
+    bool hibernated,
+  ) {
+    if (host.isLocal) {
+      if (isConnected && runtimePhase == RuntimePhase.running) {
+        return (label: 'Local · Ready', dotColor: c.success);
+      }
+      if (hibernated && runtimePhase == RuntimePhase.installed) {
+        return (label: 'Local · Hibernated', dotColor: c.warning);
+      }
+      return switch (runtimePhase) {
+        RuntimePhase.notInstalled => (label: 'Local · Not installed', dotColor: c.inkMuted),
+        RuntimePhase.downloading => (label: 'Local · Downloading...', dotColor: c.accent),
+        RuntimePhase.extracting => (label: 'Local · Extracting...', dotColor: c.accent),
+        RuntimePhase.starting => (label: 'Local · Starting...', dotColor: c.accent),
+        RuntimePhase.stopping => (label: 'Local · Stopping...', dotColor: c.inkMuted),
+        RuntimePhase.running => connPhase == ConnectionPhase.error
+            ? (label: 'Local · Error', dotColor: c.danger)
+            : (label: 'Local · Connecting...', dotColor: c.accent),
+        RuntimePhase.installed => (label: 'Local · Stopped', dotColor: c.inkMuted),
+        RuntimePhase.error => (label: 'Local · Error', dotColor: c.danger),
+      };
+    }
+
+    final prefix = host.kind == HostKind.sshTunnel ? 'SSH' : 'Remote';
+    return switch (connPhase) {
+      ConnectionPhase.connected => (label: '$prefix · ${host.name}', dotColor: c.success),
+      ConnectionPhase.connecting => (label: '$prefix · Connecting...', dotColor: c.accent),
+      ConnectionPhase.error => (label: '$prefix · Error', dotColor: c.danger),
+      ConnectionPhase.disconnected => (label: '$prefix · ${host.name}', dotColor: c.inkMuted),
+    };
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final c = context.featherColors;
+    final title = ref.watch(chatProvider.select((s) => s.title));
+    final host = ref.watch(hostsProvider.select((s) => s.activeHost));
+    // Watch ONLY phase so byte-level download progress ticks never rebuild the AppBar.
+    final runtimePhase = ref.watch(runtimeStatusProvider.select((r) => r.phase));
+    final (connPhase, isConnected) = ref.watch(
+      connectionProvider.select((c) => (c.phase, c.isConnected)),
+    );
+    final hibernated = ref.watch(engineHibernatedProvider);
+
+    final pill = _hostPillInfo(c, host, runtimePhase, connPhase, isConnected, hibernated);
+    final sessionTitle = (title?.trim().isNotEmpty ?? false) ? title!.trim() : 'DSH Feather';
+
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              sessionTitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: c.ink, height: 1.2),
+            ),
+            const SizedBox(height: 2),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(color: pill.dotColor, shape: BoxShape.circle),
+                ),
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    pill.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: c.inkSecondary, height: 1.15),
+                  ),
+                ),
+                const SizedBox(width: 2),
+                Icon(Icons.keyboard_arrow_down_rounded, size: 14, color: c.inkMuted),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ChatAppBarMenu extends ConsumerWidget {
+  const _ChatAppBarMenu({required this.onSelected});
+
+  final ValueChanged<ChatMenuAction> onSelected;
+
+  String _formatTokenCount(int count) {
+    if (count >= 1000000) return '${(count / 1000000).toStringAsFixed(1)}M';
+    if (count >= 1000) return '${(count / 1000).toStringAsFixed(1)}k';
+    return '$count';
+  }
+
+  String _formatUsageSummary(TokenUsage usage) {
+    final totalIn = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+    return 'Last turn: ${_formatTokenCount(totalIn)} in · ${_formatTokenCount(usage.outputTokens)} out';
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final menu = ref.watch(
+      chatProvider.select(
+        (s) => (
+          hasItems: s.items.isNotEmpty,
+          sessionId: s.sessionId,
+          running: s.running,
+          lastUsage: s.lastUsage,
+        ),
+      ),
+    );
+    final isConnected = ref.watch(connectionProvider.select((c) => c.isConnected));
+    if (!menu.hasItems && !isConnected) {
+      return const SizedBox.shrink();
+    }
+
+    final c = context.featherColors;
+    return PopupMenuButton<ChatMenuAction>(
+      tooltip: 'More options',
+      icon: Icon(Icons.more_horiz_rounded, size: 21, color: c.ink),
+      color: c.bg,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: c.border, width: 1),
+      ),
+      onSelected: onSelected,
+      itemBuilder: (_) {
+        final canCompact = menu.sessionId != null && !menu.running;
+        final canCopy = menu.hasItems;
+        return [
+          if (menu.lastUsage != null) ...[
+            PopupMenuItem<ChatMenuAction>(
+              enabled: false,
+              height: 32,
+              child: Text(
+                _formatUsageSummary(menu.lastUsage!),
+                style: FeatherStyle.mono(fontSize: 11.5, color: c.inkMuted),
+              ),
+            ),
+            const PopupMenuDivider(height: 8),
+          ],
+          PopupMenuItem<ChatMenuAction>(
+            value: ChatMenuAction.compact,
+            enabled: canCompact,
+            child: Row(
+              children: [
+                Icon(
+                  Icons.compress_rounded,
+                  size: 17,
+                  color: canCompact ? c.inkSecondary : c.inkMuted,
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  'Compact context (/compact)',
+                  style: TextStyle(fontSize: 13.5, color: canCompact ? c.ink : c.inkMuted),
+                ),
+              ],
+            ),
+          ),
+          PopupMenuItem<ChatMenuAction>(
+            value: ChatMenuAction.copyMarkdown,
+            enabled: canCopy,
+            child: Row(
+              children: [
+                Icon(
+                  Icons.copy_all_rounded,
+                  size: 17,
+                  color: canCopy ? c.inkSecondary : c.inkMuted,
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  'Copy chat as Markdown',
+                  style: TextStyle(fontSize: 13.5, color: canCopy ? c.ink : c.inkMuted),
+                ),
+              ],
+            ),
+          ),
+          const PopupMenuDivider(height: 8),
+          PopupMenuItem<ChatMenuAction>(
+            value: ChatMenuAction.settings,
+            child: Row(
+              children: [
+                Icon(Icons.settings_outlined, size: 17, color: c.inkSecondary),
+                const SizedBox(width: 10),
+                Text('Settings', style: TextStyle(fontSize: 13.5, color: c.ink)),
+              ],
+            ),
+          ),
+        ];
+      },
+    );
+  }
+}

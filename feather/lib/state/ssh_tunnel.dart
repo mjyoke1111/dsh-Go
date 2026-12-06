@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Local loopback TCP port forward backed by a `dartssh2` [SSHClient].
 ///
@@ -22,6 +25,12 @@ class FeatherSshTunnel {
     );
   }
 
+  /// [SharedPreferences] key storing TOFU-pinned SSH host-key fingerprints.
+  static const String knownHostsPrefsKey = 'feather.ssh_known_hosts.v1';
+
+  static const Duration _forwardOpenTimeout = Duration(seconds: 8);
+  static const int _backpressureHighWaterBytes = 64 * 1024;
+
   final SSHClient _client;
   final ServerSocket _server;
   final int _remotePort;
@@ -37,8 +46,101 @@ class FeatherSshTunnel {
 
   Future<void> get done => _client.done;
 
+  /// Probes whether the underlying SSH transport is still alive using an SSH
+  /// keepalive ping bounded by [timeout].
+  Future<bool> probeAlive({Duration timeout = const Duration(seconds: 3)}) async {
+    if (_closed || _client.isClosed) return false;
+    try {
+      await _client.ping().timeout(timeout);
+      return !_closed && !_client.isClosed;
+    } on Object {
+      return false;
+    }
+  }
+
+  /// Formats a `dartssh2` host-key verification callback payload into a stable
+  /// `<type> SHA256:<base64>` fingerprint string.
+  static String formatHostKeyFingerprint(String keyType, Uint8List fingerprint) {
+    final decoded = utf8.decode(fingerprint, allowMalformed: true);
+    final fp = decoded.startsWith('SHA256:')
+        ? decoded
+        : 'SHA256:${base64.encode(fingerprint).replaceAll('=', '')}';
+    return '$keyType $fp';
+  }
+
+  /// Trust-On-First-Use (TOFU) host-key verification stored in [prefs] under
+  /// [knownHostsPrefsKey].
+  ///
+  /// Accepts and pins the key on first connection to `host:port`. Rejects any
+  /// subsequent mismatch with a descriptive [StateError].
+  static Future<bool> verifySshHostKey(
+    SharedPreferences prefs, {
+    required String host,
+    required int port,
+    required String keyType,
+    required Uint8List fingerprint,
+  }) async {
+    final trimmedHost = host.trim();
+    final hostKeyId = '${trimmedHost.toLowerCase()}:$port';
+    final formatted = formatHostKeyFingerprint(keyType, fingerprint);
+    final known = _readKnownHosts(prefs);
+    final pinned = known[hostKeyId];
+
+    if (pinned == null) {
+      known[hostKeyId] = formatted;
+      await prefs.setString(knownHostsPrefsKey, jsonEncode(known));
+      return true;
+    }
+
+    if (pinned == formatted) {
+      return true;
+    }
+
+    throw StateError(
+      'SSH host key changed for $trimmedHost:$port '
+      '(expected $pinned, received $formatted). '
+      'Clear the pinned host key only if this server was legitimately reinstalled.',
+    );
+  }
+
+  /// Removes a previously pinned TOFU host key for `host:port`.
+  static Future<void> clearKnownHost(
+    SharedPreferences prefs, {
+    required String host,
+    required int port,
+  }) async {
+    final hostKeyId = '${host.trim().toLowerCase()}:$port';
+    final known = _readKnownHosts(prefs);
+    if (known.remove(hostKeyId) != null) {
+      if (known.isEmpty) {
+        await prefs.remove(knownHostsPrefsKey);
+      } else {
+        await prefs.setString(knownHostsPrefsKey, jsonEncode(known));
+      }
+    }
+  }
+
+  static Map<String, String> _readKnownHosts(SharedPreferences prefs) {
+    final raw = prefs.getString(knownHostsPrefsKey);
+    if (raw == null || raw.isEmpty) return <String, String>{};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return <String, String>{};
+      return <String, String>{
+        for (final entry in decoded.entries)
+          if (entry.key is String && entry.value is String)
+            entry.key as String: entry.value as String,
+      };
+    } on Object {
+      return <String, String>{};
+    }
+  }
+
   /// Opens an authenticated SSH connection and starts forwarding a local
   /// ephemeral port to `127.0.0.1:[remotePort]` on [host].
+  ///
+  /// When [prefs] is provided, server host keys are verified and pinned via
+  /// Trust-On-First-Use (TOFU) in [knownHostsPrefsKey].
   static Future<FeatherSshTunnel> open({
     required String host,
     required int port,
@@ -47,6 +149,8 @@ class FeatherSshTunnel {
     String? privateKeyPem,
     required int remotePort,
     Duration timeout = const Duration(seconds: 15),
+    SharedPreferences? prefs,
+    void Function(void Function() cancel)? onCancelHook,
   }) async {
     final trimmedHost = host.trim();
     final trimmedUser = username.trim();
@@ -63,20 +167,69 @@ class FeatherSshTunnel {
       throw ArgumentError.value(remotePort, 'remotePort', 'Remote port must be between 1 and 65535');
     }
 
-    List<SSHKeyPair>? identities;
-    final trimmedKey = privateKeyPem?.trim();
-    if (trimmedKey != null && trimmedKey.isNotEmpty) {
-      final passphrase = SSHKeyPair.isEncryptedPem(trimmedKey) ? password : null;
-      identities = SSHKeyPair.fromPem(trimmedKey, passphrase);
+    final stopwatch = Stopwatch()..start();
+    Duration remaining() {
+      final left = timeout - stopwatch.elapsed;
+      if (left <= Duration.zero) {
+        throw TimeoutException('SSH connection timed out', timeout);
+      }
+      return left;
     }
 
-    final nonEmptyPassword = password != null && password.isNotEmpty ? password : null;
+    var cancelled = false;
     SSHSocket? sshSocket;
     SSHClient? client;
     ServerSocket? server;
 
+    void abortInFlight() {
+      cancelled = true;
+      final activeServer = server;
+      final activeClient = client;
+      final activeSocket = sshSocket;
+      if (activeServer != null) {
+        unawaited(_ignoreError(activeServer.close()));
+      }
+      if (activeClient != null) {
+        unawaited(_ignoreError(activeClient.close()));
+      } else if (activeSocket != null) {
+        try {
+          activeSocket.destroy();
+        } on Object {
+          // Socket already closed.
+        }
+      }
+    }
+
+    onCancelHook?.call(abortInFlight);
+
+    List<SSHKeyPair>? identities;
+    final trimmedKey = privateKeyPem?.trim();
+    if (trimmedKey != null && trimmedKey.isNotEmpty) {
+      final passphrase = SSHKeyPair.isEncryptedPem(trimmedKey) ? password : null;
+      final hasPassphrase = passphrase != null && passphrase.isNotEmpty;
+      // Offload PEM decoding/bcrypt KDF to a worker isolate so UI frames stay smooth.
+      if (hasPassphrase || trimmedKey.length > 512) {
+        identities = await Isolate.run(() => SSHKeyPair.fromPem(trimmedKey, passphrase)).timeout(remaining());
+      } else {
+        identities = SSHKeyPair.fromPem(trimmedKey, passphrase);
+      }
+      if (cancelled) {
+        throw StateError('SSH connection cancelled');
+      }
+    }
+
+    final nonEmptyPassword = password != null && password.isNotEmpty ? password : null;
+    StateError? hostKeyMismatchError;
+
     try {
-      sshSocket = await SSHSocket.connect(trimmedHost, port, timeout: timeout);
+      final connectBudget = remaining();
+      sshSocket = await SSHSocket.connect(trimmedHost, port, timeout: connectBudget);
+      if (cancelled) {
+        sshSocket.destroy();
+        throw StateError('SSH connection cancelled');
+      }
+
+      final handshakeBudget = remaining();
       client = SSHClient(
         sshSocket,
         username: trimmedUser,
@@ -85,12 +238,36 @@ class FeatherSshTunnel {
         onUserInfoRequest: nonEmptyPassword != null
             ? (request) => List<String>.filled(request.prompts.length, nonEmptyPassword)
             : null,
-        handshakeTimeout: timeout,
-        authTimeout: timeout,
+        onVerifyHostKey: prefs == null
+            ? null
+            : (String keyType, Uint8List fingerprint) async {
+                try {
+                  return await verifySshHostKey(
+                    prefs,
+                    host: trimmedHost,
+                    port: port,
+                    keyType: keyType,
+                    fingerprint: fingerprint,
+                  );
+                } on StateError catch (error) {
+                  hostKeyMismatchError = error;
+                  return false;
+                }
+              },
+        handshakeTimeout: handshakeBudget,
+        authTimeout: handshakeBudget,
         keepAliveInterval: const Duration(seconds: 15),
       );
-      await client.authenticated.timeout(timeout);
+
+      await client.authenticated.timeout(remaining());
+      if (cancelled) {
+        throw StateError('SSH connection cancelled');
+      }
+
       server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      if (cancelled) {
+        throw StateError('SSH connection cancelled');
+      }
       return FeatherSshTunnel._(client, server, remotePort);
     } on Object {
       if (server != null) {
@@ -101,7 +278,12 @@ class FeatherSshTunnel {
       } else if (sshSocket != null) {
         await _ignoreError(sshSocket.close());
       }
+      if (hostKeyMismatchError != null) {
+        throw hostKeyMismatchError!;
+      }
       rethrow;
+    } finally {
+      stopwatch.stop();
     }
   }
 
@@ -147,25 +329,70 @@ class FeatherSshTunnel {
     _activeClosers.add(closePair);
 
     try {
-      channel = await _client.forwardLocal(
+      final forwardFuture = _client.forwardLocal(
         '127.0.0.1',
         _remotePort,
         localHost: '127.0.0.1',
         localPort: localSocket.remotePort,
       );
+
+      // Guard against channel leak if close() or the 8s timeout fires before
+      // forwardLocal() resolves.
+      unawaited(
+        forwardFuture.then(
+          (opened) {
+            if (_closed || pairClosed) {
+              try {
+                opened.destroy();
+              } on Object {
+                // Channel already closed.
+              }
+            }
+          },
+          onError: (Object _) {},
+        ),
+      );
+
+      final activeChannel = await forwardFuture.timeout(_forwardOpenTimeout);
+      channel = activeChannel;
       if (_closed || pairClosed) {
+        try {
+          activeChannel.destroy();
+        } on Object {
+          // Channel already closed.
+        }
         closePair();
         return;
       }
 
-      final activeChannel = channel;
+      var pendingToRemote = 0;
+      var localPaused = false;
       localToRemote = localSocket.listen(
-        (chunk) {
+        (Uint8List chunk) {
           if (pairClosed) return;
           try {
+            // Pass Uint8List directly without copying via Uint8List.fromList.
             activeChannel.sink.add(chunk);
           } on Object {
             closePair();
+            return;
+          }
+          pendingToRemote += chunk.length;
+          if (!localPaused && pendingToRemote >= _backpressureHighWaterBytes) {
+            localPaused = true;
+            localToRemote?.pause();
+            unawaited(
+              activeChannel.flush().then(
+                (_) {
+                  pendingToRemote = 0;
+                  localPaused = false;
+                  if (!pairClosed) {
+                    localToRemote?.resume();
+                  }
+                },
+                onError: (Object _) => closePair(),
+              ),
+            );
           }
         },
         onError: (Object _) => closePair(),
@@ -177,13 +404,33 @@ class FeatherSshTunnel {
         cancelOnError: true,
       );
 
+      var pendingToLocal = 0;
+      var remotePaused = false;
       remoteToLocal = activeChannel.stream.listen(
-        (chunk) {
+        (Uint8List chunk) {
           if (pairClosed) return;
           try {
             localSocket.add(chunk);
           } on Object {
             closePair();
+            return;
+          }
+          pendingToLocal += chunk.length;
+          if (!remotePaused && pendingToLocal >= _backpressureHighWaterBytes) {
+            remotePaused = true;
+            remoteToLocal?.pause();
+            unawaited(
+              localSocket.flush().then(
+                (_) {
+                  pendingToLocal = 0;
+                  remotePaused = false;
+                  if (!pairClosed) {
+                    remoteToLocal?.resume();
+                  }
+                },
+                onError: (Object _) => closePair(),
+              ),
+            );
           }
         },
         onError: (Object _) => closePair(),
@@ -198,9 +445,7 @@ class FeatherSshTunnel {
         cancelOnError: true,
       );
 
-      unawaited(
-        activeChannel.done.whenComplete(closePair),
-      );
+      unawaited(activeChannel.done.whenComplete(closePair));
     } on Object {
       closePair();
     }

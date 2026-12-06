@@ -1,11 +1,16 @@
 import 'dart:async';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/runtime_contract.dart';
+import '../runtime/runtime_bridge.dart';
 import '../runtime/runtime_controller.dart';
 import 'hosts_state.dart';
+import 'sessions_state.dart';
+import 'shared_prefs_provider.dart';
 import 'ssh_tunnel.dart';
 
 /// High-level phase of the active host connection.
@@ -36,21 +41,57 @@ class FeatherConnectionState {
 }
 
 /// Coordinates [DshClient] and optional [FeatherSshTunnel] lifecycles across
-/// host switches and local runtime startup/shutdown events.
+/// host switches, local runtime startup/shutdown, app resume, and network changes.
 class ConnectionController extends Notifier<FeatherConnectionState> {
+  static const MuxOptions _muxOptions = MuxOptions(pingInterval: Duration(seconds: 5));
+  static const Duration _muxReadyTimeout = Duration(seconds: 20);
+  static const List<Duration> _tunnelReconnectDelays = [
+    Duration(seconds: 1),
+    Duration(seconds: 2),
+    Duration(seconds: 4),
+    Duration(seconds: 8),
+    Duration(seconds: 15),
+  ];
+
   int _generation = 0;
+  int _tunnelReconnectAttempt = 0;
   DshClient? _client;
   FeatherSshTunnel? _tunnel;
   StreamSubscription<DshConnectionState>? _muxStateSub;
+  StreamSubscription<bool>? _networkSub;
+  Timer? _reconnectTimer;
 
   @override
   FeatherConnectionState build() {
-    final initialHost = ref.read(hostsProvider).activeHost;
+    final initialHosts = ref.read(hostsProvider);
+    final initialHost = initialHosts.activeHost;
     final initialRuntime = ref.read(runtimeStatusProvider);
 
     ref.listen<HostsState>(hostsProvider, (previous, next) {
-      if (previous?.activeHost == next.activeHost) return;
-      unawaited(_connectForHost(next.activeHost));
+      final prevHost = previous?.activeHost;
+      final nextHost = next.activeHost;
+      final becameHydrated = previous != null && !previous.secretsHydrated && next.secretsHydrated;
+      final activeHostHydrated =
+          becameHydrated &&
+          (prevHost == null || prevHost.hasEncryptedSecrets || !prevHost.sameTransportAs(nextHost));
+
+      if (prevHost != null && prevHost.sameTransportAs(nextHost) && !activeHostHydrated) {
+        // Display-only edit (e.g. host rename) or unrelated host hydration:
+        // refresh host metadata in place without reconnecting.
+        if (prevHost != nextHost && state.host.id == nextHost.id) {
+          state = FeatherConnectionState(
+            phase: state.phase,
+            host: nextHost,
+            client: state.client,
+            errorMessage: state.errorMessage,
+            muxState: state.muxState,
+          );
+        }
+        return;
+      }
+
+      _tunnelReconnectAttempt = 0;
+      unawaited(_connectForHost(nextHost));
     });
 
     ref.listen<RuntimeStatus>(runtimeStatusProvider, (previous, next) {
@@ -65,23 +106,40 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
       if (!runtimeChanged) return;
 
       if (next.isRunning) {
+        _tunnelReconnectAttempt = 0;
         unawaited(_connectForHost(activeHost));
       } else if (previous?.isRunning ?? false) {
         unawaited(disconnect());
       }
     });
 
+    _networkSub = ref.read(networkMonitorProvider).networkChanges.listen(
+      _onNetworkChanged,
+      onError: (Object _) {},
+    );
+
     ref.onDispose(() {
       _generation++;
-      unawaited(_closeActiveResources());
+      final netSub = _networkSub;
+      _networkSub = null;
+      if (netSub != null) {
+        unawaited(netSub.cancel().catchError((Object _) {}));
+      }
+      _detachAndCloseActiveResources();
     });
 
     final shouldAutoConnect = !initialHost.isLocal || initialRuntime.isRunning;
     if (shouldAutoConnect) {
-      Future<void>.microtask(() {
-        if (!ref.mounted) return;
-        unawaited(_connectForHost(ref.read(hostsProvider).activeHost));
-      });
+      if (initialHosts.secretsHydrated || !initialHost.hasEncryptedSecrets) {
+        Future<void>.microtask(() {
+          if (!ref.mounted) return;
+          final currentHosts = ref.read(hostsProvider);
+          if (!currentHosts.secretsHydrated && currentHosts.activeHost.hasEncryptedSecrets) {
+            return;
+          }
+          unawaited(_connectForHost(currentHosts.activeHost));
+        });
+      }
       return FeatherConnectionState(phase: ConnectionPhase.connecting, host: initialHost);
     }
 
@@ -89,13 +147,15 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
   }
 
   Future<void> reconnect() {
+    _tunnelReconnectAttempt = 0;
     final host = ref.read(hostsProvider).activeHost;
     return _connectForHost(host);
   }
 
   Future<void> disconnect() async {
     _generation++;
-    await _closeActiveResources();
+    _tunnelReconnectAttempt = 0;
+    _detachAndCloseActiveResources();
     if (!ref.mounted) return;
     final host = ref.read(hostsProvider).activeHost;
     state = FeatherConnectionState(phase: ConnectionPhase.disconnected, host: host);
@@ -111,10 +171,110 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
     );
   }
 
-  Future<void> _connectForHost(HostProfile host) async {
+  /// Probes active tunnel/mux health when returning to foreground and
+  /// immediately reconnects if the transport died while backgrounded.
+  Future<void> onAppResumed() async {
+    if (!ref.mounted) return;
+    _tunnelReconnectAttempt = 0;
+    await _recoverConnectionIfNeeded(forceProbe: true);
+  }
+
+  void _onNetworkChanged(bool available) {
+    if (!ref.mounted || !available) return;
+    final activeHost = ref.read(hostsProvider).activeHost;
+    if (activeHost.isLocal) return;
+    _tunnelReconnectAttempt = 0;
+    unawaited(_recoverConnectionIfNeeded(forceProbe: true));
+  }
+
+  Future<void> _recoverConnectionIfNeeded({required bool forceProbe}) async {
+    if (!ref.mounted) return;
+    final hostsState = ref.read(hostsProvider);
+    final host = hostsState.activeHost;
+    if (!hostsState.secretsHydrated && host.hasEncryptedSecrets) return;
+
+    if (host.isLocal && !ref.read(runtimeStatusProvider).isRunning) {
+      return;
+    }
+
+    // If waiting in exponential backoff, reconnect right now instead of waiting.
+    if (_reconnectTimer != null) {
+      _cancelReconnectTimer();
+      await _connectForHost(host);
+      return;
+    }
+
+    if (state.phase == ConnectionPhase.connecting) {
+      return;
+    }
+
+    if (state.phase == ConnectionPhase.error || state.phase == ConnectionPhase.disconnected || _client == null) {
+      await _connectForHost(host);
+      return;
+    }
+
+    final gen = _generation;
+    final tunnel = _tunnel;
+    final client = _client;
+
+    if (tunnel != null) {
+      final alive = await tunnel.probeAlive();
+      if (!ref.mounted || gen != _generation) return;
+      if (!alive) {
+        await _connectForHost(host);
+        return;
+      }
+    }
+
+    if (client == null) return;
+    final muxState = client.mux.state;
+    if (muxState == DshConnectionState.closed || muxState == DshConnectionState.unauthorized) {
+      await _connectForHost(host);
+      return;
+    }
+    if (muxState != DshConnectionState.connected) {
+      client.mux.reconnect();
+      return;
+    }
+
+    if (forceProbe && !host.isLocal && client.carrier is DshHttpCarrier) {
+      try {
+        final health = await client.connection.checkHealth(timeout: const Duration(seconds: 3));
+        if (!ref.mounted || gen != _generation) return;
+        if (health == DshHealth.unauthorized) {
+          await _connectForHost(host);
+        } else if (health == DshHealth.unreachable) {
+          if (tunnel != null) {
+            await _connectForHost(host);
+          } else {
+            client.mux.reconnect();
+          }
+        }
+      } on Object {
+        if (!ref.mounted || gen != _generation) return;
+        client.mux.reconnect();
+      }
+    }
+  }
+
+  Future<void> _connectForHost(
+    HostProfile host, {
+    bool preserveBackoff = false,
+  }) async {
     final gen = ++_generation;
-    await _closeActiveResources();
+    if (!preserveBackoff) {
+      _tunnelReconnectAttempt = 0;
+    }
+    // Detach local references synchronously and close old resources fire-and-forget
+    // so a hung SSH socket never stalls the next connection attempt.
+    _detachAndCloseActiveResources();
     if (!ref.mounted || gen != _generation) return;
+
+    final hostsState = ref.read(hostsProvider);
+    if (!hostsState.secretsHydrated && host.hasEncryptedSecrets) {
+      state = FeatherConnectionState(phase: ConnectionPhase.connecting, host: host);
+      return;
+    }
 
     if (host.isLocal) {
       final runtime = ref.read(runtimeStatusProvider);
@@ -144,7 +304,9 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
             baseUri: Uri.parse(baseUrl),
             token: token,
             backgroundSessionLists: true,
-            backgroundLists: true,
+            backgroundLists: false,
+            muxOptions: _muxOptions,
+            startMux: false,
           );
 
         case HostKind.directHttp:
@@ -153,7 +315,9 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
             baseUri: resolved.baseUri,
             token: resolved.token,
             backgroundSessionLists: true,
-            backgroundLists: true,
+            backgroundLists: false,
+            muxOptions: _muxOptions,
+            startMux: false,
           );
 
         case HostKind.sshTunnel:
@@ -166,6 +330,12 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
           if (sshUsername.isEmpty) {
             throw const FormatException('SSH username is required.');
           }
+          if (host.sshPort < 1 || host.sshPort > 65535) {
+            throw const FormatException('SSH port must be between 1 and 65535.');
+          }
+          if (host.remotePort < 1 || host.remotePort > 65535) {
+            throw const FormatException('Remote DSH port must be between 1 and 65535.');
+          }
           if (remoteToken == null || remoteToken.isEmpty) {
             throw const FormatException('Remote dsh web launch token is required.');
           }
@@ -177,9 +347,10 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
             password: host.sshPassword,
             privateKeyPem: host.sshPrivateKey,
             remotePort: host.remotePort,
+            prefs: _readSharedPrefsOrNull(),
           );
           if (!ref.mounted || gen != _generation) {
-            await _safeCloseTunnel(newTunnel);
+            unawaited(_safeCloseTunnel(newTunnel));
             return;
           }
 
@@ -188,13 +359,26 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
             token: remoteToken,
             hostHeader: '127.0.0.1:${host.remotePort}',
             backgroundSessionLists: true,
-            backgroundLists: true,
+            backgroundLists: false,
+            muxOptions: _muxOptions,
+            startMux: false,
           );
       }
 
       if (!ref.mounted || gen != _generation) {
-        await _safeCloseClient(newClient);
-        await _safeCloseTunnel(newTunnel);
+        unawaited(_safeCloseClient(newClient));
+        unawaited(_safeCloseTunnel(newTunnel));
+        return;
+      }
+
+      // Start mux explicitly and wait for the initial ready generation cleanly.
+      final startFuture = newClient.mux.start(timeout: _muxReadyTimeout);
+      unawaited(startFuture.then((_) {}, onError: (Object _) {}));
+      await newClient.mux.ready(timeout: _muxReadyTimeout);
+
+      if (!ref.mounted || gen != _generation) {
+        unawaited(_safeCloseClient(newClient));
+        unawaited(_safeCloseTunnel(newTunnel));
         return;
       }
 
@@ -202,75 +386,141 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
       final activeTunnel = newTunnel;
       _client = activeClient;
       _tunnel = activeTunnel;
+      _tunnelReconnectAttempt = 0;
 
-      _muxStateSub = activeClient.mux.states.listen((muxState) {
-        if (!ref.mounted || gen != _generation) return;
-        final nextPhase = switch (muxState) {
-          DshConnectionState.connected => ConnectionPhase.connected,
-          DshConnectionState.connecting || DshConnectionState.reconnecting => ConnectionPhase.connecting,
-          DshConnectionState.unauthorized => ConnectionPhase.error,
-          DshConnectionState.idle || DshConnectionState.closed => ConnectionPhase.disconnected,
-        };
-        final nextError = muxState == DshConnectionState.unauthorized
-            ? _formatError(activeClient.mux.lastError ?? 'Session expired. Reconnect with a fresh token.')
-            : (nextPhase == ConnectionPhase.connected ? null : state.errorMessage);
-        state = FeatherConnectionState(
-          phase: nextPhase,
-          host: host,
-          client: activeClient,
-          muxState: muxState,
-          errorMessage: nextError,
-        );
-      });
+      _muxStateSub = activeClient.mux.states.listen(
+        (muxState) {
+          if (!ref.mounted || gen != _generation) return;
+          final currentHost = _latestHostMetadata(host);
+          final nextPhase = switch (muxState) {
+            DshConnectionState.connected => ConnectionPhase.connected,
+            DshConnectionState.connecting || DshConnectionState.reconnecting => ConnectionPhase.connecting,
+            DshConnectionState.unauthorized => ConnectionPhase.error,
+            DshConnectionState.idle || DshConnectionState.closed => ConnectionPhase.disconnected,
+          };
+          final nextError = muxState == DshConnectionState.unauthorized
+              ? _formatError(activeClient.mux.lastError ?? 'Session expired. Reconnect with a fresh token.')
+              : (nextPhase == ConnectionPhase.connected ? null : state.errorMessage);
+          state = FeatherConnectionState(
+            phase: nextPhase,
+            host: currentHost,
+            client: activeClient,
+            muxState: muxState,
+            errorMessage: nextError,
+          );
+        },
+        onError: (Object error, StackTrace _) {
+          if (!ref.mounted || gen != _generation) return;
+          state = FeatherConnectionState(
+            phase: ConnectionPhase.error,
+            host: _latestHostMetadata(host),
+            client: activeClient,
+            muxState: activeClient.mux.state,
+            errorMessage: _formatError(error),
+          );
+        },
+      );
 
       if (activeTunnel != null) {
         unawaited(
           activeTunnel.done.then(
-            (_) {
-              if (!ref.mounted || gen != _generation) return;
-              _generation++;
-              unawaited(_closeActiveResources());
-              state = FeatherConnectionState(
-                phase: ConnectionPhase.error,
-                host: host,
-                errorMessage: 'SSH tunnel closed unexpectedly.',
-                muxState: DshConnectionState.closed,
-              );
-            },
-            onError: (Object error) {
-              if (!ref.mounted || gen != _generation) return;
-              _generation++;
-              unawaited(_closeActiveResources());
-              state = FeatherConnectionState(
-                phase: ConnectionPhase.error,
-                host: host,
-                errorMessage: _formatError(error),
-                muxState: DshConnectionState.closed,
-              );
-            },
+            (_) => _onTunnelDroppedUnexpectedly(host, gen, null),
+            onError: (Object error) => _onTunnelDroppedUnexpectedly(host, gen, error),
           ),
         );
       }
 
       state = FeatherConnectionState(
         phase: ConnectionPhase.connected,
-        host: host,
+        host: _latestHostMetadata(host),
         client: activeClient,
         muxState: activeClient.mux.state,
       );
+
+      // Eagerly hydrate sessionsProvider so the drawer and live session events
+      // are warm before the user ever opens the drawer.
+      Future<void>.microtask(() {
+        if (!ref.mounted || gen != _generation) return;
+        try {
+          ref.read(sessionsProvider);
+        } on Object {
+          // Ignore in isolated tests without sessionsProvider dependencies.
+        }
+      });
     } on Object catch (error) {
-      await _safeCloseClient(newClient);
-      await _safeCloseTunnel(newTunnel);
+      unawaited(_safeCloseClient(newClient));
+      unawaited(_safeCloseTunnel(newTunnel));
       if (!ref.mounted || gen != _generation) return;
+
+      if (preserveBackoff &&
+          host.kind == HostKind.sshTunnel &&
+          !_isPermanentConnectionError(error) &&
+          _scheduleTunnelReconnect(host, error)) {
+        return;
+      }
+
       state = FeatherConnectionState(
         phase: ConnectionPhase.error,
-        host: host,
+        host: _latestHostMetadata(host),
         errorMessage: _formatError(error),
       );
     }
   }
 
-  Future<void> _closeActiveResources() async {
+  void _onTunnelDroppedUnexpectedly(HostProfile host, int gen, Object? error) {
+    if (!ref.mounted || gen != _generation) return;
+    _generation++;
+    _detachAndCloseActiveResources();
+
+    if (_scheduleTunnelReconnect(host, error)) {
+      return;
+    }
+
+    state = FeatherConnectionState(
+      phase: ConnectionPhase.error,
+      host: _latestHostMetadata(host),
+      errorMessage: error != null ? _formatError(error) : 'SSH tunnel closed unexpectedly.',
+      muxState: DshConnectionState.closed,
+    );
+  }
+
+  /// Schedules the next exponential-backoff SSH tunnel reconnect attempt
+  /// (`1s -> 2s -> 4s -> 8s -> 15s`, capped at 5 attempts). Returns `true` if a
+  /// retry was scheduled, or `false` once attempts are exhausted.
+  bool _scheduleTunnelReconnect(HostProfile host, Object? error) {
+    if (_tunnelReconnectAttempt >= _tunnelReconnectDelays.length) {
+      return false;
+    }
+    final attemptIndex = _tunnelReconnectAttempt++;
+    final delay = _tunnelReconnectDelays[attemptIndex];
+    final currentHost = _latestHostMetadata(host);
+
+    state = FeatherConnectionState(
+      phase: ConnectionPhase.connecting,
+      host: currentHost,
+      errorMessage:
+          'SSH tunnel dropped — reconnecting (${attemptIndex + 1}/${_tunnelReconnectDelays.length})...',
+      muxState: DshConnectionState.reconnecting,
+    );
+
+    _cancelReconnectTimer();
+    _reconnectTimer = Timer(delay, () {
+      _reconnectTimer = null;
+      if (!ref.mounted) return;
+      final activeHost = ref.read(hostsProvider).activeHost;
+      if (!activeHost.sameTransportAs(host)) return;
+      unawaited(_connectForHost(activeHost, preserveBackoff: true));
+    });
+    return true;
+  }
+
+  void _cancelReconnectTimer() {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+  }
+
+  void _detachAndCloseActiveResources() {
+    _cancelReconnectTimer();
     final sub = _muxStateSub;
     final client = _client;
     final tunnel = _tunnel;
@@ -279,14 +529,47 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
     _tunnel = null;
 
     if (sub != null) {
-      try {
-        await sub.cancel();
-      } on Object {
-        // Ignore cancel failure during teardown.
-      }
+      unawaited(sub.cancel().catchError((Object _) {}));
     }
-    await _safeCloseClient(client);
-    await _safeCloseTunnel(tunnel);
+    if (client != null) {
+      unawaited(_safeCloseClient(client));
+    }
+    if (tunnel != null) {
+      unawaited(_safeCloseTunnel(tunnel));
+    }
+  }
+
+  HostProfile _latestHostMetadata(HostProfile fallback) {
+    try {
+      final active = ref.read(hostsProvider).activeHost;
+      return active.id == fallback.id ? active : fallback;
+    } on Object {
+      return fallback;
+    }
+  }
+
+  SharedPreferences? _readSharedPrefsOrNull() {
+    try {
+      return ref.read(sharedPreferencesProvider);
+    } on Object {
+      return null;
+    }
+  }
+
+  static bool _isPermanentConnectionError(Object error) {
+    if (error is FormatException || error is ArgumentError || error is StateError) {
+      return true;
+    }
+    if (error is SSHAuthError ||
+        error is SSHKeyDecryptError ||
+        error is SSHKeyDecodeError ||
+        error is SSHHostkeyError) {
+      return true;
+    }
+    if (error is DshHttpException && (error.isUnauthorized || error.isForbidden)) {
+      return true;
+    }
+    return false;
   }
 
   static Future<void> _safeCloseClient(DshClient? client) async {
@@ -352,6 +635,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
   static String _formatError(Object error) {
     if (error is DshException) return error.message;
     if (error is FormatException) return error.message;
+    if (error is StateError) return error.message;
     return error.toString();
   }
 }

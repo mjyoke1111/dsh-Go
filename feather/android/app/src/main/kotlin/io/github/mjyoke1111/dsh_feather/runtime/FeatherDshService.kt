@@ -79,11 +79,14 @@ class FeatherDshService : Service() {
         val want = FeatherRuntimeController.get(this).shouldHoldWakeLock()
         synchronized(wakeLockLock) {
             if (want) {
-                if (wakeLock?.isHeld != true) {
+                val current = wakeLock
+                if (current != null && current.isHeld) {
+                    current.acquire(WAKELOCK_TIMEOUT_MS)
+                } else {
                     val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                     wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKELOCK_TAG).apply {
                         setReferenceCounted(false)
-                        acquire()
+                        acquire(WAKELOCK_TIMEOUT_MS)
                     }
                 }
             } else {
@@ -151,6 +154,7 @@ class FeatherDshService : Service() {
         private const val CHANNEL_ID = "dsh_feather_runtime"
         private const val NOTIFICATION_ID = 3080
         private const val WAKELOCK_TAG = "DSHFeather:ActiveTurn"
+        private const val WAKELOCK_TIMEOUT_MS = 30L * 60L * 1000L
         private const val NOTIFICATION_TEXT = "DSH Feather · Local engine active"
 
         private val mainHandler = Handler(Looper.getMainLooper())

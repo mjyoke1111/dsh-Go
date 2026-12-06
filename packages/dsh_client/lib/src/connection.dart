@@ -216,7 +216,7 @@ class DshConnection {
     if (_ownsClient) {
       _http
         ..connectionTimeout = connectTimeout
-        ..idleTimeout = const Duration(seconds: 15)
+        ..idleTimeout = const Duration(seconds: 60)
         ..autoUncompress = true;
     }
   }
@@ -363,12 +363,14 @@ class DshConnection {
     }
   }
 
+  static final JsonUtf8Encoder _jsonUtf8Encoder = JsonUtf8Encoder();
+
   /// POSTs one JSON body and returns the raw response (any status).
   Future<DshHttpResponse> postJson(String path, Object? body, {Duration? timeout}) {
     return _exchange(
       'POST',
       resolve(path),
-      body: utf8.encode(jsonEncode(body)),
+      body: body is DshEncodedJson ? body.bytes : _jsonUtf8Encoder.convert(body),
       contentType: 'application/json',
       timeout: timeout,
     );
@@ -389,7 +391,7 @@ class DshConnection {
     return _DshHttpStream(
       this,
       resolve(path),
-      body is DshEncodedJson ? body.bytes : utf8.encode(jsonEncode(body)),
+      body is DshEncodedJson ? body.bytes : _jsonUtf8Encoder.convert(body),
       abort,
       headerTimeout ?? requestTimeout,
       idleTimeout,

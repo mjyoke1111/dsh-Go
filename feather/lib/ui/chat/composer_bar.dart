@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:dsh_client/dsh_client.dart';
@@ -9,12 +11,18 @@ import 'package:image_picker/image_picker.dart';
 
 import '../../state/chat_state.dart';
 import '../../state/connection_state.dart';
+import '../../state/drafts_state.dart';
+import '../../state/haptics.dart';
+import '../../state/sessions_state.dart';
+import '../../state/settings_state.dart';
 import '../../theme/feather_theme.dart';
 import 'model_picker_sheet.dart';
+import 'slash_command_palette.dart';
 
 const int _kMaxImageBytes = 20 * 1024 * 1024;
 const int _kMaxFileBytes = 25 * 1024 * 1024;
 const int _kMaxAttachments = 8;
+const int _kIsolateBase64ThresholdBytes = 256 * 1024;
 
 class _QueuedImage {
   const _QueuedImage({required this.name, required this.bytes, required this.mediaType});
@@ -32,31 +40,90 @@ class _QueuedFile {
 }
 
 /// Signature DeepSeek-inspired rounded mobile composer with hairline border,
-/// inline attachment tray, compact model pill, and crisp send/stop action.
+/// per-session draft persistence, edit-and-resend mode, slash-command palette,
+/// background base64 image encoding, compact model pill, and crisp send/stop.
 class ComposerBar extends ConsumerStatefulWidget {
-  const ComposerBar({super.key, required this.onOpenSettings});
+  const ComposerBar({
+    super.key,
+    required this.onOpenSettings,
+    this.editingMessage,
+    this.onCancelEdit,
+    this.onOpenSearch,
+    this.onCopyMarkdown,
+    this.onNewChat,
+  });
 
   final VoidCallback onOpenSettings;
+  final UserChatItem? editingMessage;
+  final VoidCallback? onCancelEdit;
+  final VoidCallback? onOpenSearch;
+  final VoidCallback? onCopyMarkdown;
+  final VoidCallback? onNewChat;
 
   @override
   ConsumerState<ComposerBar> createState() => _ComposerBarState();
 }
 
 class _ComposerBarState extends ConsumerState<ComposerBar> {
+  static final RegExp _slashQueryRegex = RegExp(r'^/[a-zA-Z0-9_-]*$');
+
   final TextEditingController _controller = TextEditingController();
   final FocusNode _focusNode = FocusNode();
   final List<_QueuedImage> _images = [];
   final List<_QueuedFile> _files = [];
+
   bool _focused = false;
   bool _hasText = false;
   bool _picking = false;
+  bool _encoding = false;
   bool _togglingThink = false;
+  bool _updatingController = false;
+
+  String _currentDraftKey = kNewSessionDraftKey;
+  String? _slashQuery;
+  List<SkillInfo> _skills = const [];
+  bool _skillsLoaded = false;
+  bool _loadingSkills = false;
 
   @override
   void initState() {
     super.initState();
     _focusNode.addListener(_onFocusChange);
     _controller.addListener(_onTextChange);
+    final activeId = ref.read(activeSessionIdProvider);
+    _currentDraftKey = activeId ?? kNewSessionDraftKey;
+    _restoreDraft(_currentDraftKey, notify: false);
+  }
+
+  @override
+  void didUpdateWidget(ComposerBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextEdit = widget.editingMessage;
+    final prevEdit = oldWidget.editingMessage;
+    if (nextEdit != null && nextEdit.key != prevEdit?.key) {
+      _setControllerText(nextEdit.text.trim(), syncDraft: false, notify: false);
+      _focusNode.requestFocus();
+    } else if (nextEdit == null && prevEdit != null) {
+      _restoreDraft(_currentDraftKey, notify: false);
+    }
+  }
+
+  void _restoreDraft(String draftKey, {bool notify = true}) {
+    final saved = ref.read(draftsProvider.notifier).draftFor(draftKey);
+    _setControllerText(saved, syncDraft: false, notify: notify);
+  }
+
+  void _setControllerText(String text, {required bool syncDraft, bool notify = true}) {
+    _updatingController = true;
+    try {
+      _controller.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+    } finally {
+      _updatingController = false;
+    }
+    _syncTextDerivedState(writeDraft: syncDraft, notify: notify);
   }
 
   void _onFocusChange() {
@@ -66,9 +133,56 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   }
 
   void _onTextChange() {
-    final nextHasText = _controller.text.trim().isNotEmpty;
-    if (nextHasText != _hasText) {
-      setState(() => _hasText = nextHasText);
+    if (_updatingController) return;
+    _syncTextDerivedState(writeDraft: widget.editingMessage == null, notify: true);
+  }
+
+  void _syncTextDerivedState({required bool writeDraft, required bool notify}) {
+    final raw = _controller.text;
+    if (writeDraft) {
+      ref.read(draftsProvider.notifier).setDraft(_currentDraftKey, raw);
+    }
+    final nextHasText = raw.trim().isNotEmpty;
+    final nextSlashQuery =
+        widget.editingMessage == null && _images.isEmpty && _files.isEmpty && _slashQueryRegex.hasMatch(raw)
+        ? raw
+        : null;
+
+    if (nextSlashQuery != null && !_skillsLoaded && !_loadingSkills) {
+      Future<void>.microtask(() {
+        if (mounted) unawaited(_ensureSkillsLoaded());
+      });
+    }
+
+    if (nextHasText != _hasText || nextSlashQuery != _slashQuery) {
+      if (notify && mounted) {
+        setState(() {
+          _hasText = nextHasText;
+          _slashQuery = nextSlashQuery;
+        });
+      } else {
+        _hasText = nextHasText;
+        _slashQuery = nextSlashQuery;
+      }
+    }
+  }
+
+  Future<void> _ensureSkillsLoaded() async {
+    if (!ref.read(connectionProvider).isConnected) return;
+    if (_loadingSkills || _skillsLoaded) return;
+    setState(() => _loadingSkills = true);
+    try {
+      final fetched = await ref.read(chatProvider.notifier).fetchAvailableSkills();
+      if (!mounted) return;
+      setState(() {
+        _skills = fetched;
+        _skillsLoaded = true;
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() => _skillsLoaded = true);
+    } finally {
+      if (mounted) setState(() => _loadingSkills = false);
     }
   }
 
@@ -84,6 +198,8 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   int get _attachmentCount => _images.length + _files.length;
 
   bool get _hasDraft => _hasText || _images.isNotEmpty || _files.isNotEmpty;
+
+  bool get _hapticsEnabled => ref.read(settingsProvider).hapticsEnabled;
 
   String? _sniffImageMediaType(Uint8List bytes) {
     bool matches(int offset, List<int> sig) {
@@ -157,7 +273,12 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
         added.add(_QueuedImage(name: file.name, bytes: bytes, mediaType: mediaType));
       }
       if (!mounted) return;
-      if (added.isNotEmpty) setState(() => _images.addAll(added));
+      if (added.isNotEmpty) {
+        setState(() {
+          _images.addAll(added);
+          _slashQuery = null;
+        });
+      }
     } catch (e) {
       _showSnack('Could not pick image: $e');
     } finally {
@@ -214,6 +335,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
         setState(() {
           _images.addAll(addedImages);
           _files.addAll(addedFiles);
+          _slashQuery = null;
         });
       }
     } catch (e) {
@@ -225,6 +347,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
 
   Future<void> _toggleDeepThink() async {
     if (_togglingThink) return;
+    FeatherHaptics.light(_hapticsEnabled);
     setState(() => _togglingThink = true);
     try {
       await ref.read(chatProvider.notifier).toggleDeepThink();
@@ -237,23 +360,139 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     }
   }
 
+  bool _tryHandleLocalSlashCommand(String trimmed) {
+    final cmd = trimmed.toLowerCase();
+    switch (cmd) {
+      case '/new':
+      case '/clear':
+        _clearComposerAndDraft();
+        if (widget.onNewChat != null) {
+          widget.onNewChat!();
+        } else {
+          ref.read(activeSessionIdProvider.notifier).select(null);
+        }
+        return true;
+      case '/model':
+        _clearComposerAndDraft();
+        unawaited(showModelPickerSheet(context, onOpenSettings: widget.onOpenSettings));
+        return true;
+      case '/think':
+        _clearComposerAndDraft();
+        if (ref.read(chatProvider.notifier).canToggleDeepThink) {
+          unawaited(_toggleDeepThink());
+        } else {
+          _showSnack('Active model does not support toggling DeepThink.');
+        }
+        return true;
+      case '/copy':
+        _clearComposerAndDraft();
+        widget.onCopyMarkdown?.call();
+        return true;
+      case '/search':
+        _clearComposerAndDraft();
+        widget.onOpenSearch?.call();
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  void _clearComposerAndDraft() {
+    ref.read(draftsProvider.notifier).clearDraft(_currentDraftKey);
+    _setControllerText('', syncDraft: false);
+  }
+
+  void _onSelectSlashCommand(SlashCommandEntry entry) {
+    FeatherHaptics.selection(_hapticsEnabled);
+    if (entry.kind == SlashCommandKind.local) {
+      _tryHandleLocalSlashCommand(entry.command);
+      return;
+    }
+    if (entry.kind == SlashCommandKind.host) {
+      _setControllerText(entry.command, syncDraft: false);
+      unawaited(_send());
+      return;
+    }
+    // Skill: populate `/skill ` so the user can add optional arguments or send immediately.
+    _setControllerText('${entry.command} ', syncDraft: true);
+    _focusNode.requestFocus();
+  }
+
+  static Future<PromptImage> _encodePromptImage(_QueuedImage img) async {
+    if (img.bytes.length > _kIsolateBase64ThresholdBytes) {
+      final bytes = img.bytes;
+      final base64Data = await Isolate.run(() => base64Encode(bytes));
+      return PromptImage(mediaType: img.mediaType, base64Data: base64Data, name: img.name);
+    }
+    return PromptImage.fromBytes(img.bytes, mediaType: img.mediaType, name: img.name);
+  }
+
   Future<void> _send() async {
+    if (_encoding) return;
     final text = _controller.text.trim();
     if (text.isEmpty && _images.isEmpty && _files.isEmpty) return;
+
+    final editing = widget.editingMessage;
+    if (editing != null) {
+      if (text.isEmpty) return;
+      if (!ref.read(connectionProvider).isConnected) {
+        _showSnack('Connect to a local or remote engine before sending.');
+        return;
+      }
+      FeatherHaptics.light(_hapticsEnabled);
+      _setControllerText('', syncDraft: false);
+      widget.onCancelEdit?.call();
+      await ref.read(chatProvider.notifier).editAndResend(editing, text);
+      return;
+    }
+
+    if (_images.isEmpty && _files.isEmpty && text.startsWith('/') && _tryHandleLocalSlashCommand(text)) {
+      FeatherHaptics.light(_hapticsEnabled);
+      return;
+    }
+
     if (!ref.read(connectionProvider).isConnected) {
       _showSnack('Connect to a local or remote engine before sending.');
       return;
     }
-    final images = [
-      for (final img in _images) PromptImage.fromBytes(img.bytes, mediaType: img.mediaType, name: img.name),
-    ];
+
+    FeatherHaptics.light(_hapticsEnabled);
+
+    final sendDraftKey = _currentDraftKey;
+    final queuedImages = List<_QueuedImage>.of(_images);
     final files = [
       for (final f in _files) (name: f.name, bytes: f.bytes),
     ];
 
-    _controller.clear();
+    final needsIsolateEncode = queuedImages.any((img) => img.bytes.length > _kIsolateBase64ThresholdBytes);
+    List<PromptImage> images;
+    if (needsIsolateEncode) {
+      setState(() => _encoding = true);
+      try {
+        images = await Future.wait([
+          for (final img in queuedImages) _encodePromptImage(img),
+        ]);
+      } finally {
+        if (mounted) setState(() => _encoding = false);
+      }
+      if (!mounted || _currentDraftKey != sendDraftKey) return;
+    } else {
+      images = [
+        for (final img in queuedImages)
+          PromptImage.fromBytes(img.bytes, mediaType: img.mediaType, name: img.name),
+      ];
+    }
+
+    ref.read(draftsProvider.notifier).clearDraft(sendDraftKey);
+    _updatingController = true;
+    try {
+      _controller.clear();
+    } finally {
+      _updatingController = false;
+    }
     setState(() {
       _hasText = false;
+      _slashQuery = null;
       _images.clear();
       _files.clear();
     });
@@ -277,6 +516,23 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<String?>(activeSessionIdProvider, (previous, next) {
+      final nextKey = next ?? kNewSessionDraftKey;
+      if (nextKey == _currentDraftKey) return;
+      _currentDraftKey = nextKey;
+      if (widget.editingMessage != null) {
+        widget.onCancelEdit?.call();
+      }
+      _restoreDraft(nextKey);
+    });
+
+    ref.listen<DshClient?>(connectionProvider.select((c) => c.client), (previous, next) {
+      if (!identical(previous, next)) {
+        _skills = const [];
+        _skillsLoaded = false;
+      }
+    });
+
     final c = context.featherColors;
     final running = ref.watch(chatProvider.select((s) => s.running));
     final sending = ref.watch(chatProvider.select((s) => s.sending));
@@ -287,232 +543,295 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     final canToggleDeepThink = chatNotifier.canToggleDeepThink;
     final isDeepThinkActive = chatNotifier.isDeepThinkActive;
     final hasThinking = effort != null && effort.isNotEmpty && effort != 'off';
-    final canSend = _hasDraft && !sending;
+    final isEditing = widget.editingMessage != null;
+    final canSend = (isEditing ? _hasText : _hasDraft) && !sending && !_encoding;
     final onPrimary = Theme.of(context).colorScheme.onPrimary;
 
     return SafeArea(
       top: false,
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
-        child: AnimatedContainer(
-          duration: FeatherStyle.animFast,
-          curve: FeatherStyle.animCurve,
-          decoration: BoxDecoration(
-            color: c.surface,
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(
-              color: _focused ? c.accent.withValues(alpha: 0.75) : c.border,
-              width: 1,
-            ),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (_images.isNotEmpty || _files.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 2),
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        for (var i = 0; i < _images.length; i++)
-                          _AttachmentChip(
-                            label: _images[i].name,
-                            leading: ClipRRect(
-                              borderRadius: BorderRadius.circular(5),
-                              child: Image.memory(
-                                _images[i].bytes,
-                                width: 22,
-                                height: 22,
-                                fit: BoxFit.cover,
-                                cacheWidth: 64,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (_slashQuery != null && !isEditing)
+              SlashCommandPalette(
+                query: _slashQuery!,
+                skills: _skills,
+                loadingSkills: _loadingSkills,
+                onSelect: _onSelectSlashCommand,
+              ),
+            AnimatedContainer(
+              duration: FeatherStyle.animFast,
+              curve: FeatherStyle.animCurve,
+              decoration: BoxDecoration(
+                color: c.surface,
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(
+                  color: isEditing
+                      ? c.accent
+                      : (_focused ? c.accent.withValues(alpha: 0.75) : c.border),
+                  width: 1,
+                ),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (isEditing)
+                    Container(
+                      padding: const EdgeInsets.fromLTRB(14, 8, 10, 6),
+                      decoration: BoxDecoration(
+                        color: c.accentSoft.withValues(alpha: 0.65),
+                        borderRadius: const BorderRadius.vertical(top: Radius.circular(23)),
+                        border: Border(bottom: BorderSide(color: c.border, width: 1)),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(Icons.edit_outlined, size: 14, color: c.accent),
+                          const SizedBox(width: 6),
+                          Text(
+                            'Editing message',
+                            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: c.accent),
+                          ),
+                          const Spacer(),
+                          InkWell(
+                            onTap: () {
+                              widget.onCancelEdit?.call();
+                              _restoreDraft(_currentDraftKey);
+                            },
+                            borderRadius: BorderRadius.circular(8),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    'Cancel',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w500,
+                                      color: c.inkSecondary,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 2),
+                                  Icon(Icons.close_rounded, size: 14, color: c.inkSecondary),
+                                ],
                               ),
                             ),
-                            onRemove: () => setState(() => _images.removeAt(i)),
                           ),
-                        for (var i = 0; i < _files.length; i++)
-                          _AttachmentChip(
-                            label: '${_files[i].name} · ${_formatBytes(_files[i].bytes.length)}',
-                            leading: Icon(Icons.description_outlined, size: 15, color: c.inkSecondary),
-                            onRemove: () => setState(() => _files.removeAt(i)),
+                        ],
+                      ),
+                    ),
+                  if (!isEditing && (_images.isNotEmpty || _files.isNotEmpty))
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 10, 12, 2),
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            for (var i = 0; i < _images.length; i++)
+                              _AttachmentChip(
+                                label: _images[i].name,
+                                leading: ClipRRect(
+                                  borderRadius: BorderRadius.circular(5),
+                                  child: Image.memory(
+                                    _images[i].bytes,
+                                    width: 22,
+                                    height: 22,
+                                    fit: BoxFit.cover,
+                                    cacheWidth: 64,
+                                  ),
+                                ),
+                                onRemove: () => setState(() => _images.removeAt(i)),
+                              ),
+                            for (var i = 0; i < _files.length; i++)
+                              _AttachmentChip(
+                                label: '${_files[i].name} · ${_formatBytes(_files[i].bytes.length)}',
+                                leading: Icon(Icons.description_outlined, size: 15, color: c.inkSecondary),
+                                onRemove: () => setState(() => _files.removeAt(i)),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+                    child: TextField(
+                      controller: _controller,
+                      focusNode: _focusNode,
+                      minLines: 1,
+                      maxLines: 6,
+                      keyboardType: TextInputType.multiline,
+                      textInputAction: TextInputAction.newline,
+                      style: TextStyle(fontSize: 15, height: 1.45, color: c.ink),
+                      decoration: InputDecoration(
+                        hintText: isEditing ? 'Edit message...' : 'Message DSH...',
+                        hintStyle: TextStyle(fontSize: 15, color: c.inkMuted),
+                        filled: false,
+                        isCollapsed: true,
+                        contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(10, 4, 8, 8),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Row(
+                            children: [
+                              Flexible(
+                                child: InkWell(
+                                  onTap: () => unawaited(
+                                    showModelPickerSheet(context, onOpenSettings: widget.onOpenSettings),
+                                  ),
+                                  borderRadius: BorderRadius.circular(16),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                    decoration: BoxDecoration(
+                                      color: c.bg,
+                                      borderRadius: BorderRadius.circular(16),
+                                      border: Border.all(color: c.border, width: 1),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (hasThinking && !canToggleDeepThink) ...[
+                                          Icon(Icons.psychology_alt_outlined, size: 14, color: c.accent),
+                                          const SizedBox(width: 5),
+                                        ],
+                                        Flexible(
+                                          child: Text(
+                                            _modelLabel(catalog, currentProvider, currentModel),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w500,
+                                              color: c.ink,
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 2),
+                                        Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: c.inkMuted),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (canToggleDeepThink) ...[
+                                const SizedBox(width: 6),
+                                Tooltip(
+                                  message: isDeepThinkActive ? 'Disable DeepThink' : 'Enable DeepThink',
+                                  child: InkWell(
+                                    onTap: _togglingThink ? null : () => unawaited(_toggleDeepThink()),
+                                    borderRadius: BorderRadius.circular(16),
+                                    child: AnimatedContainer(
+                                      duration: FeatherStyle.animFast,
+                                      curve: FeatherStyle.animCurve,
+                                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                                      decoration: BoxDecoration(
+                                        color: isDeepThinkActive ? c.accentSoft : c.surfaceRaised,
+                                        borderRadius: BorderRadius.circular(16),
+                                        border: Border.all(
+                                          color: isDeepThinkActive ? c.accent : c.border,
+                                          width: 1,
+                                        ),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            Icons.psychology_alt_outlined,
+                                            size: 14,
+                                            color: isDeepThinkActive ? c.accent : c.inkSecondary,
+                                          ),
+                                          const SizedBox(width: 4),
+                                          Text(
+                                            'DeepThink',
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: isDeepThinkActive ? FontWeight.w600 : FontWeight.w500,
+                                              color: isDeepThinkActive ? c.accent : c.inkSecondary,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        if (!isEditing) ...[
+                          const SizedBox(width: 4),
+                          IconButton(
+                            onPressed: _picking ? null : _pickImages,
+                            tooltip: 'Attach image',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                            padding: EdgeInsets.zero,
+                            icon: Icon(Icons.image_outlined, size: 20, color: c.inkSecondary),
+                          ),
+                          const SizedBox(width: 2),
+                          IconButton(
+                            onPressed: _picking ? null : _pickFiles,
+                            tooltip: 'Attach file',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                            padding: EdgeInsets.zero,
+                            icon: Icon(Icons.attach_file_rounded, size: 20, color: c.inkSecondary),
+                          ),
+                        ],
+                        const SizedBox(width: 6),
+                        if (running && !isEditing)
+                          Material(
+                            color: c.ink,
+                            shape: const CircleBorder(),
+                            child: InkWell(
+                              customBorder: const CircleBorder(),
+                              onTap: () => unawaited(ref.read(chatProvider.notifier).cancelTurn()),
+                              child: SizedBox.square(
+                                dimension: 34,
+                                child: Icon(Icons.stop_rounded, size: 18, color: c.bg),
+                              ),
+                            ),
+                          )
+                        else
+                          Material(
+                            color: canSend ? c.accent : c.surfaceRaised,
+                            shape: const CircleBorder(),
+                            child: InkWell(
+                              customBorder: const CircleBorder(),
+                              onTap: canSend ? _send : null,
+                              child: SizedBox.square(
+                                dimension: 34,
+                                child: (sending || _encoding)
+                                    ? Padding(
+                                        padding: const EdgeInsets.all(9),
+                                        child: CircularProgressIndicator(strokeWidth: 1.8, color: c.inkMuted),
+                                      )
+                                    : Icon(
+                                        isEditing ? Icons.check_rounded : Icons.arrow_upward_rounded,
+                                        size: 19,
+                                        color: canSend ? onPrimary : c.inkMuted,
+                                      ),
+                              ),
+                            ),
                           ),
                       ],
                     ),
                   ),
-                ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
-                child: TextField(
-                  controller: _controller,
-                  focusNode: _focusNode,
-                  minLines: 1,
-                  maxLines: 6,
-                  keyboardType: TextInputType.multiline,
-                  textInputAction: TextInputAction.newline,
-                  style: TextStyle(fontSize: 15, height: 1.45, color: c.ink),
-                  decoration: InputDecoration(
-                    hintText: 'Message DSH...',
-                    hintStyle: TextStyle(fontSize: 15, color: c.inkMuted),
-                    filled: false,
-                    isCollapsed: true,
-                    contentPadding: const EdgeInsets.symmetric(vertical: 4),
-                    border: InputBorder.none,
-                    enabledBorder: InputBorder.none,
-                    focusedBorder: InputBorder.none,
-                  ),
-                ),
+                ],
               ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(10, 4, 8, 8),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Row(
-                        children: [
-                          Flexible(
-                            child: InkWell(
-                              onTap: () => unawaited(
-                                showModelPickerSheet(context, onOpenSettings: widget.onOpenSettings),
-                              ),
-                              borderRadius: BorderRadius.circular(16),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                decoration: BoxDecoration(
-                                  color: c.bg,
-                                  borderRadius: BorderRadius.circular(16),
-                                  border: Border.all(color: c.border, width: 1),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    if (hasThinking && !canToggleDeepThink) ...[
-                                      Icon(Icons.psychology_alt_outlined, size: 14, color: c.accent),
-                                      const SizedBox(width: 5),
-                                    ],
-                                    Flexible(
-                                      child: Text(
-                                        _modelLabel(catalog, currentProvider, currentModel),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 12.5,
-                                          fontWeight: FontWeight.w500,
-                                          color: c.ink,
-                                        ),
-                                      ),
-                                    ),
-                                    const SizedBox(width: 2),
-                                    Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: c.inkMuted),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                          if (canToggleDeepThink) ...[
-                            const SizedBox(width: 6),
-                            Tooltip(
-                              message: isDeepThinkActive ? 'Disable DeepThink' : 'Enable DeepThink',
-                              child: InkWell(
-                                onTap: _togglingThink ? null : () => unawaited(_toggleDeepThink()),
-                                borderRadius: BorderRadius.circular(16),
-                                child: AnimatedContainer(
-                                  duration: FeatherStyle.animFast,
-                                  curve: FeatherStyle.animCurve,
-                                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
-                                  decoration: BoxDecoration(
-                                    color: isDeepThinkActive ? c.accentSoft : c.surfaceRaised,
-                                    borderRadius: BorderRadius.circular(16),
-                                    border: Border.all(
-                                      color: isDeepThinkActive ? c.accent : c.border,
-                                      width: 1,
-                                    ),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(
-                                        Icons.psychology_alt_outlined,
-                                        size: 14,
-                                        color: isDeepThinkActive ? c.accent : c.inkSecondary,
-                                      ),
-                                      const SizedBox(width: 4),
-                                      Text(
-                                        'DeepThink',
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          fontWeight: isDeepThinkActive ? FontWeight.w600 : FontWeight.w500,
-                                          color: isDeepThinkActive ? c.accent : c.inkSecondary,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    IconButton(
-                      onPressed: _picking ? null : _pickImages,
-                      tooltip: 'Attach image',
-                      visualDensity: VisualDensity.compact,
-                      constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                      padding: EdgeInsets.zero,
-                      icon: Icon(Icons.image_outlined, size: 20, color: c.inkSecondary),
-                    ),
-                    const SizedBox(width: 2),
-                    IconButton(
-                      onPressed: _picking ? null : _pickFiles,
-                      tooltip: 'Attach file',
-                      visualDensity: VisualDensity.compact,
-                      constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                      padding: EdgeInsets.zero,
-                      icon: Icon(Icons.attach_file_rounded, size: 20, color: c.inkSecondary),
-                    ),
-                    const SizedBox(width: 6),
-                    if (running)
-                      Material(
-                        color: c.ink,
-                        shape: const CircleBorder(),
-                        child: InkWell(
-                          customBorder: const CircleBorder(),
-                          onTap: () => unawaited(ref.read(chatProvider.notifier).cancelTurn()),
-                          child: SizedBox.square(
-                            dimension: 34,
-                            child: Icon(Icons.stop_rounded, size: 18, color: c.bg),
-                          ),
-                        ),
-                      )
-                    else
-                      Material(
-                        color: canSend ? c.accent : c.surfaceRaised,
-                        shape: const CircleBorder(),
-                        child: InkWell(
-                          customBorder: const CircleBorder(),
-                          onTap: canSend ? _send : null,
-                          child: SizedBox.square(
-                            dimension: 34,
-                            child: sending
-                                ? Padding(
-                                    padding: const EdgeInsets.all(9),
-                                    child: CircularProgressIndicator(strokeWidth: 1.8, color: c.inkMuted),
-                                  )
-                                : Icon(
-                                    Icons.arrow_upward_rounded,
-                                    size: 19,
-                                    color: canSend ? onPrimary : c.inkMuted,
-                                  ),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );

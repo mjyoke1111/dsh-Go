@@ -1,10 +1,141 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../runtime/runtime_controller.dart';
 import 'connection_state.dart';
+import 'hosts_state.dart';
+import 'shared_prefs_provider.dart';
+
+const String _kSessionsCacheKeyPrefix = 'feather.cache.sessions.v1.';
+const int _kMaxCachedSessions = 40;
+const Duration _kCacheSaveDebounce = Duration(milliseconds: 450);
+
+String _sessionsCacheKey(String hostId) => '$_kSessionsCacheKeyPrefix$hostId';
+
+SharedPreferences? _tryReadSharedPrefs(Ref ref) {
+  try {
+    return ref.read(sharedPreferencesProvider);
+  } on Object {
+    return null;
+  }
+}
+
+String _tryReadActiveHostId(Ref ref) {
+  try {
+    return ref.read(hostsProvider).activeHost.id;
+  } on Object {
+    return HostProfile.localId;
+  }
+}
+
+({List<SessionSummary> sessions, String? lastActiveSessionId}) _readSessionsCache(
+  SharedPreferences? prefs,
+  String hostId,
+) {
+  if (prefs == null || hostId.isEmpty) {
+    return (sessions: const <SessionSummary>[], lastActiveSessionId: null);
+  }
+  final raw = prefs.getString(_sessionsCacheKey(hostId));
+  if (raw == null || raw.isEmpty) {
+    return (sessions: const <SessionSummary>[], lastActiveSessionId: null);
+  }
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) {
+      return (sessions: const <SessionSummary>[], lastActiveSessionId: null);
+    }
+    final rawLast = decoded['lastActiveSessionId'];
+    final lastActive = rawLast is String && rawLast.trim().isNotEmpty ? rawLast.trim() : null;
+    final rawList = decoded['sessions'];
+    final sessions = <SessionSummary>[];
+    if (rawList is List) {
+      for (final item in rawList) {
+        if (sessions.length >= _kMaxCachedSessions) break;
+        if (item is! Map) continue;
+        final id = item['sessionId'];
+        if (id is! String || id.isEmpty) continue;
+        final updatedMs = item['updatedAt'];
+        final updatedAt = updatedMs is num
+            ? DateTime.fromMillisecondsSinceEpoch(updatedMs.toInt())
+            : DateTime.fromMillisecondsSinceEpoch(0);
+        final title = item['title'] is String ? item['title'] as String : null;
+        final cwd = item['cwd'] is String ? item['cwd'] as String : null;
+        final projections = (title != null && title.isNotEmpty)
+            ? SessionProjections(0, {'title': title})
+            : SessionProjections.empty;
+        sessions.add(
+          SessionSummary(
+            sessionId: id,
+            updatedAt: updatedAt,
+            running: false,
+            blank: item['blank'] == true,
+            agentAvailable: item['agentAvailable'] == true,
+            cwd: cwd,
+            projections: projections,
+          ),
+        );
+      }
+    }
+    return (
+      sessions: List<SessionSummary>.unmodifiable(sessions),
+      lastActiveSessionId: lastActive,
+    );
+  } on Object {
+    return (sessions: const <SessionSummary>[], lastActiveSessionId: null);
+  }
+}
+
+Map<String, Object?> _encodeSessionCacheItem(SessionSummary session) => {
+  'sessionId': session.sessionId,
+  'updatedAt': session.updatedAt.millisecondsSinceEpoch,
+  'blank': session.blank,
+  'agentAvailable': session.agentAvailable,
+  if (session.cwd != null) 'cwd': session.cwd,
+  if (session.title != null && session.title!.isNotEmpty) 'title': session.title,
+};
+
+Future<void> _writeSessionsCache(
+  SharedPreferences? prefs,
+  String hostId, {
+  required List<SessionSummary> sessions,
+  required String? lastActiveSessionId,
+}) async {
+  if (prefs == null || hostId.isEmpty) return;
+  final capped = sessions.length > _kMaxCachedSessions
+      ? sessions.sublist(0, _kMaxCachedSessions)
+      : sessions;
+  final payload = <String, Object?>{
+    'v': 1,
+    if (lastActiveSessionId != null && lastActiveSessionId.isNotEmpty)
+      'lastActiveSessionId': lastActiveSessionId,
+    'sessions': [for (final s in capped) _encodeSessionCacheItem(s)],
+  };
+  try {
+    await prefs.setString(_sessionsCacheKey(hostId), jsonEncode(payload));
+  } on Object {
+    // Cache persistence is best-effort.
+  }
+}
+
+Future<void> _updateCachedLastActiveSessionId(
+  SharedPreferences? prefs,
+  String hostId,
+  String? sessionId,
+) async {
+  if (prefs == null || hostId.isEmpty) return;
+  final existing = _readSessionsCache(prefs, hostId);
+  if (existing.lastActiveSessionId == sessionId) return;
+  await _writeSessionsCache(
+    prefs,
+    hostId,
+    sessions: existing.sessions,
+    lastActiveSessionId: sessionId,
+  );
+}
 
 /// Immutable snapshot of the active host's session list and search filter.
 ///
@@ -102,12 +233,23 @@ class SessionsState {
 }
 
 /// Currently selected session id (`null` means the empty new-chat landing state).
+///
+/// Hydrates the last active session synchronously from the active host's
+/// persisted sessions cache so cold start can immediately display frame-1 content.
 class ActiveSessionIdController extends Notifier<String?> {
   @override
-  String? build() => null;
+  String? build() {
+    final prefs = _tryReadSharedPrefs(ref);
+    final hostId = _tryReadActiveHostId(ref);
+    return _readSessionsCache(prefs, hostId).lastActiveSessionId;
+  }
 
   void select(String? sessionId) {
+    if (state == sessionId) return;
     state = sessionId;
+    final prefs = _tryReadSharedPrefs(ref);
+    final hostId = _tryReadActiveHostId(ref);
+    unawaited(_updateCachedLastActiveSessionId(prefs, hostId, sessionId));
   }
 }
 
@@ -115,63 +257,124 @@ final activeSessionIdProvider = NotifierProvider<ActiveSessionIdController, Stri
   ActiveSessionIdController.new,
 );
 
-/// Manages the active host's session list with live `$events` updates.
+/// Manages the active host's session list with 0ms cached cold-start hydration
+/// and live `$events` + `watchWorkspaces()` updates.
 class SessionsController extends Notifier<SessionsState> {
   int _generation = 0;
+  String _boundHostId = HostProfile.localId;
   DshClient? _boundClient;
+  SharedPreferences? _prefs;
+  String? _lastActiveSessionId;
+  List<SessionSummary> _lastCachedSessions = const [];
   StreamSubscription<HostEvent>? _hostEventsSub;
   StreamSubscription<WorkspaceUpdate>? _workspacesSub;
   final Set<String> _archivedIds = {};
+  Timer? _cacheSaveTimer;
+  bool _cacheDirty = false;
 
   @override
   SessionsState build() {
     final initialConnection = ref.read(connectionProvider);
+    _boundHostId = initialConnection.host.id;
+    _prefs = _tryReadSharedPrefs(ref);
+    final cached = _readSessionsCache(_prefs, _boundHostId);
+    _lastCachedSessions = cached.sessions;
+    _lastActiveSessionId = ref.read(activeSessionIdProvider) ?? cached.lastActiveSessionId;
 
-    ref.listen<FeatherConnectionState>(connectionProvider, (previous, next) {
-      final hostChanged = previous != null && previous.host.id != next.host.id;
-      if (hostChanged) {
-        ref.read(activeSessionIdProvider.notifier).select(null);
-      }
+    ref.listen<({String hostId, DshClient? client, bool isUnauthorized})>(
+      connectionProvider.select(
+        (c) => (
+          hostId: c.host.id,
+          client: c.client,
+          isUnauthorized: c.muxState == DshConnectionState.unauthorized,
+        ),
+      ),
+      (previous, next) {
+        final hostChanged = previous != null && previous.hostId != next.hostId;
+        if (hostChanged) {
+          _flushCacheSave();
+          _boundHostId = next.hostId;
+          final nextCache = _readSessionsCache(_prefs, next.hostId);
+          _lastCachedSessions = nextCache.sessions;
+          _lastActiveSessionId = nextCache.lastActiveSessionId;
+          ref.read(activeSessionIdProvider.notifier).select(nextCache.lastActiveSessionId);
+        }
 
-      final nextClient = next.isConnected ? next.client : null;
-      if (identical(nextClient, _boundClient)) return;
+        final nextClient = next.isUnauthorized ? null : next.client;
+        if (!hostChanged && identical(nextClient, _boundClient)) return;
 
-      _bindClient(nextClient, resetSearch: hostChanged);
+        _bindClient(
+          nextClient,
+          hostId: next.hostId,
+          resetSearch: hostChanged,
+          clearForUnauthorized: next.isUnauthorized,
+          hostChanged: hostChanged,
+        );
+      },
+    );
+
+    ref.listen<String?>(activeSessionIdProvider, (previous, next) {
+      if (previous == next) return;
+      _lastActiveSessionId = next;
+      _scheduleCacheSave();
     });
 
     ref.onDispose(() {
       _generation++;
+      _flushCacheSave();
       _unbindClient();
     });
 
-    if (initialConnection.isConnected && initialConnection.client != null) {
-      final client = initialConnection.client!;
-      _boundClient = client;
-      _subscribe(client, _generation);
+    final initialClient = initialConnection.muxState == DshConnectionState.unauthorized
+        ? null
+        : initialConnection.client;
+    if (initialClient != null) {
+      _boundClient = initialClient;
+      _subscribe(initialClient, _generation);
       Future<void>.microtask(() {
         if (!ref.mounted) return;
         unawaited(refresh());
       });
-      return SessionsState(loading: true);
+      return SessionsState(
+        sessions: cached.sessions,
+        loading: cached.sessions.isEmpty,
+      );
     }
 
-    return SessionsState();
+    return SessionsState(sessions: cached.sessions);
   }
 
-  void _bindClient(DshClient? client, {bool resetSearch = false}) {
+  void _bindClient(
+    DshClient? client, {
+    required String hostId,
+    bool resetSearch = false,
+    bool clearForUnauthorized = false,
+    bool hostChanged = false,
+  }) {
     final gen = ++_generation;
     _unbindClient();
+    _boundHostId = hostId;
     _boundClient = client;
     _archivedIds.clear();
 
+    final searchQuery = resetSearch ? '' : state.searchQuery;
+    final hydratedSessions = hostChanged
+        ? _readSessionsCache(_tryReadSharedPrefs(ref), hostId).sessions
+        : (clearForUnauthorized ? const <SessionSummary>[] : state.sessions);
+
     if (client == null) {
-      state = SessionsState(searchQuery: resetSearch ? '' : state.searchQuery);
+      state = SessionsState(
+        sessions: hydratedSessions,
+        loading: false,
+        searchQuery: searchQuery,
+      );
       return;
     }
 
     state = SessionsState(
-      loading: true,
-      searchQuery: resetSearch ? '' : state.searchQuery,
+      sessions: hydratedSessions,
+      loading: hydratedSessions.isEmpty,
+      searchQuery: searchQuery,
     );
     _subscribe(client, gen);
     unawaited(refresh());
@@ -223,6 +426,7 @@ class SessionsController extends Notifier<SessionsState> {
     ];
     if (filtered.length != state.sessions.length) {
       state = state.copyWith(sessions: List<SessionSummary>.unmodifiable(filtered));
+      _scheduleCacheSave();
     }
   }
 
@@ -245,7 +449,8 @@ class SessionsController extends Notifier<SessionsState> {
   }
 
   Future<void> refresh() async {
-    final client = _boundClient ?? (ref.read(connectionProvider).isConnected ? ref.read(connectionProvider).client : null);
+    final conn = ref.read(connectionProvider);
+    final client = _boundClient ?? (conn.muxState == DshConnectionState.unauthorized ? null : conn.client);
     if (client == null) return;
     final gen = _generation;
 
@@ -264,6 +469,7 @@ class SessionsController extends Notifier<SessionsState> {
         loading: false,
         clearError: true,
       );
+      _scheduleCacheSave();
     } on Object catch (error) {
       if (!ref.mounted || gen != _generation) return;
       state = state.copyWith(
@@ -282,6 +488,7 @@ class SessionsController extends Notifier<SessionsState> {
     final conn = ref.read(connectionProvider);
     final client = conn.client;
     if (client == null) return null;
+    final gen = _generation;
 
     var effectiveCwd = cwd;
     if (effectiveCwd == null && conn.host.isLocal) {
@@ -293,7 +500,7 @@ class SessionsController extends Notifier<SessionsState> {
 
     try {
       final created = await client.createSession(cwd: effectiveCwd);
-      if (!ref.mounted) return null;
+      if (!ref.mounted || gen != _generation) return null;
 
       final summary = SessionSummary(
         sessionId: created.sessionId,
@@ -307,7 +514,7 @@ class SessionsController extends Notifier<SessionsState> {
       ref.read(activeSessionIdProvider.notifier).select(created.sessionId);
       return summary;
     } on Object catch (error) {
-      if (ref.mounted) {
+      if (ref.mounted && gen == _generation) {
         state = state.copyWith(error: error is DshException ? error.message : error.toString());
       }
       return null;
@@ -319,44 +526,54 @@ class SessionsController extends Notifier<SessionsState> {
     if (client == null) return;
     final trimmed = title.trim();
     if (trimmed.isEmpty) return;
+    final gen = _generation;
 
     try {
       final savedTitle = await client.renameSession(id, trimmed);
-      if (!ref.mounted) return;
+      if (!ref.mounted || gen != _generation) return;
       updateLocalTitle(id, savedTitle);
     } on Object catch (error) {
-      if (ref.mounted) {
+      if (ref.mounted && gen == _generation) {
         state = state.copyWith(error: error is DshException ? error.message : error.toString());
       }
     }
   }
 
+  /// Alias for [deleteOrArchiveSession].
+  Future<void> deleteSession(String id) => deleteOrArchiveSession(id);
+
   Future<void> deleteOrArchiveSession(String id) async {
     final client = ref.read(connectionProvider).client;
     if (client == null) return;
+    final gen = _generation;
 
     try {
       var deletedPermanently = false;
       try {
-        if (await client.supportsSessionDeletion()) {
+        final supportsDelete = await client.supportsSessionDeletion();
+        if (!ref.mounted || gen != _generation) return;
+        if (supportsDelete) {
           await client.deleteSessionPermanently(id);
+          if (!ref.mounted || gen != _generation) return;
           deletedPermanently = true;
         }
       } on Object {
+        if (!ref.mounted || gen != _generation) return;
         deletedPermanently = false;
       }
 
       if (!deletedPermanently) {
         final archived = await client.archiveSession(id, stopActivity: true);
+        if (!ref.mounted || gen != _generation) return;
         _archivedIds
           ..addAll(archived)
           ..add(id);
       }
 
-      if (!ref.mounted) return;
+      if (!ref.mounted || gen != _generation) return;
       _removeLocalSession(id);
     } on Object catch (error) {
-      if (ref.mounted) {
+      if (ref.mounted && gen == _generation) {
         state = state.copyWith(error: error is DshException ? error.message : error.toString());
       }
     }
@@ -387,6 +604,7 @@ class SessionsController extends Notifier<SessionsState> {
     }
     _insertDescending(list, merged);
     state = state.copyWith(sessions: List<SessionSummary>.unmodifiable(list));
+    _scheduleCacheSave();
   }
 
   void _updateSession(
@@ -405,6 +623,7 @@ class SessionsController extends Notifier<SessionsState> {
       list[index] = updated;
     }
     state = state.copyWith(sessions: List<SessionSummary>.unmodifiable(list));
+    _scheduleCacheSave();
   }
 
   /// Inserts [item] into an already newest-first list in O(N) without sorting
@@ -434,10 +653,40 @@ class SessionsController extends Notifier<SessionsState> {
     ];
     if (next.length != state.sessions.length) {
       state = state.copyWith(sessions: List<SessionSummary>.unmodifiable(next));
+      _scheduleCacheSave();
     }
     if (ref.read(activeSessionIdProvider) == sessionId) {
       ref.read(activeSessionIdProvider.notifier).select(null);
     }
+  }
+
+  void _scheduleCacheSave() {
+    if (ref.mounted) {
+      _lastCachedSessions = state.sessions;
+    }
+    _cacheDirty = true;
+    _cacheSaveTimer?.cancel();
+    _cacheSaveTimer = Timer(_kCacheSaveDebounce, () {
+      _cacheSaveTimer = null;
+      _flushCacheSave();
+    });
+  }
+
+  void _flushCacheSave() {
+    _cacheSaveTimer?.cancel();
+    _cacheSaveTimer = null;
+    if (!_cacheDirty) return;
+    _cacheDirty = false;
+    final prefs = _prefs;
+    if (prefs == null) return;
+    unawaited(
+      _writeSessionsCache(
+        prefs,
+        _boundHostId,
+        sessions: _lastCachedSessions,
+        lastActiveSessionId: _lastActiveSessionId,
+      ),
+    );
   }
 }
 

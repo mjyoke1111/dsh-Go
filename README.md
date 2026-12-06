@@ -6,11 +6,11 @@
 
 <p align="center">
   <b>Inspired by DeepSeek Harness</b><br>
-  13.61 MB 极致轻量的 Android 移动客户端：官方 DeepSeek / DSH Desktop 风格界面、按需下载的 SHA-256 校验本机 Linux / Node.js / DSH 运行时，以及内置 SSH Tunnel 与 Direct HTTP 远程连接。
+  12.49 MB 极致轻量的 Android 移动客户端：官方 DeepSeek / DSH Desktop 风格界面、按需分段并行下载的 SHA-256 校验本机 Linux / Node.js / DSH 运行时，以及内置 Android Keystore 加密与 TOFU 校验的 SSH Tunnel / Direct HTTP 远程连接。
 </p>
 
 <p align="center">
-  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="APK 13.61 MB (-93.9%)" src="https://img.shields.io/badge/APK-13.61%20MB%20(-93.9%25)-415FF2?style=flat-square&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="APK 12.49 MB (-94.4%)" src="https://img.shields.io/badge/APK-12.49%20MB%20(-94.4%25)-415FF2?style=flat-square&labelColor=1F2937"></a>
   <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="Android 8+" src="https://img.shields.io/badge/Android-8%2B%20arm64-0F766E?style=flat-square&logo=android&logoColor=white&labelColor=1F2937"></a>
   <a href="feather/android/app/src/main/AndroidManifest.xml"><img alt="6 Minimal Permissions" src="https://img.shields.io/badge/%E6%9D%83%E9%99%90-6%20%E9%A1%B9%E6%9C%80%E5%B0%8F%E9%9B%86-15803D?style=flat-square&labelColor=1F2937"></a>
   <a href="LICENSE"><img alt="许可证 AGPL-3.0" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-AGPL--3.0-0F766E?style=flat-square&labelColor=1F2937"></a>
@@ -25,37 +25,36 @@
 
 | 维度 | 上游基线 (`app/`) | DSH Feather v2 (`feather/`) |
 | --- | --- | --- |
-| Release APK 体积 | `222.71 MB` | **`13.61 MB`（-93.9%）** |
+| Release APK 体积 | `222.71 MB` | **`12.49 MB`（实测减少 94.4%，较 v2.2.0 再减 1.12 MB）** |
 | Android 权限数量 | 含无障碍 / 悬浮窗 / 语音 / 相机 / 存储等 | **仅 6 项最小权限（Play Protect 友好）** |
 | 本机 Linux / Node / DSH 运行时 | 打包进 APK | **按需下载 `runtime-arm64-v8a-r15`（HTTP Range 断点续传 + SHA-256 强校验）** |
 | 签名与升级 | 开发版临时密钥 | **持久化 Release Keystore（跨版本无缝覆盖升级）** |
 | 界面风格 | 拟物玻璃 + 桌宠 + 语音 | **官方 DeepSeek / DSH Desktop 极简平面风格** |
 
-- **13.61 MB 极简安装包与按需本机运行时**：
-  - APK 仅内置 5 个总计约 `0.25 MB` 的 PRoot / Tawcroot 辅助二进制，不再捆绑 148 MB rootfs 与重度语音/OCR/桌宠依赖。
+- **12.49 MB 极简安装包（`-94.4%`）与按需本机运行时**：
+  - APK 仅内置 5 个总计约 `0.25 MB` 的 PRoot / Tawcroot 辅助二进制，不再捆绑 148 MB rootfs、未使用的 `libsqlite3.so` 与重度语音/OCR/桌宠依赖，并开启 Dart `--obfuscate --split-debug-info` 与 R8 全量优化。
   - 需要本机运行 Agent 时，一键按需拉取固定版本 **`runtime-arm64-v8a-r15`**（Ubuntu 24.04 + Node.js 24.22.1 + DSH CLI），支持 **HTTP `Range` 断点续传**与 **manifest + rootfs 双重 SHA-256 校验**；若只连接远程服务器，则无需下载任何本机运行时。
 - **Play Protect 友好的 6 项最小权限审计**：
   - 彻底移除无障碍服务（Accessibility）、悬浮窗（Overlay）、手机操控、相机、麦克风、位置及媒体/存储读取权限，并通过 `tools:node="remove"` 阻止第三方插件隐式合并敏感权限。
   - 最终清单严格仅包含 6 项必要权限：`INTERNET`、`ACCESS_NETWORK_STATE`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_SPECIAL_USE`、`POST_NOTIFICATIONS`、`WAKE_LOCK`。
 - **官方 DeepSeek / DSH Desktop 风格日常体验**：
   - **克制冷静的平面视觉**：哑光纯纸浅色（`#FFFFFF` / `#F7F8FA`）与深炭黑（`#13151A` / `#1A1D24`）双主题、1px 锐利分隔线、零模糊/阴影、零开屏等待，启动直入对话画布。
-  - **高频效率工具**：输入框旁一键 **`DeepThink`** 深度思考切换胶囊、顶部实时可折叠 **`Tasks`** 任务清单条、悬浮回底 `↓` 按钮、顶部快捷菜单（`/compact` 压缩上下文、整段对话导出为 Markdown、最近一轮 Token 统计）、用户消息长按复制与发送失败一键重试。
+  - **高频效率工具**：输入框旁一键 **`DeepThink`** 深度思考切换胶囊、**0ms 乐观消息即显**、**按会话自动持久化草稿**、**`/` 斜杠命令快捷面板**、**对话内搜索跳转**、**重新生成 / 编辑重发 / 分支对话**、实时 **TTFT · tok/s 性能遥测胶囊**、顶部可折叠 **`Tasks`** 任务条、悬浮回底 `↓` 与可开关触觉反馈。
   - **完整 Agent 工作流**：支持模型与推理强度切换、流式思考折叠块、工具调用卡片、敏感命令审批与交互式提问、图片与文件附件上传以及历史消息分页加载。
 - **SSH Tunnel 与 Direct HTTP 远程主机**：
   - 内置纯 Dart `dartssh2` SSH 端口转发（支持密码与 PEM 私钥导入）及 Direct HTTP/WS 直连。
   - 主机编辑弹窗内置实时 **Test Connection** 连通性测试，保存前即可验证延迟与 Token 鉴权。
-- **高性能与极低开销（v2.2.0 Hyper-Speed Core）**：
-  - **增量流式 Markdown 分块与 LRU 语法高亮缓存**：长回复按安全块边界拆分为独立 `RepaintBoundary` 缓存块，流式输出仅重绘末尾尾块；96 项 LRU 语法缓存与未闭合代码块延迟着色彻底消除流式掉帧。
-  - **精准 Riverpod `.select(...)` 隔离与零开销折叠卡片**：流式 Token 更新不触发顶栏、输入框、抽屉或任务条重建；折叠状态的工具调用卡片与思考块零 JSON 格式化、零富文本布局；会话列表与分组结果按天缓存并采用 `ListView.builder` 虚拟化渲染。
-  - **后台 Isolate 解码与端到端 `TCP_NODELAY`**：启用 `dsh_client` 后台 Worker Isolate 卸载会话列表、模型目录与 Provider 元数据的 HTTP/JSON 解码；SSH 远端与本地转发双端启用 `TCP_NODELAY` 消除 Nagle 延迟抖动。
-  - **本机运行时多核提速与 Node 24 字节码编译缓存**：按 CPU 核数自适应 4 线程并行 XZ 解压、路径规范化缓存加速 25,000+ 文件 tar 解包（软链安全实时失效）、启用 Node 24 原生 `NODE_COMPILE_CACHE` 提速热启动与休眠唤醒，6 GB 以上大内存机型释放完整 V8 TurboFan JIT 与 4 线程 libuv 线程池，并开启 R8 全量优化与资源压缩。
+- **高性能与极低开销（v2.2.0–v2.3.0 Hyper-Speed Core）**：
+  - **11× 提速的增量 Transcript 引擎与 0ms 会话切换**：`dsh_client` 实测 5,000 事件重放从 `288.24 ms` 降至 **`25.96 ms`（11.1× 提速）**，`append_all` 从 `471.28 ms` 降至 **`60.57 ms`（7.8× 提速）**；内置 LRU 内存会话缓存 + `resumeFromSeq` 游标续传 + 首帧 SWR 本地缓存，冷启动与切换历史会话瞬时可见。
+  - **已稳定/流式双 Sliver 隔离与 O(1) Markdown 分块**：`CustomScrollView` 将已落盘消息与末尾流式尾块彻底隔离（含 `findChildIndexCallback`），流式更新零重建已落盘消息；`FeatherMarkdownSplitter` 增加单行纯文本 O(1) 快速通道，21 种高亮语法按需懒注册，流式输出跳过 `SelectionArea` 开销。
+  - **分段并行下载 + 流水线多核解压 + 全链路安全加固**：本机运行时支持 **4–6 线程 HTTP Range 动态分块下载**与流水线 SHA-256 校验、工作窃取并行 XZ 解码与 4 线程 `O_NOFOLLOW` 文件写入池；主机凭据采用 **Android Keystore AES-256-GCM** 加密存储，SSH 隧道启用 **TOFU 主机指纹钉扎**、AEAD 加密器复用与断网保活超时自恢复（`NetworkCallback` + 退避重连）。
   - 本机引擎支持后台闲置 3 分钟 / 切换远程主机 15 秒自动休眠，按轮次持有 `PARTIAL_WAKE_LOCK`，设置页内置 **Check for Updates**（SemVer 2.0.0）与持久化 Release Keystore 无痛升级。
 
 ## 下载与安装
 
 系统要求：**Android 8.0（API 26）及以上**，64 位 **`arm64-v8a`** 设备。
 
-1. 前往 [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases) 下载最新正式版本（如 `v2.2.0`）的 `dsh-feather-v<version>-android-arm64.apk` 及 `SHA256SUMS.txt` 校验文件。
+1. 前往 [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases) 下载最新正式版本（如 `v2.3.0`）的 `dsh-feather-v<version>-android-arm64.apk` 及 `SHA256SUMS.txt` 校验文件。
 2. 应用包名为 `io.github.mjyoke1111.dsh_feather`（应用名 `DSH Feather`），使用持久化 Release 密钥签名，可直接覆盖升级并可与官方 DSH Go 共存。
 3. 打开应用即可：
    - **远程模式**：点击顶部主机栏或「Connect Remote / SSH Host」，填写 Direct HTTP / Launch URL 或 SSH Tunnel 参数，点击 **Test Connection** 验证通过后保存即可对话；
@@ -83,11 +82,12 @@ cd dsh-Go
 bash tooling/setup-toolchain.sh
 source tooling/env.sh
 
-# 2. 构建本机 PRoot / Tawcroot 辅助二进制（约 0.25 MB，放至 runtime/out*/jniLibs）
+# 2. 构建 5 个本机 PRoot / Tawcroot arm64 辅助二进制（约 0.25 MB，输出到 runtime/out*/jniLibs）
 bash runtime/build-runtime.sh arm64-v8a
+python3 -I runtime/tawcroot/build.py
 
-# 3. 一键执行静态分析、Flutter + Kotlin 单测、R8 + 符号剥离 Release APK 构建与 6 权限审计
-bash tooling/build-feather.sh --out dist/
+# 3. 一键执行 Dart/Kotlin 契约核验、并行单测、R8 + Dart 混淆剥离构建与严格 6 权限/体积审计
+bash tooling/build-feather.sh --strict --out dist/
 ```
 
 产物位于 `dist/dsh-feather-v<version>-android-arm64.apk`（以及 `feather/build/app/outputs/flutter-apk/app-release.apk`）。更多架构与性能细节见 [feather/README.md](feather/README.md)。

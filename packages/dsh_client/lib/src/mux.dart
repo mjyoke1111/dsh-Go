@@ -129,7 +129,8 @@ class DshMux {
   bool _running = false;
   bool _closed = false;
   bool _everConnected = false;
-  Future<void>? _connecting;
+  int _connectToken = 0;
+  int? _activeConnectToken;
   Timer? _retryTimer;
   Timer? _readyTimer;
   Object? _lastError;
@@ -143,13 +144,16 @@ class DshMux {
   MuxEventProvenance? provenanceFor(HostEvent event) => _provenance[event];
 
   void _publishHostEvent(HostEvent event) {
+    final hasReceiptListener = !_hostReceipts.isClosed && _hostReceipts.hasListener;
+    final hasEventListener = !_hostEvents.isClosed && _hostEvents.hasListener;
+    if (!hasReceiptListener && !hasEventListener) return;
     final current = generation;
     if (current != null) {
       final proof = MuxEventProvenance._(this, current);
       _provenance[event] = proof;
-      if (!_hostReceipts.isClosed) _hostReceipts.add(MuxEventReceipt._(event, proof));
+      if (hasReceiptListener) _hostReceipts.add(MuxEventReceipt._(event, proof));
     }
-    if (!_hostEvents.isClosed) _hostEvents.add(event);
+    if (hasEventListener) _hostEvents.add(event);
   }
 
   /// Fires on every new ready generation: reopen your logical streams.
@@ -201,16 +205,19 @@ class DshMux {
   void reconnect() {
     if (_closed) return;
     _running = true;
+    // Supersede any in-flight connect attempt so a stuck socket cannot block
+    // immediate recovery on network changes (e.g. Wi-Fi <-> 5G).
+    _connectToken++;
+    _activeConnectToken = null;
     final link = _link;
     if (link != null) {
       _handleLoss(link, const DshCarrierLostException('reconnect requested'));
       unawaited(link.close(4000, 'reconnect requested'));
     }
     // The loss above queues a backed-off retry; an explicit reconnect goes now.
-    // An attempt still starting (reconnect() from inside link.start) cannot be
-    // replaced yet, so it keeps that queued retry.
     _attempt = 0;
-    if (_connecting == null) _retryTimer?.cancel();
+    _retryTimer?.cancel();
+    _retryTimer = null;
     _ensureConnecting();
   }
 
@@ -242,6 +249,8 @@ class DshMux {
     if (_closed) return;
     _closed = true;
     _running = false;
+    _connectToken++;
+    _activeConnectToken = null;
     _retryTimer?.cancel();
     _readyTimer?.cancel();
     const error = DshClosedException('mux closed');
@@ -276,17 +285,21 @@ class DshMux {
   }
 
   void _ensureConnecting() {
-    if (_closed || _connecting != null || _link != null) return;
+    if (_closed || _activeConnectToken != null || _link != null) return;
     if (_retryTimer?.isActive ?? false) return;
-    _connecting = _connectOnce().whenComplete(() => _connecting = null);
+    final token = ++_connectToken;
+    _activeConnectToken = token;
+    unawaited(_connectOnce(token));
   }
 
-  Future<void> _connectOnce() async {
+  Future<void> _connectOnce(int token) async {
     _setState(_everConnected ? DshConnectionState.reconnecting : DshConnectionState.connecting);
     final DshMuxLink link;
     try {
       link = await carrier.openLink(options);
     } on DshHttpException catch (error) {
+      if (_activeConnectToken == token) _activeConnectToken = null;
+      if (_closed || token != _connectToken) return;
       _lastError = error;
       if (error.isUnauthorized || error.isForbidden) {
         _refuse(error);
@@ -295,16 +308,28 @@ class DshMux {
       _scheduleRetry();
       return;
     } on DshCarrierRefusedException catch (error) {
+      if (_activeConnectToken == token) _activeConnectToken = null;
+      if (_closed || token != _connectToken) return;
       _lastError = error;
       _refuse(error);
       return;
     } on DshException catch (error) {
+      if (_activeConnectToken == token) _activeConnectToken = null;
+      if (_closed || token != _connectToken) return;
       _lastError = error;
       _scheduleRetry();
       return;
+    } catch (_) {
+      if (_activeConnectToken == token) _activeConnectToken = null;
+      rethrow;
     }
+    if (_activeConnectToken == token) _activeConnectToken = null;
     if (_closed) {
       unawaited(link.close(1000, 'client closed'));
+      return;
+    }
+    if (token != _connectToken) {
+      unawaited(link.close(4000, 'connect superseded'));
       return;
     }
     _link = link;
@@ -316,15 +341,17 @@ class DshMux {
         _handleLoss(link, failure);
       },
     );
-    if (_link != link) return; // lost while starting
+    if (_link != link || token != _connectToken) return; // lost or superseded while starting
     final eventsId = uuidV4();
     _eventsStreamId = eventsId;
-    _trace({
-      'type': 'open',
-      'streamId': eventsId,
-      'endpoint': hostEventsEndpoint,
-      'payload': {'args': <String, Object?>{}},
-    });
+    if (_hasExternalTracer) {
+      _trace({
+        'type': 'open',
+        'streamId': eventsId,
+        'endpoint': hostEventsEndpoint,
+        'payload': {'args': <String, Object?>{}},
+      });
+    }
     link.open(eventsId, hostEventsEndpoint, {'args': <String, Object?>{}});
     _readyTimer?.cancel();
     _readyTimer = Timer(options.readyTimeout, () {
@@ -474,17 +501,21 @@ class DshMux {
   void _sendOpen(DshMuxLink link, MuxStream stream) {
     stream._carrier = link;
     _streams[stream.streamId] = stream;
-    _trace({'type': 'open', 'streamId': stream.streamId, 'endpoint': stream.endpoint, 'payload': stream._payload});
+    if (_hasExternalTracer) {
+      _trace({'type': 'open', 'streamId': stream.streamId, 'endpoint': stream.endpoint, 'payload': stream._payload});
+    }
     link.open(stream.streamId, stream.endpoint, stream._payload);
     stream._opened = true;
     stream._flushUplink();
   }
 
+  bool get _hasExternalTracer => carrier is! DshHttpCarrier && carrier.tracer != null;
+
   void _traceOut(Map<String, Object?> frame) => _trace(frame);
 
   /// Records an outgoing frame for carriers that do not trace themselves.
   void _trace(Map<String, Object?> frame) {
-    if (carrier is DshHttpCarrier) return; // traced by the WebSocket link
+    if (!_hasExternalTracer) return; // traced by the WebSocket link or disabled
     carrier.tracer?.call(DshTraceEntry('out', 'mux', frame));
   }
 
@@ -547,7 +578,7 @@ class MuxStream {
     _mux._streams.remove(streamId);
     final link = _carrier;
     if (_opened && _mux._isLive(link)) {
-      _mux._traceOut({'type': 'cancel', 'streamId': streamId});
+      if (_mux._hasExternalTracer) _mux._traceOut({'type': 'cancel', 'streamId': streamId});
       link!.cancel(streamId);
     }
     // Not awaited: `close()` on a never-listened controller never completes.
@@ -558,7 +589,7 @@ class MuxStream {
     final link = _carrier;
     if (!_opened || !_mux._isLive(link)) return;
     for (final frame in _uplink) {
-      _mux._traceOut(frame);
+      if (_mux._hasExternalTracer) _mux._traceOut(frame);
       if (frame['type'] == 'item') {
         link!.sendItem(streamId, frame['value']);
       } else {

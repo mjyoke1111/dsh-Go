@@ -4,34 +4,39 @@ import 'dart:typed_data';
 import 'package:dsh_client/dsh_client.dart' show DshLaunchUrl;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../state/host_tester.dart';
 import '../../state/hosts_state.dart';
+import '../../state/shared_prefs_provider.dart';
 import '../../theme/feather_theme.dart';
 
 /// Shows a clean modal sheet to add or edit a Direct HTTP/WS or SSH Tunnel host.
 Future<HostProfile?> showHostEditorSheet(
   BuildContext context, {
   HostProfile? existing,
+  SharedPreferences? prefs,
 }) {
   return showModalBottomSheet<HostProfile>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
-    builder: (sheetContext) => _HostEditorSheet(existing: existing),
+    builder: (sheetContext) => _HostEditorSheet(existing: existing, prefs: prefs),
   );
 }
 
-class _HostEditorSheet extends StatefulWidget {
-  const _HostEditorSheet({this.existing});
+class _HostEditorSheet extends ConsumerStatefulWidget {
+  const _HostEditorSheet({this.existing, this.prefs});
 
   final HostProfile? existing;
+  final SharedPreferences? prefs;
 
   @override
-  State<_HostEditorSheet> createState() => _HostEditorSheetState();
+  ConsumerState<_HostEditorSheet> createState() => _HostEditorSheetState();
 }
 
-class _HostEditorSheetState extends State<_HostEditorSheet> {
+class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
   late HostKind _kind;
   late final TextEditingController _nameController;
   late final TextEditingController _urlController;
@@ -47,6 +52,7 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
   bool _usePrivateKey = false;
   bool _obscureSecret = true;
   bool _testing = false;
+  HostTestCancelToken? _testCancelToken;
   HostTestResult? _testResult;
   String? _error;
 
@@ -70,6 +76,8 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
 
   @override
   void dispose() {
+    _testCancelToken?.cancel();
+    _testCancelToken = null;
     _nameController.dispose();
     _urlController.dispose();
     _tokenController.dispose();
@@ -224,10 +232,24 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
     );
   }
 
+  SharedPreferences? _readSharedPrefsOrNull() {
+    final explicit = widget.prefs;
+    if (explicit != null) return explicit;
+    try {
+      return ref.read(sharedPreferencesProvider);
+    } on Object {
+      return null;
+    }
+  }
+
   Future<void> _testConnection() async {
     if (_testing) return;
     final draft = _buildDraftProfile();
     if (draft == null) return;
+
+    _testCancelToken?.cancel();
+    final cancelToken = HostTestCancelToken();
+    _testCancelToken = cancelToken;
 
     setState(() {
       _testing = true;
@@ -236,11 +258,15 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
     });
 
     try {
-      final result = await testHostProfile(draft);
-      if (!mounted) return;
+      final result = await testHostProfile(
+        draft,
+        cancelToken: cancelToken,
+        prefs: _readSharedPrefsOrNull(),
+      );
+      if (!mounted || cancelToken.isCancelled) return;
       setState(() => _testResult = result);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || cancelToken.isCancelled) return;
       setState(
         () => _testResult = HostTestResult(
           ok: false,
@@ -249,7 +275,12 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
         ),
       );
     } finally {
-      if (mounted) setState(() => _testing = false);
+      if (identical(_testCancelToken, cancelToken)) {
+        _testCancelToken = null;
+      }
+      if (mounted && !cancelToken.isCancelled) {
+        setState(() => _testing = false);
+      }
     }
   }
 
@@ -329,6 +360,8 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
                         controller: _tokenController,
                         obscureText: _obscureSecret,
                         autocorrect: false,
+                        enableSuggestions: false,
+                        enableIMEPersonalizedLearning: false,
                         decoration: InputDecoration(
                           labelText: 'Launch token (optional if in URL)',
                           suffixIcon: IconButton(
@@ -390,6 +423,8 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
                           controller: _sshPasswordController,
                           obscureText: _obscureSecret,
                           autocorrect: false,
+                          enableSuggestions: false,
+                          enableIMEPersonalizedLearning: false,
                           decoration: InputDecoration(
                             labelText: 'SSH Password',
                             suffixIcon: IconButton(
@@ -407,6 +442,8 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
                           minLines: 4,
                           maxLines: 6,
                           autocorrect: false,
+                          enableSuggestions: false,
+                          enableIMEPersonalizedLearning: false,
                           style: FeatherStyle.mono(fontSize: 11.5, color: c.ink),
                           decoration: const InputDecoration(
                             labelText: 'SSH Private Key (PEM)',
@@ -441,6 +478,8 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
                               controller: _remoteTokenController,
                               obscureText: _obscureSecret,
                               autocorrect: false,
+                              enableSuggestions: false,
+                              enableIMEPersonalizedLearning: false,
                               decoration: const InputDecoration(
                                 labelText: 'Remote Launch Token',
                                 hintText: 'Token or dsh web URL',

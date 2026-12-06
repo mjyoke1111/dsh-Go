@@ -7,7 +7,7 @@
 This repository currently **does not accept any external pull requests** (code, docs, configuration or templates).
 
 - External PRs are closed automatically by the intake check, see `.github/workflows/pr-gate.yml`.
-- For feature ideas, improvements or bug reports, please [open an issue](https://github.com/ccch1mneyyy/dsh-Go/issues/new/choose) with the use case and expected behavior.
+- For feature ideas, improvements or bug reports, please [open an issue](https://github.com/mjyoke1111/dsh-Go/issues/new/choose) with the use case and expected behavior.
 - Internal PRs by the maintainer (and maintainer agents) are unaffected.
 
 This is temporary; this page will be updated when external PRs reopen.
@@ -45,7 +45,15 @@ Use one PR for one independently reviewable problem. Explain the old behavior, i
 
 Run these commands from the repository root. Select checks relevant to your change and record the commands and actual results in the PR. If a device, asset or dependency is unavailable, say what was not run and why.
 
-[CI](.github/workflows/ci.yml) runs these checks on PRs and `main`: a PR runs the general checks plus what it touches, a push to `main` runs everything, and `CI OK` is the result to read. CI has no devices or real accounts, so verify those separately.
+Active CI for DSH Feather v2 (`feather/`) runs in [`.github/workflows/feather-ci.yml`](.github/workflows/feather-ci.yml) (`dart-verify`, `kotlin-verify`, and `build-apk` in parallel, plus gated SemVer `release`). Legacy upstream [CI](.github/workflows/ci.yml) is gated to `ccch1mneyyy/dsh-Go`. CI has no devices or real accounts, so verify those separately.
+
+**DSH Feather v2 (`feather/`, primary app):**
+
+```bash
+(cd feather && flutter pub get && flutter analyze && flutter test)
+(cd feather/android && ./gradlew :app:testDebugUnitTest -x :app:compileFlutterBuildDebug --no-daemon)
+bash tooling/build-feather.sh --strict --out dist/
+```
 
 On a PR the Flutter tests run as bundles, one per directory (`app/tool/bundle_tests.py`): a directory's test files are compiled once and share a process, and the shared state is reset before each file. CI runs a file that fails in its bundle once more by itself, and that result is the one that counts; a file that passes alone and fails in its bundle is named in a CI warning, and belongs in `app/test/bundle_solo.txt`. `main` still runs every file by itself.
 

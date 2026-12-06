@@ -1,5 +1,9 @@
 package io.github.mjyoke1111.dsh_feather.runtime
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -19,15 +23,18 @@ class FeatherRuntimePlugin :
     EventChannel.StreamHandler {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var appContext: Context? = null
     private var methodChannel: MethodChannel? = null
     private var eventChannel: EventChannel? = null
     private var controller: FeatherRuntimeController? = null
     private var statusListener: FeatherRuntimeController.StatusListener? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var activeSink: EventChannel.EventSink? = null
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-        val ctrl = FeatherRuntimeController.get(binding.applicationContext)
-        controller = ctrl
+        val app = binding.applicationContext
+        appContext = app
+        controller = FeatherRuntimeController.get(app)
         methodChannel = MethodChannel(binding.binaryMessenger, METHOD_CHANNEL).also {
             it.setMethodCallHandler(this)
         }
@@ -38,6 +45,7 @@ class FeatherRuntimePlugin :
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         activeSink = null
+        unregisterNetworkCallback()
         statusListener?.let { controller?.removeStatusListener(it) }
         statusListener = null
         controller?.setTurnRunning(false)
@@ -46,6 +54,7 @@ class FeatherRuntimePlugin :
         eventChannel?.setStreamHandler(null)
         eventChannel = null
         controller = null
+        appContext = null
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -93,7 +102,23 @@ class FeatherRuntimePlugin :
             }
             "uninstall" -> {
                 ctrl.uninstall { snapshot ->
-                    mainHandler.post { result.success(snapshot) }
+                    postMain { result.success(snapshot) }
+                }
+            }
+            "encryptSecret" -> {
+                val plaintext = extractStringArg(call, "plaintext", "value", "secret")
+                if (plaintext == null) {
+                    result.error("invalid_args", "Missing plaintext string for encryptSecret", null)
+                } else {
+                    result.success(FeatherSecureStore.encrypt(plaintext))
+                }
+            }
+            "decryptSecret" -> {
+                val ciphertext = extractStringArg(call, "ciphertext", "value", "secret")
+                if (ciphertext == null) {
+                    result.error("invalid_args", "Missing ciphertext string for decryptSecret", null)
+                } else {
+                    result.success(FeatherSecureStore.decrypt(ciphertext))
                 }
             }
             else -> result.notImplemented()
@@ -103,9 +128,10 @@ class FeatherRuntimePlugin :
     override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
         val ctrl = controller ?: return
         statusListener?.let { ctrl.removeStatusListener(it) }
+        unregisterNetworkCallback()
         activeSink = events
         val listener = FeatherRuntimeController.StatusListener { snapshot ->
-            mainHandler.post {
+            postMain {
                 if (activeSink === events) {
                     events.success(snapshot)
                 }
@@ -114,17 +140,101 @@ class FeatherRuntimePlugin :
         statusListener = listener
         ctrl.addStatusListener(listener)
         val initial = ctrl.status()
-        mainHandler.post {
+        postMain {
             if (activeSink === events) {
                 events.success(initial)
             }
         }
+        registerNetworkCallback(events)
     }
 
     override fun onCancel(arguments: Any?) {
         activeSink = null
+        unregisterNetworkCallback()
         statusListener?.let { controller?.removeStatusListener(it) }
         statusListener = null
+    }
+
+    private fun registerNetworkCallback(events: EventChannel.EventSink) {
+        val ctx = appContext ?: return
+        val cm = runCatching {
+            ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        }.getOrNull() ?: return
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private var lastAvailable: Boolean? = null
+
+            private fun emit(available: Boolean) {
+                postMain {
+                    if (activeSink !== events) return@postMain
+                    if (lastAvailable == available) return@postMain
+                    lastAvailable = available
+                    events.success(
+                        mapOf(
+                            "type" to "networkChanged",
+                            "available" to available,
+                        ),
+                    )
+                }
+            }
+
+            override fun onAvailable(network: Network) {
+                emit(true)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                val available = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                emit(available)
+            }
+
+            override fun onLost(network: Network) {
+                emit(isNetworkAvailable(cm, lostNetwork = network))
+            }
+
+            override fun onUnavailable() {
+                emit(false)
+            }
+        }
+        if (runCatching { cm.registerDefaultNetworkCallback(callback) }.isSuccess) {
+            networkCallback = callback
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val callback = networkCallback ?: return
+        networkCallback = null
+        val ctx = appContext ?: return
+        runCatching {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.unregisterNetworkCallback(callback)
+        }
+    }
+
+    private fun isNetworkAvailable(cm: ConnectivityManager, lostNetwork: Network? = null): Boolean = runCatching {
+        val active = cm.activeNetwork ?: return@runCatching false
+        if (active == lostNetwork) return@runCatching false
+        val caps = cm.getNetworkCapabilities(active) ?: return@runCatching false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }.getOrDefault(false)
+
+    private fun postMain(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+        } else {
+            mainHandler.post(action)
+        }
+    }
+
+    private fun extractStringArg(call: MethodCall, vararg keys: String): String? {
+        val args = call.arguments
+        if (args is String) return args
+        if (args is Map<*, *>) {
+            for (key in keys) {
+                val value = args[key]
+                if (value is String) return value
+            }
+        }
+        return null
     }
 
     private fun extractEnv(call: MethodCall): Map<String, String> {

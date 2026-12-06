@@ -1,10 +1,8 @@
-# R8 optimization rules for DSH Feather release builds (Flutter merges its own rules on top).
+# Minimal R8 optimization rules for DSH Feather release builds (Flutter merges its own rules on top).
+# Keep only reflection entry points so R8 strips unused XZ encoders and dead members.
 
--keep class io.github.mjyoke1111.dsh_feather.MainActivity { *; }
--keep class io.github.mjyoke1111.dsh_feather.runtime.FeatherDshService { *; }
--keep class io.github.mjyoke1111.dsh_feather.runtime.FeatherRuntimePlugin { *; }
--keep class io.flutter.plugins.GeneratedPluginRegistrant { *; }
--keep class androidx.core.content.FileProvider { *; }
-
-# Keep XZ decoder classes invoked during streaming rootfs extraction.
--keep class org.tukaani.xz.** { *; }
+-keep class io.github.mjyoke1111.dsh_feather.MainActivity { <init>(); }
+-keep class io.github.mjyoke1111.dsh_feather.runtime.FeatherDshService { <init>(); }
+-keep class io.flutter.plugins.GeneratedPluginRegistrant {
+    public static void registerWith(io.flutter.embedding.engine.FlutterEngine);
+}

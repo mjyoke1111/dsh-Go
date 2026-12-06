@@ -12,7 +12,7 @@
 // not cached anyway). Symbolic links are followed only into ROOTS; ambiguous path
 // spellings and links outside those trees fall back to node:fs.
 import fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
+import * as nodeModule from 'node:module';
 import { resolve } from 'node:path';
 import { isMainThread } from 'node:worker_threads';
 
@@ -119,7 +119,7 @@ const stringResult = (o) => o === undefined || o === 'utf8' || o === 'utf-8' || 
  * Patches fsImpl's realpathSync (and .native), existsSync and readFileSync until the URL line
  * reaches `stdout` (or `maxMs` passes), then puts the originals back. Returns `uninstall`.
  */
-export function install({ roots = ROOTS, fsImpl = fs, stdout = process.stdout, maxMs = 120_000 } = {}) {
+export function install({ roots = ROOTS, fsImpl = fs, stdout = process.stdout, maxMs = 120_000, flushDelayMs = 1500 } = {}) {
   const cache = createBootCache({ roots, fsImpl });
   const original = {
     realpathSync: fsImpl.realpathSync,
@@ -164,7 +164,8 @@ export function install({ roots = ROOTS, fsImpl = fs, stdout = process.stdout, m
   }
 
   let timer;
-  function uninstall() {
+  let flushTimer;
+  function uninstall(scheduleCompileCacheFlush = false) {
     if (!active) return;
     active = false;
     cache.clear();
@@ -173,13 +174,21 @@ export function install({ roots = ROOTS, fsImpl = fs, stdout = process.stdout, m
     if (fsImpl.existsSync === existsSync) fsImpl.existsSync = original.existsSync;
     if (fsImpl.readFileSync === readFileSync) fsImpl.readFileSync = original.readFileSync;
     if (stdout.write === watch) stdout.write = original.write;
+    // Flush Node 24's V8 compile cache shortly after boot so subsequent cold starts stay warm
+    // even if Android LMKD kills the process before graceful exit.
+    if (scheduleCompileCacheFlush && fsImpl === fs && typeof nodeModule.flushCompileCache === 'function') {
+      flushTimer = setTimeout(() => {
+        try { nodeModule.flushCompileCache?.(); } catch { /* best-effort */ }
+      }, flushDelayMs);
+      flushTimer.unref?.();
+    }
     // ESM named imports taken during boot keep the wrappers, which now pass straight through;
     // not re-syncing leaves whatever else patched node builtins meanwhile as it was.
   }
   function watch(chunk, ...rest) {
     const result = Reflect.apply(original.write, this, [chunk, ...rest]);
     const text = typeof chunk === 'string' ? chunk : ArrayBuffer.isView(chunk) ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString() : String(chunk);
-    if (text.includes('?token=')) uninstall();
+    if (text.includes('?token=')) uninstall(true);
     return result;
   }
 
@@ -187,10 +196,13 @@ export function install({ roots = ROOTS, fsImpl = fs, stdout = process.stdout, m
   fsImpl.existsSync = existsSync;
   fsImpl.readFileSync = readFileSync;
   stdout.write = watch;
-  if (fsImpl === fs) syncBuiltinESMExports();
-  timer = setTimeout(uninstall, maxMs);
+  if (fsImpl === fs) nodeModule.syncBuiltinESMExports();
+  timer = setTimeout(() => uninstall(false), maxMs);
   timer.unref?.();
-  return uninstall;
+  return () => {
+    clearTimeout(flushTimer);
+    uninstall(false);
+  };
 }
 
 // Preloaded by the shim for `dsh web` only; inert anywhere else (workers, other commands).

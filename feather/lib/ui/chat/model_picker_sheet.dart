@@ -75,10 +75,14 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
     }
   }
 
-  ModelInfo? _activeModelInfo(ModelCatalog? catalog, ChatViewState chat) {
+  ModelInfo? _activeModelInfo(
+    ModelCatalog? catalog,
+    String? currentProvider,
+    String? currentModel,
+  ) {
     if (catalog == null) return null;
-    final provider = chat.currentProvider ?? catalog.defaultSelection?.provider;
-    final modelId = chat.currentModel ?? catalog.defaultSelection?.model;
+    final provider = currentProvider ?? catalog.defaultSelection?.provider;
+    final modelId = currentModel ?? catalog.defaultSelection?.model;
     if (provider == null || modelId == null) return null;
     for (final m in catalog.models) {
       if (m.provider == provider && m.id == modelId) return m;
@@ -89,13 +93,16 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
-    final chat = ref.watch(chatProvider);
-    final conn = ref.watch(connectionProvider);
-    final catalog = chat.catalog;
-    final activeProvider = chat.currentProvider ?? catalog?.defaultSelection?.provider;
-    final activeModelId = chat.currentModel ?? catalog?.defaultSelection?.model;
-    final activeEffort = chat.currentReasoningEffort ?? catalog?.defaultSelection?.reasoningEffort;
-    final selectedInfo = _activeModelInfo(catalog, chat);
+    final (catalog, currentProvider, currentModel, currentReasoningEffort) = ref.watch(
+      chatProvider.select(
+        (s) => (s.catalog, s.currentProvider, s.currentModel, s.currentReasoningEffort),
+      ),
+    );
+    final isConnected = ref.watch(connectionProvider.select((c) => c.isConnected));
+    final activeProvider = currentProvider ?? catalog?.defaultSelection?.provider;
+    final activeModelId = currentModel ?? catalog?.defaultSelection?.model;
+    final activeEffort = currentReasoningEffort ?? catalog?.defaultSelection?.reasoningEffort;
+    final selectedInfo = _activeModelInfo(catalog, currentProvider, currentModel);
 
     return ConstrainedBox(
       constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.78),
@@ -109,7 +116,7 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
               children: [
                 Text('Model', style: Theme.of(context).textTheme.titleMedium),
                 const Spacer(),
-                if (conn.isConnected)
+                if (isConnected)
                   IconButton(
                     onPressed: _refreshing ? null : _refresh,
                     tooltip: 'Refresh models',
@@ -186,12 +193,12 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
                   Icon(Icons.key_outlined, size: 28, color: c.inkMuted),
                   const SizedBox(height: 10),
                   Text(
-                    conn.isConnected ? 'No models available' : 'Engine not connected',
+                    isConnected ? 'No models available' : 'Engine not connected',
                     style: Theme.of(context).textTheme.titleSmall,
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    conn.isConnected
+                    isConnected
                         ? 'Add your DeepSeek API key or a custom provider in Settings to enable models.'
                         : 'Start the local engine or connect to a remote host first.',
                     textAlign: TextAlign.center,

@@ -6,13 +6,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../runtime/engine_hibernate.dart';
 import '../../state/connection_state.dart';
+import '../../state/drafts_state.dart';
 import '../../state/hosts_state.dart';
 import '../../state/sessions_state.dart';
 import '../../theme/feather_theme.dart';
 import '../widgets/feather_mark.dart';
 
-/// Clean 300px slide-over drawer with search, date-grouped sessions,
-/// quick host switcher, and Settings entry.
+/// Clean 300px slide-over drawer with search, date-grouped sessions, draft
+/// indicators, isolated quick host switcher, and Settings entry.
 class SessionsDrawer extends ConsumerStatefulWidget {
   const SessionsDrawer({
     super.key,
@@ -29,7 +30,6 @@ class SessionsDrawer extends ConsumerStatefulWidget {
 
 class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
   final TextEditingController _searchController = TextEditingController();
-  bool _hostsExpanded = false;
   bool _hasQuery = false;
 
   @override
@@ -112,11 +112,8 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
-    final sessionsState = ref.watch(sessionsProvider);
-    final activeId = ref.watch(activeSessionIdProvider);
-    final hostsState = ref.watch(hostsProvider);
-    final isConnected = ref.watch(connectionProvider.select((c) => c.isConnected));
-    final groups = sessionsState.groupedSessions;
+    final loading = ref.watch(sessionsProvider.select((s) => s.loading));
+    final isConnected = ref.watch(connectionProvider.select((conn) => conn.isConnected));
 
     return Drawer(
       width: 300,
@@ -131,7 +128,7 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // Brand header + New Chat
+              // Brand header + refresh
               Padding(
                 padding: const EdgeInsets.fromLTRB(14, 12, 10, 10),
                 child: Row(
@@ -148,10 +145,10 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
                       IconButton(
                         tooltip: 'Refresh chats',
                         visualDensity: VisualDensity.compact,
-                        onPressed: sessionsState.loading
+                        onPressed: loading
                             ? null
                             : () => unawaited(ref.read(sessionsProvider.notifier).refresh()),
-                        icon: sessionsState.loading
+                        icon: loading
                             ? SizedBox.square(
                                 dimension: 14,
                                 child: CircularProgressIndicator(strokeWidth: 1.7, color: c.accent),
@@ -216,139 +213,16 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
               const SizedBox(height: 10),
               Divider(color: c.border, height: 1),
 
-              // Grouped sessions list
+              // Isolated, memoized grouped sessions list
               Expanded(
-                child: _buildSessionsList(context, sessionsState, groups, activeId, isConnected),
-              ),
-
-              // Bottom host switcher + settings
-              Divider(color: c.border, height: 1),
-              AnimatedSize(
-                duration: FeatherStyle.animFast,
-                curve: FeatherStyle.animCurve,
-                alignment: Alignment.bottomCenter,
-                child: _hostsExpanded
-                    ? Container(
-                        color: c.bg,
-                        constraints: const BoxConstraints(maxHeight: 190),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Flexible(
-                              child: ListView(
-                                shrinkWrap: true,
-                                padding: const EdgeInsets.symmetric(vertical: 4),
-                                children: [
-                                  for (final host in hostsState.hosts)
-                                    InkWell(
-                                      onTap: () {
-                                        unawaited(ref.read(hostsProvider.notifier).selectHost(host.id));
-                                        ref.read(engineHibernatedProvider.notifier).onActiveHostChanged(host.isLocal);
-                                        setState(() => _hostsExpanded = false);
-                                      },
-                                      child: Padding(
-                                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                                        child: Row(
-                                          children: [
-                                            Icon(
-                                              host.id == hostsState.activeHostId
-                                                  ? Icons.check_circle_rounded
-                                                  : Icons.circle_outlined,
-                                              size: 15,
-                                              color: host.id == hostsState.activeHostId ? c.accent : c.inkMuted,
-                                            ),
-                                            const SizedBox(width: 9),
-                                            Expanded(
-                                              child: Text(
-                                                host.name,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(
-                                                  fontSize: 13,
-                                                  fontWeight: host.id == hostsState.activeHostId
-                                                      ? FontWeight.w600
-                                                      : FontWeight.w400,
-                                                  color: c.ink,
-                                                ),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ),
-                            Divider(color: c.border, height: 1),
-                            InkWell(
-                              onTap: () {
-                                Navigator.of(context).pop();
-                                unawaited(widget.onAddHost());
-                              },
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-                                child: Row(
-                                  children: [
-                                    Icon(Icons.add_rounded, size: 16, color: c.accent),
-                                    const SizedBox(width: 8),
-                                    Text(
-                                      'Add Host',
-                                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: c.accent),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                            Divider(color: c.border, height: 1),
-                          ],
-                        ),
-                      )
-                    : const SizedBox.shrink(),
-              ),
-              InkWell(
-                onTap: () => setState(() => _hostsExpanded = !_hostsExpanded),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-                  child: Row(
-                    children: [
-                      Icon(
-                        hostsState.activeHost.isLocal
-                            ? Icons.smartphone_rounded
-                            : hostsState.activeHost.kind == HostKind.sshTunnel
-                            ? Icons.terminal_rounded
-                            : Icons.lan_outlined,
-                        size: 18,
-                        color: isConnected ? c.success : c.inkSecondary,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              hostsState.activeHost.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500, color: c.ink),
-                            ),
-                            Text(
-                              hostsState.activeHost.subtitle,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: FeatherStyle.mono(fontSize: 11, height: 1.2, color: c.inkMuted),
-                            ),
-                          ],
-                        ),
-                      ),
-                      AnimatedRotation(
-                        turns: _hostsExpanded ? 0.5 : 0.0,
-                        duration: FeatherStyle.animFast,
-                        child: Icon(Icons.keyboard_arrow_up_rounded, size: 18, color: c.inkMuted),
-                      ),
-                    ],
-                  ),
+                child: _DrawerSessionsList(
+                  onShowSessionActions: _showSessionActions,
                 ),
               ),
+
+              // Isolated bottom host switcher (toggling never rebuilds session rows)
+              Divider(color: c.border, height: 1),
+              _DrawerHostSwitcher(onAddHost: widget.onAddHost),
               Divider(color: c.border, height: 1),
               InkWell(
                 onTap: () {
@@ -378,17 +252,47 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
       ),
     );
   }
+}
 
-  Widget _buildSessionsList(
-    BuildContext context,
-    SessionsState state,
-    Map<String, List<SessionSummary>> groups,
-    String? activeId,
-    bool connected,
-  ) {
+typedef _FlatDrawerItem = ({bool isHeader, String? header, SessionSummary? session});
+
+class _DrawerSessionsList extends ConsumerStatefulWidget {
+  const _DrawerSessionsList({required this.onShowSessionActions});
+
+  final Future<void> Function(SessionSummary session) onShowSessionActions;
+
+  @override
+  ConsumerState<_DrawerSessionsList> createState() => _DrawerSessionsListState();
+}
+
+class _DrawerSessionsListState extends ConsumerState<_DrawerSessionsList> {
+  Map<String, List<SessionSummary>>? _cachedGroups;
+  List<_FlatDrawerItem> _cachedFlatItems = const [];
+
+  List<_FlatDrawerItem> _flattenGroups(Map<String, List<SessionSummary>> groups) {
+    if (identical(_cachedGroups, groups)) {
+      return _cachedFlatItems;
+    }
+    _cachedGroups = groups;
+    return _cachedFlatItems = List<_FlatDrawerItem>.unmodifiable([
+      for (final entry in groups.entries) ...[
+        (isHeader: true, header: entry.key, session: null),
+        for (final session in entry.value) (isHeader: false, header: null, session: session),
+      ],
+    ]);
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final c = context.featherColors;
+    final sessionsState = ref.watch(sessionsProvider);
+    final activeId = ref.watch(activeSessionIdProvider);
+    final isConnected = ref.watch(connectionProvider.select((conn) => conn.isConnected));
+    ref.watch(draftsProvider);
+    final draftsNotifier = ref.read(draftsProvider.notifier);
+    final groups = sessionsState.groupedSessions;
 
-    if (!connected && state.sessions.isEmpty) {
+    if (!isConnected && sessionsState.sessions.isEmpty) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(20),
@@ -406,7 +310,7 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
         child: Padding(
           padding: const EdgeInsets.all(20),
           child: Text(
-            state.searchQuery.trim().isNotEmpty ? 'No matching chats.' : 'No chats yet.',
+            sessionsState.searchQuery.trim().isNotEmpty ? 'No matching chats.' : 'No chats yet.',
             textAlign: TextAlign.center,
             style: TextStyle(fontSize: 13, color: c.inkMuted),
           ),
@@ -414,40 +318,189 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
       );
     }
 
-    final flatItems = <(bool isHeader, String? header, SessionSummary? session)>[
-      for (final entry in groups.entries) ...[
-        (true, entry.key, null),
-        for (final session in entry.value) (false, null, session),
-      ],
-    ];
+    final flatItems = _flattenGroups(groups);
 
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(8, 8, 8, 12),
       addAutomaticKeepAlives: false,
       itemCount: flatItems.length,
       itemBuilder: (context, index) {
-        final (isHeader, header, session) = flatItems[index];
-        if (isHeader) {
+        final entry = flatItems[index];
+        if (entry.isHeader) {
           return Padding(
             padding: const EdgeInsets.fromLTRB(8, 10, 8, 4),
             child: Text(
-              header!,
+              entry.header!,
               style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: c.inkMuted),
             ),
           );
         }
-        final item = session!;
+        final item = entry.session!;
         return _SessionRow(
-          key: ValueKey(item.sessionId),
+          key: ValueKey<String>(item.sessionId),
           session: item,
           active: item.sessionId == activeId,
+          hasDraft: draftsNotifier.hasDraft(item.sessionId),
           onTap: () {
             ref.read(activeSessionIdProvider.notifier).select(item.sessionId);
             Navigator.of(context).pop();
           },
-          onMore: () => unawaited(_showSessionActions(item)),
+          onMore: () => unawaited(widget.onShowSessionActions(item)),
         );
       },
+    );
+  }
+}
+
+class _DrawerHostSwitcher extends ConsumerStatefulWidget {
+  const _DrawerHostSwitcher({required this.onAddHost});
+
+  final Future<void> Function() onAddHost;
+
+  @override
+  ConsumerState<_DrawerHostSwitcher> createState() => _DrawerHostSwitcherState();
+}
+
+class _DrawerHostSwitcherState extends ConsumerState<_DrawerHostSwitcher> {
+  bool _hostsExpanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    final hostsState = ref.watch(hostsProvider);
+    final isConnected = ref.watch(connectionProvider.select((conn) => conn.isConnected));
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        AnimatedSize(
+          duration: FeatherStyle.animFast,
+          curve: FeatherStyle.animCurve,
+          alignment: Alignment.bottomCenter,
+          child: _hostsExpanded
+              ? Container(
+                  color: c.bg,
+                  constraints: const BoxConstraints(maxHeight: 190),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: ListView(
+                          shrinkWrap: true,
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          children: [
+                            for (final host in hostsState.hosts)
+                              InkWell(
+                                onTap: () {
+                                  unawaited(ref.read(hostsProvider.notifier).selectHost(host.id));
+                                  ref.read(engineHibernatedProvider.notifier).onActiveHostChanged(host.isLocal);
+                                  setState(() => _hostsExpanded = false);
+                                },
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        host.id == hostsState.activeHostId
+                                            ? Icons.check_circle_rounded
+                                            : Icons.circle_outlined,
+                                        size: 15,
+                                        color: host.id == hostsState.activeHostId ? c.accent : c.inkMuted,
+                                      ),
+                                      const SizedBox(width: 9),
+                                      Expanded(
+                                        child: Text(
+                                          host.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: host.id == hostsState.activeHostId
+                                                ? FontWeight.w600
+                                                : FontWeight.w400,
+                                            color: c.ink,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      Divider(color: c.border, height: 1),
+                      InkWell(
+                        onTap: () {
+                          Navigator.of(context).pop();
+                          unawaited(widget.onAddHost());
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                          child: Row(
+                            children: [
+                              Icon(Icons.add_rounded, size: 16, color: c.accent),
+                              const SizedBox(width: 8),
+                              Text(
+                                'Add Host',
+                                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: c.accent),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      Divider(color: c.border, height: 1),
+                    ],
+                  ),
+                )
+              : const SizedBox.shrink(),
+        ),
+        InkWell(
+          onTap: () => setState(() => _hostsExpanded = !_hostsExpanded),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            child: Row(
+              children: [
+                Icon(
+                  hostsState.activeHost.isLocal
+                      ? Icons.smartphone_rounded
+                      : hostsState.activeHost.kind == HostKind.sshTunnel
+                      ? Icons.terminal_rounded
+                      : Icons.lan_outlined,
+                  size: 18,
+                  color: isConnected ? c.success : c.inkSecondary,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        hostsState.activeHost.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500, color: c.ink),
+                      ),
+                      Text(
+                        hostsState.activeHost.subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: FeatherStyle.mono(fontSize: 11, height: 1.2, color: c.inkMuted),
+                      ),
+                    ],
+                  ),
+                ),
+                AnimatedRotation(
+                  turns: _hostsExpanded ? 0.5 : 0.0,
+                  duration: FeatherStyle.animFast,
+                  child: Icon(Icons.keyboard_arrow_up_rounded, size: 18, color: c.inkMuted),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -457,12 +510,14 @@ class _SessionRow extends StatelessWidget {
     super.key,
     required this.session,
     required this.active,
+    required this.hasDraft,
     required this.onTap,
     required this.onMore,
   });
 
   final SessionSummary session;
   final bool active;
+  final bool hasDraft;
   final VoidCallback onTap;
   final VoidCallback onMore;
 
@@ -505,6 +560,26 @@ class _SessionRow extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (hasDraft) ...[
+                  const SizedBox(width: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
+                    decoration: BoxDecoration(
+                      color: c.accentSoft,
+                      borderRadius: BorderRadius.circular(5),
+                      border: Border.all(color: c.accent.withValues(alpha: 0.35), width: 1),
+                    ),
+                    child: Text(
+                      'Draft',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w600,
+                        color: c.accent,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(width: 2),
                 InkWell(
                   onTap: onMore,
                   borderRadius: BorderRadius.circular(6),

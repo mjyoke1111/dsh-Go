@@ -6,11 +6,11 @@
 
 <p align="center">
   <b>Inspired by DeepSeek Harness</b><br>
-  A 13.61 MB ultra-lightweight Android mobile client for DeepSeek Harness — with an official DeepSeek / DSH Desktop UI, on-demand SHA-256 verified local Linux / Node.js / DSH runtime, and built-in SSH Tunnel &amp; Direct HTTP remote hosts.
+  A 12.49 MB ultra-lightweight Android mobile client for DeepSeek Harness — with an official DeepSeek / DSH Desktop UI, multi-connection SHA-256 verified local Linux / Node.js / DSH runtime, and Keystore-encrypted TOFU-pinned SSH Tunnel &amp; Direct HTTP remote hosts.
 </p>
 
 <p align="center">
-  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="APK 13.61 MB (-93.9%)" src="https://img.shields.io/badge/APK-13.61%20MB%20(-93.9%25)-415FF2?style=flat-square&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="APK 12.49 MB (-94.4%)" src="https://img.shields.io/badge/APK-12.49%20MB%20(-94.4%25)-415FF2?style=flat-square&labelColor=1F2937"></a>
   <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="Android 8+ arm64" src="https://img.shields.io/badge/Android-8%2B%20arm64-0F766E?style=flat-square&logo=android&logoColor=white&labelColor=1F2937"></a>
   <a href="feather/android/app/src/main/AndroidManifest.xml"><img alt="6 Minimal Permissions" src="https://img.shields.io/badge/Permissions-6%20Minimal-15803D?style=flat-square&labelColor=1F2937"></a>
   <a href="LICENSE"><img alt="License AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-0F766E?style=flat-square&labelColor=1F2937"></a>
@@ -25,37 +25,36 @@
 
 | Aspect | Upstream Baseline (`app/`) | DSH Feather v2 (`feather/`) |
 | --- | --- | --- |
-| Release APK Size | `222.71 MB` | **`13.61 MB` (-93.9%)** |
+| Release APK Size | `222.71 MB` | **`12.49 MB` (-94.4% vs upstream, -1.12 MB vs v2.2.0)** |
 | Android Permissions | Accessibility, overlay, speech, camera, storage, etc. | **Exactly 6 minimal permissions (Play-Protect-clean)** |
 | Local Linux / Node / DSH Runtime | Bundled inside APK | **On-demand `runtime-arm64-v8a-r15` (resumable HTTP Range + SHA-256 verified)** |
 | Signing & Upgrades | Ephemeral dev signing | **Persistent release keystore (seamless in-place upgrades)** |
 | Interface | Glass/blur + companion mascot + voice | **Official DeepSeek / DSH Desktop minimal flat UI** |
 
-- **13.61 MB APK & On-Demand SHA-256 Verified Local Runtime**:
-  - The APK bundles only 5 tiny native helper binaries (~`0.25 MB` total for PRoot / Tawcroot) — stripping the bundled 148 MB rootfs, ONNX speech models, OCR, WebRTC, and companion mascot packs.
+- **12.49 MB APK (`-94.4%`) & On-Demand SHA-256 Verified Local Runtime**:
+  - The APK bundles only 5 tiny native helper binaries (~`0.25 MB` compressed for PRoot / Tawcroot) — stripping the bundled 148 MB rootfs, unused `libsqlite3.so`, ONNX speech models, OCR, WebRTC, and companion mascot packs, with Dart `--obfuscate --split-debug-info` and R8 shrinking enabled.
   - When you want on-device agent execution, tap once to download the pinned **`runtime-arm64-v8a-r15`** bundle (Ubuntu 24.04 + Node.js 24.22.1 + DSH CLI) with **resumable HTTP `Range` downloads** and strict **manifest + rootfs SHA-256 verification**. If you only connect to remote servers, you never need to download the local runtime.
 - **Play-Protect-Clean 6-Permission Audit**:
   - Zero accessibility service, zero screen overlay, zero phone-control automation, zero camera, microphone, location, or external storage permissions — with explicit `tools:node="remove"` rules blocking transitive plugin permission merges.
   - The merged manifest requests strictly **6 permissions**: `INTERNET`, `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS`, and `WAKE_LOCK`.
 - **Official DeepSeek / DSH Desktop Daily-Driver UI**:
   - **Calm, flat, zero-clutter workspace**: Matte Pure Paper light (`#FFFFFF` / `#F7F8FA`) and DeepSeek Charcoal dark (`#13151A` / `#1A1D24`) themes, razor-sharp 1px hairlines, zero blur/glow/shadow, and instant cold launch directly into chat.
-  - **Daily-driver controls**: One-tap **`DeepThink`** toggle pill right beside the model picker, live collapsible **`Tasks`** checklist strip, floating scroll-to-bottom `↓` pill, top-bar compact menu (`/compact` context compaction, copy full chat as Markdown, last-turn token usage summary), long-press copy on user bubbles, and one-tap **Retry** on failed prompts.
+  - **Daily-driver controls**: One-tap **`DeepThink`** toggle pill, **0ms optimistic message echo**, **per-session persistent drafts**, **`/` slash-command autocomplete palette**, **in-chat search & jump**, **Regenerate / Edit & Resend / Branch**, live **TTFT · tok/s telemetry pill**, collapsible **`Tasks`** strip, floating `↓` scroll-to-bottom button, and togglable subtle haptics.
   - **Complete agent workflow**: Model & reasoning effort picker, collapsible streaming thinking blocks, monospace tool call cards, command approval & question banners, image/file attachments, and paginated chat history.
 - **SSH Tunnel & Direct HTTP Remote Hosts**:
   - Connect straight to any remote `dsh web` instance via **Direct HTTP / WS** or built-in **`dartssh2` SSH Tunnel** (password or PEM private key import).
   - Built-in live **Test Connection** button inside the host editor verifies reachability, latency, and launch token auth before saving.
-- **Hyper-Speed Core & Low-RAM Efficiency (`v2.2.0`)**:
-  - **Incremental Streaming Markdown & Bounded LRU Syntax Cache**: Splits long replies at safe `gpt_markdown` segment boundaries into `RepaintBoundary`-isolated cached blocks so only the live tail re-parses and repaints; 96-entry LRU syntax cache + deferred lexing for unclosed streaming code fences eliminates frame drops.
-  - **Surgical Riverpod `.select(...)` Isolation & Zero-Work Collapsed Cards**: Streaming deltas never rebuild `AppBar`, `ComposerBar`, `SessionsDrawer`, or `Tasks`; collapsed `ToolCard` and `ThinkingBlock` items perform zero pretty-JSON formatting and mount zero off-screen `SelectableText` subtrees; session drawer uses flattened `ListView.builder` over day-cached groups.
-  - **Worker-Isolate Decoding & End-to-End `TCP_NODELAY`**: Offloads HTTP/gzip/JSON decoding for session lists, model catalogs, and provider metadata to `dsh_client`'s background worker isolate, and disables TCP Nagle on both `dartssh2` and local forwarding sockets.
-  - **Multi-Core Extraction, Node 24 Compile Cache & R8 Shrinking**: Adaptive 4-thread XZ decoding, symlink-safe parent-canonical caching in `TarExtractor`, 256 KiB downloader buffers, native Node 24 `NODE_COMPILE_CACHE` for faster warm starts & wake-from-hibernate, full V8 TurboFan JIT + 4 libuv threads on `> 6 GiB` devices (with strict `256 / 384 / 512 MiB` heap caps), and R8 full optimization + resource shrinking.
+- **Hyper-Speed Core & Low-RAM Efficiency (`v2.2.0`–`v2.3.0`)**:
+  - **11× Faster Transcript Core & 0ms Session Switching**: Measured `ChatTranscript5000` (5,000 events / 1,800 tools) dropped from `288.24 ms` → **`25.96 ms` (`11.1×` faster)** for `append_items` and `471.28 ms` → **`60.57 ms` (`7.8×` faster)** for `append_all`; in-memory LRU cache with `resumeFromSeq` cursor catch-up + frame-1 SWR cache make cold launches and session switches instantaneous.
+  - **Settled/Live Dual-Sliver Isolation & O(1) Markdown Fast-Path**: `CustomScrollView` separates settled items (`SliverList` + `findChildIndexCallback`) from the live streaming tail so 32ms token deltas trigger **zero** settled-row rebuilds; `FeatherMarkdownSplitter` fast-paths plain inline deltas in O(1), syntax grammars load lazily on first use, and `SelectionArea` is deferred until settled.
+  - **Segmented Parallel Download, Pipelined Multi-Core Extraction & Hardened Security**: 4–6 worker HTTP `Range` dynamic-chunk runtime downloads with pipelined SHA-256 verification, work-stealing XZ decoding + 4-thread `O_NOFOLLOW` tar writer pool, **Android Keystore AES-256-GCM** credential encryption, **SSH TOFU host-key pinning**, AEAD cipher reuse, and keepalive-timeout + `NetworkCallback` auto-reconnect.
   - Automatic local engine hibernation after 3 minutes idle in the background or 15 seconds after switching to a remote host, turn-scoped `PARTIAL_WAKE_LOCK`, and on-demand SemVer **Check for Updates** in Settings.
 
 ## Download & Install
 
 Requirements: **Android 8.0 (API 26) or later**, 64-bit **`arm64-v8a`** device.
 
-1. Download the latest stable release (e.g., `v2.2.0`) `dsh-feather-v<version>-android-arm64.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases).
+1. Download the latest stable release (e.g., `v2.3.0`) `dsh-feather-v<version>-android-arm64.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases).
 2. Package ID is `io.github.mjyoke1111.dsh_feather` (app label `DSH Feather`), signed with a persistent release keystore for seamless upgrades and clean side-by-side coexistence alongside official DSH Go.
 3. Launch and choose your workflow:
    - **Remote first**: Tap the host pill or **Connect Remote / SSH Host**, enter your Direct HTTP launch URL or SSH tunnel credentials, click **Test Connection**, and save.
@@ -83,11 +82,12 @@ cd dsh-Go
 bash tooling/setup-toolchain.sh
 source tooling/env.sh
 
-# 2. Build the 5 small PRoot / Tawcroot native helpers (~0.25 MB into runtime/out*/jniLibs)
+# 2. Build the 5 small PRoot / Tawcroot arm64 native helpers (~0.25 MB into runtime/out*/jniLibs)
 bash runtime/build-runtime.sh arm64-v8a
+python3 -I runtime/tawcroot/build.py
 
-# 3. Analyze, run Flutter + Kotlin tests, build R8 + split-debug-info release APK & run 6-permission audit
-bash tooling/build-feather.sh --out dist/
+# 3. Verify Dart/Kotlin contracts, run parallel Flutter + Kotlin tests, build obfuscated R8 APK & run strict 6-permission/size audit
+bash tooling/build-feather.sh --strict --out dist/
 ```
 
 Release artifacts are written to `dist/dsh-feather-v<version>-android-arm64.apk` (and `feather/build/app/outputs/flutter-apk/app-release.apk`). See [feather/README.md](feather/README.md) for architecture and performance engineering notes.

@@ -1,7 +1,13 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-const String kFeatherAppVersion = '2.2.0';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'shared_prefs_provider.dart';
+
+const String kFeatherAppVersion = '2.3.0';
 const String kFeatherReleasesApiUrl =
     'https://api.github.com/repos/mjyoke1111/dsh-Go/releases?per_page=10';
 const String kFeatherReleasesWebUrl =
@@ -33,7 +39,361 @@ class FeatherUpdateInfo {
   final String releaseUrl;
   final String? apkDownloadUrl;
   final int? apkSizeBytes;
+
+  Map<String, Object?> toJson() => {
+    'currentVersion': currentVersion,
+    'latestTag': latestTag,
+    'latestVersion': latestVersion,
+    'updateAvailable': updateAvailable,
+    'releaseUrl': releaseUrl,
+    if (apkDownloadUrl != null) 'apkDownloadUrl': apkDownloadUrl,
+    if (apkSizeBytes != null) 'apkSizeBytes': apkSizeBytes,
+  };
+
+  static FeatherUpdateInfo? fromJson(
+    Object? raw, {
+    String currentVersion = kFeatherAppVersion,
+  }) {
+    if (raw is! Map) return null;
+    final latestTag = raw['latestTag'];
+    final latestVersion = raw['latestVersion'];
+    final releaseUrl = raw['releaseUrl'];
+    if (latestTag is! String ||
+        latestTag.isEmpty ||
+        latestVersion is! String ||
+        latestVersion.isEmpty ||
+        releaseUrl is! String ||
+        releaseUrl.isEmpty) {
+      return null;
+    }
+    final apkUrl = raw['apkDownloadUrl'];
+    final apkSize = raw['apkSizeBytes'];
+    return FeatherUpdateInfo(
+      currentVersion: currentVersion,
+      latestTag: latestTag,
+      latestVersion: latestVersion,
+      updateAvailable: compareSemver(latestVersion, currentVersion) > 0,
+      releaseUrl: releaseUrl,
+      apkDownloadUrl: apkUrl is String && apkUrl.isNotEmpty ? apkUrl : null,
+      apkSizeBytes: apkSize is num && apkSize >= 0 ? apkSize.toInt() : null,
+    );
+  }
 }
+
+/// Reactive state exposed by [updateCheckerProvider].
+class UpdateCheckerState {
+  const UpdateCheckerState({
+    this.checking = false,
+    this.info,
+    this.error,
+    this.checkedAt,
+  });
+
+  final bool checking;
+  final FeatherUpdateInfo? info;
+  final String? error;
+  final DateTime? checkedAt;
+
+  UpdateCheckerState copyWith({
+    bool? checking,
+    FeatherUpdateInfo? info,
+    bool clearInfo = false,
+    String? error,
+    bool clearError = false,
+    DateTime? checkedAt,
+    bool clearCheckedAt = false,
+  }) {
+    return UpdateCheckerState(
+      checking: checking ?? this.checking,
+      info: clearInfo ? null : (info ?? this.info),
+      error: clearError ? null : (error ?? this.error),
+      checkedAt: clearCheckedAt ? null : (checkedAt ?? this.checkedAt),
+    );
+  }
+}
+
+/// Riverpod controller caching GitHub release checks with ETag (`If-None-Match`
+/// / `304 Not Modified`), a 6-hour TTL in [SharedPreferences], `X-RateLimit-Reset`
+/// backoff, and in-flight Future coalescing.
+class UpdateCheckerController extends Notifier<UpdateCheckerState> {
+  static const String cachePrefsKey = 'feather.update_cache.v1';
+  static const Duration cacheTtl = Duration(hours: 6);
+  static const Duration requestTimeout = Duration(seconds: 10);
+
+  Future<void>? _inFlight;
+
+  @override
+  UpdateCheckerState build() {
+    final cached = _readCache();
+    return UpdateCheckerState(
+      info: cached.info,
+      checkedAt: cached.checkedAt,
+    );
+  }
+
+  /// Checks GitHub Releases for a newer Feather version.
+  ///
+  /// Concurrent calls share the same in-flight Future. Unless [force] is `true`,
+  /// cached results younger than 6 hours are returned without network I/O and
+  /// active GitHub rate-limit cooldowns are respected.
+  Future<void> check({bool force = false}) {
+    final existing = _inFlight;
+    if (existing != null) return existing;
+
+    final future = _runCheck(force: force);
+    _inFlight = future;
+    return future.whenComplete(() {
+      if (identical(_inFlight, future)) {
+        _inFlight = null;
+      }
+    });
+  }
+
+  Future<void> _runCheck({required bool force}) async {
+    final now = DateTime.now();
+    final cached = _readCache();
+
+    if (!force &&
+        cached.rateLimitResetAt != null &&
+        now.isBefore(cached.rateLimitResetAt!)) {
+      final remainingMins = cached.rateLimitResetAt!.difference(now).inMinutes.clamp(1, 120);
+      state = state.copyWith(
+        checking: false,
+        info: cached.info,
+        checkedAt: cached.checkedAt,
+        error: cached.info != null
+            ? null
+            : 'GitHub API rate limit resets in ~$remainingMins min.',
+        clearError: cached.info != null,
+      );
+      return;
+    }
+
+    if (!force &&
+        cached.info != null &&
+        cached.checkedAt != null &&
+        now.difference(cached.checkedAt!) < cacheTtl) {
+      state = UpdateCheckerState(
+        checking: false,
+        info: cached.info,
+        checkedAt: cached.checkedAt,
+      );
+      return;
+    }
+
+    state = state.copyWith(checking: true, clearError: true);
+
+    final client = HttpClient()
+      ..connectionTimeout = requestTimeout
+      ..autoUncompress = true;
+    final stopwatch = Stopwatch()..start();
+
+    Duration remaining() {
+      final left = requestTimeout - stopwatch.elapsed;
+      return left.isNegative ? Duration.zero : left;
+    }
+
+    try {
+      final uri = Uri.parse(kFeatherReleasesApiUrl);
+      final request = await client.getUrl(uri).timeout(remaining());
+      request.headers.set(HttpHeaders.userAgentHeader, 'DSH-Feather/$kFeatherAppVersion');
+      request.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
+      if (cached.etag != null && cached.etag!.isNotEmpty && cached.info != null) {
+        request.headers.set(HttpHeaders.ifNoneMatchHeader, cached.etag!);
+      }
+
+      final response = await request.close().timeout(remaining());
+      final responseEtag = response.headers.value(HttpHeaders.etagHeader)?.trim();
+      final checkedNow = DateTime.now();
+
+      if (response.statusCode == HttpStatus.notModified && cached.info != null) {
+        await response.drain<void>().timeout(remaining());
+        if (!ref.mounted) return;
+        await _writeCache(
+          info: cached.info!,
+          etag: (responseEtag != null && responseEtag.isNotEmpty) ? responseEtag : cached.etag,
+          checkedAt: checkedNow,
+        );
+        if (!ref.mounted) return;
+        state = UpdateCheckerState(
+          checking: false,
+          info: cached.info,
+          checkedAt: checkedNow,
+        );
+        return;
+      }
+
+      final body = await response
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .join()
+          .timeout(remaining());
+      if (!ref.mounted) return;
+
+      if (response.statusCode == HttpStatus.forbidden || response.statusCode == HttpStatus.tooManyRequests) {
+        final resetHeader = response.headers.value('x-ratelimit-reset')?.trim();
+        final resetEpochSec = resetHeader != null ? int.tryParse(resetHeader) : null;
+        final resetAt = resetEpochSec != null && resetEpochSec > 0
+            ? DateTime.fromMillisecondsSinceEpoch(resetEpochSec * 1000, isUtc: true).toLocal()
+            : checkedNow.add(const Duration(minutes: 15));
+        await _writeRateLimitReset(cached, resetAt);
+        if (!ref.mounted) return;
+        final waitMins = resetAt.difference(checkedNow).inMinutes.clamp(1, 120);
+        state = state.copyWith(
+          checking: false,
+          error: 'GitHub API rate limit exceeded. Try again in ~$waitMins min.',
+        );
+        return;
+      }
+
+      if (response.statusCode != HttpStatus.ok) {
+        state = state.copyWith(
+          checking: false,
+          error: 'GitHub releases check failed (HTTP ${response.statusCode})',
+        );
+        return;
+      }
+
+      final decoded = jsonDecode(body);
+      if (decoded is! List) {
+        state = state.copyWith(
+          checking: false,
+          error: 'Unexpected GitHub releases response format.',
+        );
+        return;
+      }
+
+      final latest = parseLatestFeatherRelease(
+        decoded.cast<Object?>(),
+        currentVersion: kFeatherAppVersion,
+      );
+      if (latest == null) {
+        state = state.copyWith(
+          checking: false,
+          error: 'No DSH Feather releases found.',
+        );
+        return;
+      }
+
+      await _writeCache(
+        info: latest,
+        etag: responseEtag,
+        checkedAt: checkedNow,
+      );
+      if (!ref.mounted) return;
+      state = UpdateCheckerState(
+        checking: false,
+        info: latest,
+        checkedAt: checkedNow,
+      );
+    } on Object catch (error) {
+      if (!ref.mounted) return;
+      state = state.copyWith(
+        checking: false,
+        error: _formatUpdateError(error),
+      );
+    } finally {
+      stopwatch.stop();
+      client.close(force: true);
+    }
+  }
+
+  SharedPreferences? _tryReadPrefs() {
+    try {
+      return ref.read(sharedPreferencesProvider);
+    } on Object {
+      return null;
+    }
+  }
+
+  ({
+    FeatherUpdateInfo? info,
+    String? etag,
+    DateTime? checkedAt,
+    DateTime? rateLimitResetAt,
+  }) _readCache() {
+    final prefs = _tryReadPrefs();
+    final raw = prefs?.getString(cachePrefsKey);
+    if (raw == null || raw.isEmpty) {
+      return (info: null, etag: null, checkedAt: null, rateLimitResetAt: null);
+    }
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) {
+        return (info: null, etag: null, checkedAt: null, rateLimitResetAt: null);
+      }
+      final info = FeatherUpdateInfo.fromJson(decoded['info'], currentVersion: kFeatherAppVersion);
+      final etag = decoded['etag'] is String ? decoded['etag'] as String : null;
+      final checkedAtMs = decoded['checkedAtMs'];
+      final rateLimitResetMs = decoded['rateLimitResetMs'];
+      return (
+        info: info,
+        etag: etag,
+        checkedAt: checkedAtMs is num ? DateTime.fromMillisecondsSinceEpoch(checkedAtMs.toInt()) : null,
+        rateLimitResetAt: rateLimitResetMs is num
+            ? DateTime.fromMillisecondsSinceEpoch(rateLimitResetMs.toInt())
+            : null,
+      );
+    } on Object {
+      return (info: null, etag: null, checkedAt: null, rateLimitResetAt: null);
+    }
+  }
+
+  Future<void> _writeCache({
+    required FeatherUpdateInfo info,
+    String? etag,
+    required DateTime checkedAt,
+  }) async {
+    final prefs = _tryReadPrefs();
+    if (prefs == null) return;
+    final payload = <String, Object?>{
+      'v': 1,
+      'checkedAtMs': checkedAt.millisecondsSinceEpoch,
+      if (etag != null && etag.isNotEmpty) 'etag': etag,
+      'info': info.toJson(),
+    };
+    try {
+      await prefs.setString(cachePrefsKey, jsonEncode(payload));
+    } on Object {
+      // Best-effort cache write.
+    }
+  }
+
+  Future<void> _writeRateLimitReset(
+    ({
+      FeatherUpdateInfo? info,
+      String? etag,
+      DateTime? checkedAt,
+      DateTime? rateLimitResetAt,
+    }) existing,
+    DateTime resetAt,
+  ) async {
+    final prefs = _tryReadPrefs();
+    if (prefs == null) return;
+    final payload = <String, Object?>{
+      'v': 1,
+      'rateLimitResetMs': resetAt.millisecondsSinceEpoch,
+      if (existing.checkedAt != null) 'checkedAtMs': existing.checkedAt!.millisecondsSinceEpoch,
+      if (existing.etag != null && existing.etag!.isNotEmpty) 'etag': existing.etag,
+      if (existing.info != null) 'info': existing.info!.toJson(),
+    };
+    try {
+      await prefs.setString(cachePrefsKey, jsonEncode(payload));
+    } on Object {
+      // Best-effort cache write.
+    }
+  }
+
+  static String _formatUpdateError(Object error) {
+    if (error is HttpException) return error.message;
+    if (error is FormatException) return error.message;
+    if (error is TimeoutException) return 'Update check timed out.';
+    return error.toString();
+  }
+}
+
+final updateCheckerProvider = NotifierProvider<UpdateCheckerController, UpdateCheckerState>(
+  UpdateCheckerController.new,
+);
 
 /// Compares two semantic version strings (`major.minor.patch`, optional leading `v`,
 /// optional `-prerelease`, ignoring `+build` metadata).
@@ -76,7 +436,7 @@ int compareSemver(String a, String b) {
 }
 
 /// Parses a GitHub `/releases` JSON array and selects the highest-semver non-draft
-/// DSH Feather v2+ release (clean SemVer 2.0.0 tags like `v2.1.0` or `v2.2.0-rc.1`,
+/// DSH Feather v2+ release (clean SemVer 2.0.0 tags like `v2.1.0` or `v2.3.0-rc.1`,
 /// plus legacy `v2.0.0-feather.<sha>` tags).
 ///
 /// By default, prereleases are excluded unless [includePrereleases] is `true`
@@ -187,6 +547,12 @@ Future<FeatherUpdateInfo> checkForFeatherUpdates({
     client.close(force: true);
   }
 }
+
+/// Singular alias for [checkForFeatherUpdates].
+Future<FeatherUpdateInfo> checkForFeatherUpdate({
+  String currentVersion = kFeatherAppVersion,
+  Duration timeout = const Duration(seconds: 10),
+}) => checkForFeatherUpdates(currentVersion: currentVersion, timeout: timeout);
 
 ({List<int> core, List<String> prerelease}) _parseSemver(String raw) {
   var value = raw.trim();

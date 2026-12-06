@@ -66,6 +66,11 @@ class EngineHibernateScheduler {
       case AppLifecycleState.detached:
         _isForeground = false;
       case AppLifecycleState.inactive:
+        // Returning from background passes through `inactive` ~100-200ms before
+        // `resumed`: pre-warm a hibernated local engine immediately so wake feels instant.
+        if (!_isForeground && _hibernated && _isLocalHost) {
+          _triggerWake();
+        }
         return;
     }
     _evaluate();
@@ -106,6 +111,9 @@ class EngineHibernateScheduler {
       if (!_disposed) {
         _setHibernated(false);
       }
+    } on Object {
+      // Keep `_hibernated = true` when wake fails so a subsequent foreground
+      // resume or explicit tap can retry cleanly.
     } finally {
       _waking = false;
     }
@@ -116,6 +124,10 @@ class EngineHibernateScheduler {
     _cancelTimer();
   }
 
+  void _triggerWake() {
+    unawaited(wakeIfHibernated().catchError((Object _) {}));
+  }
+
   void _evaluate() {
     if (_disposed) return;
 
@@ -123,7 +135,7 @@ class EngineHibernateScheduler {
     if (_isForeground && _isLocalHost) {
       _cancelTimer();
       if (_hibernated) {
-        unawaited(wakeIfHibernated());
+        _triggerWake();
       }
       return;
     }
@@ -154,15 +166,25 @@ class EngineHibernateScheduler {
     if (_isForeground && _isLocalHost) return;
 
     _stopping = true;
+    var stopFailed = false;
     try {
       await _doStop();
       if (_disposed) return;
       _setHibernated(true);
+    } on Object {
+      stopFailed = true;
     } finally {
       _stopping = false;
     }
 
-    if (!_disposed && _hibernated && _isForeground && _isLocalHost) {
+    if (_disposed) return;
+    if (stopFailed) {
+      // Re-arm the idle timer if stopping the engine failed transiently.
+      _evaluate();
+      return;
+    }
+
+    if (_hibernated && _isForeground && _isLocalHost) {
       await wakeIfHibernated();
     }
   }
@@ -218,8 +240,18 @@ class EngineHibernateController extends Notifier<bool> {
     }
 
     _scheduler = EngineHibernateScheduler(
-      stopEngine: () => ref.read(runtimeStatusProvider.notifier).stop(),
-      startEngine: () => ref.read(runtimeStatusProvider.notifier).start(),
+      stopEngine: () async {
+        final ok = await ref.read(runtimeStatusProvider.notifier).stop();
+        if (!ok) {
+          throw StateError('Failed to stop local engine for hibernation.');
+        }
+      },
+      startEngine: () async {
+        final ok = await ref.read(runtimeStatusProvider.notifier).start();
+        if (!ok) {
+          throw StateError('Failed to wake hibernated local engine.');
+        }
+      },
       isEngineRunning: () => ref.mounted && ref.read(runtimeStatusProvider).isRunning,
       backgroundTimeout: backgroundTimeout,
       remoteTimeout: remoteTimeout,

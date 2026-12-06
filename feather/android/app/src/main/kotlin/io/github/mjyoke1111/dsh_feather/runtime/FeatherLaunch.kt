@@ -68,6 +68,34 @@ object FeatherLaunch {
 
     class TawcrootUnsupported(reason: String) : IllegalArgumentException("tawcroot unsupported ($reason)")
 
+    private data class DirectPreparedKey(
+        val runtimeVersion: String,
+        val rootPath: String,
+        val nativeLibraryDir: String,
+        val abi: String,
+        val hostShell: String,
+        val guestPath: String,
+        val prootArgv: List<String>,
+        val prootHostEnv: List<Pair<String, String?>>,
+    )
+
+    private data class DirectPreparedCache(
+        val key: DirectPreparedKey,
+        val mounts: List<Mount>,
+        val bin: String,
+        val loader: String,
+        val libraries: String,
+        val node: String,
+        val preload: String,
+    )
+
+    @Volatile
+    private var cachedDirect: DirectPreparedCache? = null
+
+    fun clearPreparedDirectCache() {
+        cachedDirect = null
+    }
+
     fun pickPort(): Int {
         for (candidate in DEFAULT_PORT..DEFAULT_PORT + 20) {
             try {
@@ -194,7 +222,21 @@ object FeatherLaunch {
             return argv to hostEnv
         }
 
-        val preferred = selectMethod(canonicalRoot, manifest.abi, nativeLibraryDir, apiLevel, directFailed, tawcFailed)
+        val cached = cachedDirect
+        val warmDirectHit = !directFailed &&
+            cached != null &&
+            cached.key.runtimeVersion == manifest.runtimeVersion &&
+            cached.key.rootPath == rootPath &&
+            cached.key.nativeLibraryDir == nativeLibraryDir &&
+            cached.key.abi == manifest.abi &&
+            hasGeneratedConfig(canonicalRoot) &&
+            directCompatibilityReason(canonicalRoot) == null
+
+        val preferred = if (warmDirectHit) {
+            LaunchMethod.DIRECT
+        } else {
+            selectMethod(canonicalRoot, manifest.abi, nativeLibraryDir, apiLevel, directFailed, tawcFailed)
+        }
 
         if (preferred == LaunchMethod.DIRECT) {
             if (tawcrootLinksPending(canonicalRoot)) {
@@ -202,8 +244,18 @@ object FeatherLaunch {
             }
             val (directProotArgv, directHostEnv) = buildArgvAndHostEnv(forDirect = true)
             try {
-                return prepareDirect(canonicalRoot, manifest.abi, directProotArgv, directHostEnv, port)
+                return prepareDirect(
+                    rootfs = canonicalRoot,
+                    abi = manifest.abi,
+                    argv = directProotArgv,
+                    hostEnv = directHostEnv,
+                    port = port,
+                    runtimeVersion = manifest.runtimeVersion,
+                    nativeLibraryDir = nativeLibraryDir,
+                    skipAvailabilityCheck = true,
+                )
             } catch (e: Exception) {
+                cachedDirect = null
                 onLog("[feather] direct launch preparation failed (${e.message}); falling back")
             }
         }
@@ -349,7 +401,7 @@ object FeatherLaunch {
         return found.values.sortedByDescending { it.guest.length }
     }
 
-    private fun webArguments(command: String): List<String> {
+    internal fun webArguments(command: String): List<String> {
         val prefix = "echo \$\$ > /tmp/dsh-web.pid; exec /usr/local/bin/dsh "
         require(command.startsWith(prefix)) { "direct engine: unsupported launch template" }
         val text = command.removePrefix(prefix)
@@ -397,16 +449,17 @@ object FeatherLaunch {
         )
     }
 
-    private fun prepareDirect(
+    internal fun prepareDirect(
         rootfs: File,
         abi: String,
         argv: List<String>,
         hostEnv: Map<String, String>,
         port: Int,
         hostShell: String = "/system/bin/sh",
+        runtimeVersion: String = "",
+        nativeLibraryDir: String = "",
+        skipAvailabilityCheck: Boolean = false,
     ): LaunchPlan {
-        check(directUnavailable(rootfs, abi) == null) { "direct engine: ${directUnavailable(rootfs, abi)}" }
-        check(directCompatibilityReason(rootfs) == null) { "direct engine: proot hard-link store incompatible" }
         val root = rootfs.canonicalFile
         val rootPath = root.path
         val envAt = argv.indexOf("/usr/bin/env")
@@ -427,80 +480,128 @@ object FeatherLaunch {
             if (web[at] == "--patch") web[at + 1] = rootPath + web[at + 1]
         }
 
-        val loader = File(root, loaderPath(abi)).path
-        val libraries = libraryDirectories(abi).joinToString(":") { File(root, it).path }
-        val node = File(root, "opt/node/bin/node").path
-        val preload = File(root, DIRECT_PRELOAD).path
-        val owned = File(root, DIRECT_OWNED)
-        for (relative in listOf("opt", "opt/dsh-app", DIRECT_OWNED, "$DIRECT_OWNED/bin")) {
-            val dir = File(root, relative)
-            require(!Files.isSymbolicLink(dir.toPath())) { "direct engine: generated directory is a symlink" }
-            check(dir.isDirectory || dir.mkdir()) { "direct engine: cannot create $relative" }
-        }
-        val bin = File(owned, "bin").path
         val guestPath = guest["PATH"] ?: "/usr/local/bin:/usr/bin:/bin"
         val proot = argv.take(envAt).filterNot { it.startsWith("--cwd=") }.toMutableList()
         val sameBind = samePathBind(root)
         if (!proot.contains(sameBind)) proot.addAll(listOf("-b", sameBind))
-        val mounts = parseMounts(proot, rootPath)
-
-        val guestWrapper = buildString {
-            append("#!$hostShell\nset -e\n")
-            append("unset DSH_GO_DIRECT_MAIN DSH_GO_DIRECT_ROOTFS LD_PRELOAD\n")
-            append("export DSH_GO_RUNTIME_ROOT=${quote(rootPath)}\n")
-            append("guest_path=${quote(guestPath)}\n")
-            append("if [ \"\${DSH_GO_GUEST_PATH+x}\" = x ]; then guest_path=\"\$DSH_GO_GUEST_PATH\"; fi\n")
-            for (key in listOf("LD_LIBRARY_PATH", "PROOT_LOADER", "PROOT_TMP_DIR", "PROOT_L2S_DIR")) {
-                hostEnv[key]?.let { append("export $key=${quote(it)}\n") }
-            }
-            append("exec ")
-            append(proot.joinToString(" ", transform = ::quote))
-            append(" --cwd=\"\$(pwd -P)\" /usr/bin/env -u LD_LIBRARY_PATH -u LD_PRELOAD -u PROOT_LOADER -u PROOT_TMP_DIR -u PROOT_L2S_DIR -u DSH_GO_GUEST_PATH ")
-            append("\"PATH=\$guest_path\"")
-            append(" 'SHELL=/bin/bash' 'TMPDIR=/tmp' \"\$@\"\n")
-        }
-        writeAtomic(File(bin, "guest"), guestWrapper, executable = true)
-        for (shell in listOf("sh", "bash")) {
-            writeAtomic(
-                File(bin, shell),
-                "#!$hostShell\nexec ${quote("$bin/guest")} ${quote("/bin/$shell")} \"\$@\"\n",
-                executable = true,
-            )
-        }
-        val nodeScript = "#!$hostShell\nunset DSH_GO_DIRECT_MAIN\n" +
-            "if [ -z \"\${HOME:-}\" ]; then export HOME=${quote("$rootPath/root")}; fi\n" +
-            "if [ -z \"\${TMPDIR:-}\" ]; then export TMPDIR=${quote("$rootPath/tmp")}; fi\n" +
-            "export DSH_GO_RUNTIME_ROOT=${quote(rootPath)} DSH_GO_DIRECT_ROOTFS=${quote(rootPath)}\n" +
-            "exec ${quote(loader)} --library-path ${quote(libraries)} ${quote(node)} ${quote("--import=$preload")} \"\$@\"\n"
-        writeAtomic(File(bin, "node"), nodeScript, executable = true)
-        for (name in listOf("pnpm", "pnpx")) {
-            writeAtomic(
-                File(bin, name),
-                "#!$hostShell\nexport pnpm_config_package_import_method=copy npm_config_package_import_method=copy\n" +
-                    "exec ${quote("$bin/node")} ${quote("$rootPath/usr/local/lib/node_modules/pnpm/bin/$name.mjs")} \"\$@\"\n",
-                executable = true,
-            )
-        }
-
-        val rgArch = if (abi == "x86_64") "x64" else "arm64"
-        val rg = File(root, "opt/dsh/node_modules/@vscode/ripgrep-linux-$rgArch/bin/rg")
-        require(rg.isFile) { "direct engine: packaged ripgrep missing" }
-        val dynamic = elfHasInterpreter(rg)
-        val values = linkedMapOf(
-            "rootfs" to rootPath,
-            "bin" to bin,
-            "loader" to loader,
-            "libraryPath" to libraries,
-            "node" to node,
-            "hostShell" to hostShell,
+        val prootEnvFingerprint = listOf("LD_LIBRARY_PATH", "PROOT_LOADER", "PROOT_TMP_DIR", "PROOT_L2S_DIR")
+            .map { key -> key to hostEnv[key] }
+        val cacheKey = DirectPreparedKey(
+            runtimeVersion = runtimeVersion,
+            rootPath = rootPath,
+            nativeLibraryDir = nativeLibraryDir,
+            abi = abi,
+            hostShell = hostShell,
+            guestPath = guestPath,
+            prootArgv = proot.toList(),
+            prootHostEnv = prootEnvFingerprint,
         )
-        val config = "{\"schema\":2," +
-            values.entries.joinToString(",") { jsonString(it.key) + ":" + jsonString(it.value) } +
-            ",\"mounts\":[" +
-            mounts.joinToString(",") { "{\"host\":" + jsonString(it.host) + ",\"guest\":" + jsonString(it.guest) + "}" } +
-            "],\"ripgrep\":{\"path\":" + jsonString(rg.path) + ",\"dynamic\":$dynamic}}\n"
-        writeAtomic(File(owned, "config.json"), config)
-        preservePhysicalAlias(root)
+
+        val cached = cachedDirect?.takeIf { it.key == cacheKey && hasGeneratedConfig(root) }
+        val mounts: List<Mount>
+        val bin: String
+        val loader: String
+        val libraries: String
+        val node: String
+        val preload: String
+
+        if (cached != null) {
+            if (!skipAvailabilityCheck) {
+                check(directCompatibilityReason(root) == null) { "direct engine: proot hard-link store incompatible" }
+            }
+            mounts = cached.mounts
+            bin = cached.bin
+            loader = cached.loader
+            libraries = cached.libraries
+            node = cached.node
+            preload = cached.preload
+        } else {
+            if (!skipAvailabilityCheck) {
+                val unavailable = directUnavailable(root, abi)
+                check(unavailable == null) { "direct engine: $unavailable" }
+                check(directCompatibilityReason(root) == null) { "direct engine: proot hard-link store incompatible" }
+            }
+            loader = File(root, loaderPath(abi)).path
+            libraries = libraryDirectories(abi).joinToString(":") { File(root, it).path }
+            node = File(root, "opt/node/bin/node").path
+            preload = File(root, DIRECT_PRELOAD).path
+            val owned = File(root, DIRECT_OWNED)
+            for (relative in listOf("opt", "opt/dsh-app", DIRECT_OWNED, "$DIRECT_OWNED/bin")) {
+                val dir = File(root, relative)
+                require(!Files.isSymbolicLink(dir.toPath())) { "direct engine: generated directory is a symlink" }
+                check(dir.isDirectory || dir.mkdir()) { "direct engine: cannot create $relative" }
+            }
+            bin = File(owned, "bin").path
+            mounts = parseMounts(proot, rootPath)
+
+            val guestWrapper = buildString {
+                append("#!$hostShell\nset -e\n")
+                append("unset DSH_GO_DIRECT_MAIN DSH_GO_DIRECT_ROOTFS LD_PRELOAD\n")
+                append("export DSH_GO_RUNTIME_ROOT=${quote(rootPath)}\n")
+                append("guest_path=${quote(guestPath)}\n")
+                append("if [ \"\${DSH_GO_GUEST_PATH+x}\" = x ]; then guest_path=\"\$DSH_GO_GUEST_PATH\"; fi\n")
+                for ((key, value) in prootEnvFingerprint) {
+                    value?.let { append("export $key=${quote(it)}\n") }
+                }
+                append("exec ")
+                append(proot.joinToString(" ", transform = ::quote))
+                append(" --cwd=\"\$(pwd -P)\" /usr/bin/env -u LD_LIBRARY_PATH -u LD_PRELOAD -u PROOT_LOADER -u PROOT_TMP_DIR -u PROOT_L2S_DIR -u DSH_GO_GUEST_PATH ")
+                append("\"PATH=\$guest_path\"")
+                append(" 'SHELL=/bin/bash' 'TMPDIR=/tmp' \"\$@\"\n")
+            }
+            writeAtomic(File(bin, "guest"), guestWrapper, executable = true)
+            for (shell in listOf("sh", "bash")) {
+                writeAtomic(
+                    File(bin, shell),
+                    "#!$hostShell\nexec ${quote("$bin/guest")} ${quote("/bin/$shell")} \"\$@\"\n",
+                    executable = true,
+                )
+            }
+            val nodeScript = "#!$hostShell\nunset DSH_GO_DIRECT_MAIN\n" +
+                "if [ -z \"\${HOME:-}\" ]; then export HOME=${quote("$rootPath/root")}; fi\n" +
+                "if [ -z \"\${TMPDIR:-}\" ]; then export TMPDIR=${quote("$rootPath/tmp")}; fi\n" +
+                "export DSH_GO_RUNTIME_ROOT=${quote(rootPath)} DSH_GO_DIRECT_ROOTFS=${quote(rootPath)}\n" +
+                "exec ${quote(loader)} --library-path ${quote(libraries)} ${quote(node)} ${quote("--import=$preload")} \"\$@\"\n"
+            writeAtomic(File(bin, "node"), nodeScript, executable = true)
+            for (name in listOf("pnpm", "pnpx")) {
+                writeAtomic(
+                    File(bin, name),
+                    "#!$hostShell\nexport pnpm_config_package_import_method=copy npm_config_package_import_method=copy\n" +
+                        "exec ${quote("$bin/node")} ${quote("$rootPath/usr/local/lib/node_modules/pnpm/bin/$name.mjs")} \"\$@\"\n",
+                    executable = true,
+                )
+            }
+
+            val rgArch = if (abi == "x86_64") "x64" else "arm64"
+            val rg = File(root, "opt/dsh/node_modules/@vscode/ripgrep-linux-$rgArch/bin/rg")
+            require(rg.isFile) { "direct engine: packaged ripgrep missing" }
+            val dynamic = elfHasInterpreter(rg)
+            val values = linkedMapOf(
+                "rootfs" to rootPath,
+                "bin" to bin,
+                "loader" to loader,
+                "libraryPath" to libraries,
+                "node" to node,
+                "hostShell" to hostShell,
+            )
+            val config = "{\"schema\":2," +
+                values.entries.joinToString(",") { jsonString(it.key) + ":" + jsonString(it.value) } +
+                ",\"mounts\":[" +
+                mounts.joinToString(",") { "{\"host\":" + jsonString(it.host) + ",\"guest\":" + jsonString(it.guest) + "}" } +
+                "],\"ripgrep\":{\"path\":" + jsonString(rg.path) + ",\"dynamic\":$dynamic}}\n"
+            writeAtomic(File(owned, "config.json"), config)
+            preservePhysicalAlias(root)
+
+            cachedDirect = DirectPreparedCache(
+                key = cacheKey,
+                mounts = mounts,
+                bin = bin,
+                loader = loader,
+                libraries = libraries,
+                node = node,
+                preload = preload,
+            )
+        }
 
         val directEnv = LinkedHashMap(hostEnv)
         directEnv.keys.removeAll { it.startsWith("PROOT_") || it == "LD_LIBRARY_PATH" || it == "LD_PRELOAD" }
@@ -864,7 +965,7 @@ object FeatherLaunch {
         }
     }
 
-    private fun elfHasInterpreter(file: File): Boolean {
+    internal fun elfHasInterpreter(file: File): Boolean {
         RandomAccessFile(file, "r").use { input ->
             val header = ByteArray(64).also(input::readFully)
             require(

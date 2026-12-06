@@ -33,9 +33,10 @@ jobs:
     # A draft PR runs nothing: nobody is merging it yet, and its CI would take
     # a runner from a branch that is.
     if: >
-      github.event_name != 'pull_request' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-       github.event.pull_request.draft == false)
+      github.repository == 'ccch1mneyyy/dsh-Go' &&
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.draft == false))
     # The first job gates every other one, so it gets a local runner of its own
     # (dsh-go-light) instead of waiting behind another run's long jobs.
     runs-on: ${{ vars.CI_RUNNER && 'dsh-go-light' || 'ubuntu-24.04' }}
@@ -97,7 +98,7 @@ jobs:
   ios-runtime:
     name: iOS runtime regression
     needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.ios_runtime == 'true'
+    if: github.repository == 'ccch1mneyyy/dsh-Go' && github.event_name == 'pull_request' && needs.changes.outputs.ios_runtime == 'true'
     uses: ./.github/workflows/ios-compile.yml
     with:
       regression_only: true
@@ -105,7 +106,7 @@ jobs:
   checks:
     name: Generated files, tooling, SDK, web
     needs: changes
-    if: ${{ !startsWith(github.head_ref, 'pro/') }}
+    if: ${{ github.repository == 'ccch1mneyyy/dsh-Go' && !startsWith(github.head_ref, 'pro/') }}
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
@@ -150,7 +151,7 @@ jobs:
   analyze:
     name: Flutter analyze
     needs: changes
-    if: needs.changes.outputs.app == 'true'
+    if: github.repository == 'ccch1mneyyy/dsh-Go' && needs.changes.outputs.app == 'true'
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     defaults:
@@ -182,7 +183,7 @@ jobs:
   flutter:
     name: Flutter ${{ matrix.shard }}
     needs: changes
-    if: needs.changes.outputs.app_tests == 'true'
+    if: github.repository == 'ccch1mneyyy/dsh-Go' && needs.changes.outputs.app_tests == 'true'
     # Compiling a test file is one thread on one frontend_server, so the only
     # lever is more shards, and GitHub-hosted runners scale out where the local
     # box stops. All twelve run there: each starts within a minute or two and has
@@ -327,7 +328,7 @@ jobs:
   dart:
     name: Dart packages
     needs: changes
-    if: needs.changes.outputs.packages == 'true'
+    if: github.repository == 'ccch1mneyyy/dsh-Go' && needs.changes.outputs.packages == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -393,7 +394,7 @@ jobs:
   runtime:
     name: Runtime, bridge and memory replay
     needs: changes
-    if: needs.changes.outputs.runtime == 'true'
+    if: github.repository == 'ccch1mneyyy/dsh-Go' && needs.changes.outputs.runtime == 'true'
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 40
     env:
@@ -558,7 +559,7 @@ jobs:
     # Gradle starts several JVMs (~4.5 GB). On the hosted runner it runs beside
     # the Flutter shards instead of after them, and costs this machine no memory.
     needs: changes
-    if: needs.changes.outputs.android == 'true'
+    if: github.repository == 'ccch1mneyyy/dsh-Go' && needs.changes.outputs.android == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -624,7 +625,7 @@ jobs:
   startup-policy:
     name: Android startup policy
     needs: changes
-    if: needs.changes.outputs.startup_policy == 'true'
+    if: github.repository == 'ccch1mneyyy/dsh-Go' && needs.changes.outputs.startup_policy == 'true'
     runs-on: ubuntu-24.04  # needs kotlinc, which the local runner does not have
     timeout-minutes: 10
     steps:
@@ -637,7 +638,7 @@ jobs:
     name: CI OK
     # Skipped together with the rest on a draft; otherwise it fails on the
     # skipped dependencies below.
-    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    if: always() && github.repository == 'ccch1mneyyy/dsh-Go' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     needs: [changes, checks, analyze, flutter, dart, runtime, android, startup-policy, ios-runtime]
     runs-on: ${{ vars.CI_RUNNER && 'dsh-go-light' || 'ubuntu-24.04' }}
     timeout-minutes: 5

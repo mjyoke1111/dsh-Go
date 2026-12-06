@@ -72,6 +72,7 @@ class WatchOptions {
     this.includeConnectionEvents = true,
     this.includeSyncEvents = false,
     this.hostRequestGrace = const Duration(seconds: 3),
+    this.resumeFromSeq,
   });
 
   /// Request activation on a confirmed compatible Host. Passive readers keep
@@ -112,6 +113,12 @@ class WatchOptions {
 
   /// Reconcile requests not redelivered after a new Host ready generation.
   final Duration hostRequestGrace;
+
+  /// Optional last durable `seq` already held by the caller (for example from
+  /// a warm transcript cache). When set to a non-negative seq, the initial
+  /// snapshot emits `isResync: true` and any gap before the snapshot window is
+  /// repaired via `session/page`.
+  final int? resumeFromSeq;
 }
 
 class FileReceipt {
@@ -1005,7 +1012,7 @@ class _Resync implements Exception {
 ///    pending when the stream was opened; after a reconnect they may repeat
 ///    with the same `eventId` (dedupe by it).
 class _SessionWatch {
-  _SessionWatch(this.client, this.sessionId, this.options) {
+  _SessionWatch(this.client, this.sessionId, this.options) : _lastSeq = options.resumeFromSeq ?? -1 {
     _controller = StreamController<DshEvent>(onListen: _start, onCancel: _stop);
   }
 
@@ -1018,7 +1025,7 @@ class _SessionWatch {
   StreamSubscription<DshConnectionState>? _stateSub;
   MuxStream? _current;
   bool _stopped = false;
-  int _lastSeq = -1;
+  int _lastSeq;
   int? _assistantRevision;
   int _failures = 0;
   int _resyncs = 0;
@@ -1208,7 +1215,8 @@ class _SessionWatch {
               );
             }
           } else {
-            await _onFrame(item);
+            final pending = _onFrame(item);
+            if (pending is Future<void>) await pending;
             _resyncs = 0;
           }
         }
@@ -1292,22 +1300,16 @@ class _SessionWatch {
     _emit(snapshot.withEvents(events, followEpoch: epoch));
   }
 
-  Future<void> _onFrame(Object? item) async {
+  FutureOr<void> _onFrame(Object? item) {
     final event = parseFollowFrame(sessionId, item);
     switch (event) {
       case SessionLogEvent():
-        if (event.seq <= _lastSeq) return;
+        if (event.seq <= _lastSeq) return null;
         if (event.seq > _lastSeq + 1) {
           // Revalidate the complete inbox/running baseline, not only the
           // missing log records. The next snapshot repairs durable history.
           if (options.includeSyncEvents) throw _Resync('resync after gap before seq ${event.seq}');
-          final epoch = _epoch!;
-          final filled = await _fill(from: _lastSeq + 1, before: event.seq, through: event.seq - 1);
-          _checkHistoryOwner(epoch);
-          if (filled.isEmpty || filled.first.seq != _lastSeq + 1 || filled.last.seq != event.seq - 1) {
-            throw _Resync('unrepairable gap before seq ${event.seq}');
-          }
-          filled.forEach(_emit);
+          return _repairAndEmit(event);
         }
         _lastSeq = event.seq;
         _emit(event);
@@ -1323,6 +1325,18 @@ class _SessionWatch {
       default:
         _emit(event);
     }
+  }
+
+  Future<void> _repairAndEmit(SessionLogEvent event) async {
+    final epoch = _epoch!;
+    final filled = await _fill(from: _lastSeq + 1, before: event.seq, through: event.seq - 1);
+    _checkHistoryOwner(epoch);
+    if (filled.isEmpty || filled.first.seq != _lastSeq + 1 || filled.last.seq != event.seq - 1) {
+      throw _Resync('unrepairable gap before seq ${event.seq}');
+    }
+    filled.forEach(_emit);
+    _lastSeq = event.seq;
+    _emit(event);
   }
 
   void _checkHistoryOwner(SessionFollowEpoch epoch) {

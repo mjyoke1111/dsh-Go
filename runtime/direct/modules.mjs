@@ -10,7 +10,8 @@ import { threadId } from 'node:worker_threads';
 // Capture uncached operations before boot-cache or application hooks can wrap
 // fs. Never share a realpath cache with Node's resolver or a package lookup scope.
 const realpath = fs.realpathSync.native;
-const { openSync, closeSync, readFileSync, readlinkSync, fstatSync, statSync, constants } = fs;
+const { openSync, closeSync, readFileSync, readlinkSync, fstatSync, lstatSync, statSync, constants } = fs;
+const IMMUTABLE_ROOTS = ['/opt/dsh/', '/opt/node/', '/opt/dsh-go/'];
 const identityError = (cause) => Object.assign(new Error(
   'this file needs compatible launch; stop the engine and turn off Direct engine',
   cause === undefined ? undefined : { cause },
@@ -52,6 +53,59 @@ export function installModules(paths, inventory = { schema: 1, files: {} }) {
   const sameContents = (a, b) => sameIdentity(a, b) && a.size === b.size &&
     a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 
+  // Read-only runtime trees are only replaced while DSH is stopped. Verify each
+  // directory chain once via realpath, then load regular files with O_NOFOLLOW so
+  // booting thousands of modules avoids ~15 redundant stat/realpath/readlink calls each.
+  const immutablePrefixes = IMMUTABLE_ROOTS.map((prefix) => paths.root + prefix);
+  const verifiedImmutableDirs = new Set();
+  const isUnderImmutableRoot = (file) =>
+    typeof file === 'string' &&
+    !file.includes('\u0000') &&
+    !/(?:^|\/)\.{1,2}(?:\/|$)/u.test(file) &&
+    immutablePrefixes.some((prefix) => file.startsWith(prefix));
+
+  function ensureImmutableDir(file) {
+    if (!isUnderImmutableRoot(file)) return false;
+    const dir = posix.dirname(file);
+    if (verifiedImmutableDirs.has(dir)) return true;
+    try {
+      const canonicalDir = current(dir);
+      if (canonicalDir === dir && immutablePrefixes.some((prefix) => `${canonicalDir}/`.startsWith(prefix))) {
+        verifiedImmutableDirs.add(dir);
+        return true;
+      }
+    } catch {
+      // Fall through to full verification.
+    }
+    return false;
+  }
+
+  function isVerifiedImmutableRegularFile(file) {
+    if (!ensureImmutableDir(file)) return false;
+    try {
+      const st = lstatSync(file);
+      return !st.isSymbolicLink() && st.isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  function readImmutableSource(file) {
+    if (!ensureImmutableDir(file)) return null;
+    let fd;
+    try {
+      fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      if (!fstatSync(fd).isFile()) throw identityError();
+      return readFileSync(fd);
+    } catch (error) {
+      // Leaf symlinks (e.g. .bin/.pnpm entries) fall back to full verified withFile().
+      if (error?.code === 'ELOOP') return null;
+      throw error?.code === 'DSH_DIRECT_MODULE_IDENTITY' ? error : identityError(error);
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+
   function withFile(file, use) {
     const canonical = current(file);
     let fd;
@@ -89,12 +143,23 @@ export function installModules(paths, inventory = { schema: 1, files: {} }) {
         }
       } else if (specifier.startsWith('/')) specifier = paths.toHost(specifier);
       const result = nextResolve(specifier, context);
-      if (result.url?.startsWith('file:')) current(fileURLToPath(result.url));
+      if (result.url?.startsWith('file:')) {
+        const resolvedPath = fileURLToPath(result.url);
+        if (!isVerifiedImmutableRegularFile(resolvedPath)) current(resolvedPath);
+      }
       return result;
     },
     load(url, context, nextLoad) {
       if (!url.startsWith('file:')) return nextLoad(url, context);
-      return withFile(fileURLToPath(url), (fd) => {
+      const file = fileURLToPath(url);
+      if (context.format !== 'addon') {
+        const fastSource = readImmutableSource(file);
+        if (fastSource !== null) {
+          const result = nextLoad(url, { ...context, source: fastSource });
+          return { ...result, source: fastSource };
+        }
+      }
+      return withFile(file, (fd) => {
         if (context.format === 'addon') return nextLoad(url, context);
         const source = readFileSync(fd);
         // Node 24's ESM default load uses the supplied source for format

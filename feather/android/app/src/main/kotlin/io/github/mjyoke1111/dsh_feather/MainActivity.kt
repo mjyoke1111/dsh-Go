@@ -11,9 +11,12 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        @Suppress("DEPRECATION")
+        configureEdgeToEdge()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun configureEdgeToEdge() {
         window.statusBarColor = Color.TRANSPARENT
-        @Suppress("DEPRECATION")
         window.navigationBarColor = Color.TRANSPARENT
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false

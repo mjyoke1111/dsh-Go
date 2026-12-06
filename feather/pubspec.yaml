@@ -1,7 +1,7 @@
 name: dsh_feather
 description: "DSH Feather — lightweight mobile client & on-device harness inspired by DeepSeek Harness."
 publish_to: 'none'
-version: 2.2.0+1
+version: 2.3.0+1
 
 environment:
   sdk: ^3.13.0
@@ -32,5 +32,3 @@ flutter:
     - family: JetBrainsMono
       fonts:
         - asset: assets/fonts/JetBrainsMono-Regular.ttf
-        - asset: assets/fonts/JetBrainsMono-Bold.ttf
-          weight: 700

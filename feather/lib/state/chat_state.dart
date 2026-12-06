@@ -1,13 +1,41 @@
 import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../runtime/engine_hibernate.dart';
 import '../runtime/runtime_controller.dart';
+import 'chat_model_pairing.dart';
+import 'chat_telemetry.dart';
 import 'connection_state.dart';
+import 'hosts_state.dart';
 import 'sessions_state.dart';
+import 'shared_prefs_provider.dart';
+import 'transcript_export.dart';
+
+export 'transcript_export.dart' show formatTranscriptMarkdown;
+
+const String _kChatPreviewKeyPrefix = 'feather.cache.chat_preview.v1.';
+const int _kMaxPreviewItems = 12;
+const int _kMaxPreviewTextChars = 4096;
+const int _kMemoryCacheCapacity = 10;
+const Duration _kPreviewSaveDebounce = Duration(milliseconds: 500);
+
+final Random _uuidRandom = Random.secure();
+
+String _uuidV4() {
+  final bytes = List<int>.generate(16, (_) => _uuidRandom.nextInt(256));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+      '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
+}
 
 /// Adaptive burst-coalescing delay for live streaming deltas.
 ///
@@ -19,73 +47,98 @@ Duration computeChatCoalesceDelay(int itemCount) {
   return const Duration(milliseconds: 32);
 }
 
-/// Formats a chat transcript into clean Markdown suitable for sharing or export.
-String formatTranscriptMarkdown({
-  String? title,
-  required List<ChatItem> items,
-}) {
-  final out = StringBuffer();
-  void addSection(String section) {
-    if (out.isNotEmpty) out.write('\n\n');
-    out.write(section);
+/// Optimistic user prompt rendered at 0ms while the Host commits the durable
+/// `UserChatItem` carrying the matching [requestId].
+class PendingUserMessage {
+  const PendingUserMessage({
+    required this.requestId,
+    required this.text,
+    this.imageCount = 0,
+    this.fileCount = 0,
+    this.error,
+    required this.createdAt,
+  });
+
+  final String requestId;
+  final String text;
+  final int imageCount;
+  final int fileCount;
+  final String? error;
+  final DateTime createdAt;
+
+  PendingUserMessage copyWith({
+    String? error,
+    bool clearError = false,
+  }) {
+    return PendingUserMessage(
+      requestId: requestId,
+      text: text,
+      imageCount: imageCount,
+      fileCount: fileCount,
+      error: clearError ? null : (error ?? this.error),
+      createdAt: createdAt,
+    );
   }
+}
 
-  final trimmedTitle = title?.trim();
-  if (trimmedTitle != null && trimmedTitle.isNotEmpty) {
-    addSection('# $trimmedTitle');
-  }
+class _PendingPayload {
+  const _PendingPayload({
+    required this.requestId,
+    required this.text,
+    required this.images,
+    required this.files,
+  });
 
-  for (final item in items) {
-    switch (item) {
-      case UserChatItem():
-        final body = item.text.trim();
-        final attachmentNames = <String>[
-          for (final image in item.images)
-            if (image.name != null && image.name!.trim().isNotEmpty) image.name!.trim() else 'image',
-          for (final file in item.files)
-            if (file.name != null && file.name!.trim().isNotEmpty) file.name!.trim() else 'file',
-        ];
-        final section = StringBuffer('## User');
-        if (body.isNotEmpty) {
-          section
-            ..write('\n\n')
-            ..write(body);
-        }
-        if (attachmentNames.isNotEmpty) {
-          section
-            ..write('\n\n_Attachments: ')
-            ..write(attachmentNames.join(', '))
-            ..write('_');
-        }
-        addSection(section.toString());
+  final String requestId;
+  final String text;
+  final List<PromptImage> images;
+  final List<({String name, Uint8List bytes})> files;
+}
 
-      case AssistantChatItem():
-        final reasoning = item.reasoning.trim();
-        final text = item.text.trim();
-        final section = StringBuffer('## Assistant');
-        if (reasoning.isNotEmpty) {
-          section
-            ..write('\n\n<details>\n<summary>Thought process</summary>\n\n')
-            ..write(reasoning)
-            ..write('\n</details>');
-        }
-        if (text.isNotEmpty) {
-          section
-            ..write('\n\n')
-            ..write(text);
-        }
-        addSection(section.toString());
+class _CachedChat {
+  const _CachedChat({
+    required this.sessionId,
+    required this.transcript,
+    required this.title,
+    required this.items,
+    required this.settledItems,
+    required this.todos,
+    required this.hasMoreHistory,
+    required this.lastUsage,
+    required this.currentProvider,
+    required this.currentModel,
+    required this.currentReasoningEffort,
+  });
 
-      case ToolChatItem():
-        final toolName = item.name.trim().isEmpty ? 'tool' : item.name.trim();
-        addSection('> Tool `$toolName` (${item.status.name})');
+  final String sessionId;
+  final ChatTranscript transcript;
+  final String? title;
+  final List<ChatItem> items;
+  final List<ChatItem> settledItems;
+  final List<TodoItem> todos;
+  final bool hasMoreHistory;
+  final TokenUsage? lastUsage;
+  final String? currentProvider;
+  final String? currentModel;
+  final String? currentReasoningEffort;
+}
 
-      case NoticeChatItem():
-        addSection('> Note (${item.kind}): ${item.text.trim()}');
-    }
-  }
+class _HydratedChatPreview {
+  const _HydratedChatPreview({
+    required this.sessionId,
+    required this.items,
+    this.title,
+    this.provider,
+    this.model,
+    this.reasoningEffort,
+  });
 
-  return out.toString();
+  final String sessionId;
+  final List<ChatItem> items;
+  final String? title;
+  final String? provider;
+  final String? model;
+  final String? reasoningEffort;
 }
 
 /// Immutable view state for the active chat screen.
@@ -108,6 +161,10 @@ class ChatViewState {
     this.todos = const [],
     this.lastUsage,
     this.lastFailedPrompt,
+    this.pendingMessages = const [],
+    this.commandNotice,
+    this.isCachedPreview = false,
+    this._settledItems,
   });
 
   final String? sessionId;
@@ -127,11 +184,35 @@ class ChatViewState {
   final List<TodoItem> todos;
   final TokenUsage? lastUsage;
   final String? lastFailedPrompt;
+  final List<PendingUserMessage> pendingMessages;
+  final String? commandNotice;
+  final bool isCachedPreview;
+  final List<ChatItem>? _settledItems;
+
+  /// Active trailing assistant bubble when streaming, or `null` when settled.
+  AssistantChatItem? get liveStreamingItem {
+    if (items.isEmpty) return null;
+    final last = items.last;
+    return last is AssistantChatItem && last.streaming ? last : null;
+  }
+
+  /// Stable list reference of all durable/settled items preceding [liveStreamingItem].
+  ///
+  /// [ChatController] preserves exact list identity across streaming ticks so
+  /// widgets watching `chatProvider.select((s) => s.settledItems)` skip rebuilds
+  /// while only the live bubble updates.
+  List<ChatItem> get settledItems {
+    final precomputed = _settledItems;
+    if (precomputed != null) return precomputed;
+    if (liveStreamingItem == null) return items;
+    return List<ChatItem>.unmodifiable(items.sublist(0, items.length - 1));
+  }
 
   ChatViewState copyWith({
     String? sessionId,
     bool clearSessionId = false,
     List<ChatItem>? items,
+    List<ChatItem>? settledItems,
     bool? running,
     String? title,
     bool clearTitle = false,
@@ -153,10 +234,25 @@ class ChatViewState {
     bool clearLastUsage = false,
     String? lastFailedPrompt,
     bool clearLastFailedPrompt = false,
+    List<PendingUserMessage>? pendingMessages,
+    String? commandNotice,
+    bool clearCommandNotice = false,
+    bool? isCachedPreview,
   }) {
+    final nextItems = items ?? this.items;
+    final List<ChatItem>? nextSettled;
+    if (settledItems != null) {
+      nextSettled = settledItems;
+    } else if (items == null) {
+      nextSettled = _settledItems;
+    } else {
+      nextSettled = null;
+    }
+
     return ChatViewState(
       sessionId: clearSessionId ? null : (sessionId ?? this.sessionId),
-      items: items ?? this.items,
+      items: nextItems,
+      settledItems: nextSettled,
       running: running ?? this.running,
       title: clearTitle ? null : (title ?? this.title),
       pendingApprovals: pendingApprovals ?? this.pendingApprovals,
@@ -174,48 +270,67 @@ class ChatViewState {
       todos: todos ?? this.todos,
       lastUsage: clearLastUsage ? null : (lastUsage ?? this.lastUsage),
       lastFailedPrompt: clearLastFailedPrompt ? null : (lastFailedPrompt ?? this.lastFailedPrompt),
+      pendingMessages: pendingMessages ?? this.pendingMessages,
+      commandNotice: clearCommandNotice ? null : (commandNotice ?? this.commandNotice),
+      isCachedPreview: isCachedPreview ?? this.isCachedPreview,
     );
   }
 }
 
-/// Manages the active session's transcript stream, adaptive burst coalescing,
-/// approvals/questions, model selection, and history pagination.
+/// Manages the active session's transcript stream, in-memory LRU transcript cache,
+/// cold-start SWR preview, optimistic 0ms message echo, adaptive burst coalescing,
+/// approvals/questions, model selection, message branching/editing, and history pagination.
 class ChatController extends Notifier<ChatViewState> {
   int _connectionGen = 0;
   int _watchGen = 0;
   DshClient? _boundClient;
+  SharedPreferences? _prefs;
+  String _boundHostId = HostProfile.localId;
   bool _isLocalHost = true;
   String? _boundSessionId;
   ChatTranscript? _transcript;
   StreamSubscription<DshEvent>? _watchSub;
   StreamSubscription<HostEvent>? _hostEventSub;
   Timer? _flushTimer;
+  Timer? _previewSaveTimer;
+  String? _pendingPreviewKey;
+  String? _pendingPreviewJson;
   bool _lastReportedRunning = false;
+  bool _creatingSessionForSend = false;
+  String? _createdSessionIdForSend;
+  bool _forking = false;
+
+  final LinkedHashMap<String, _CachedChat> _memoryCache = LinkedHashMap<String, _CachedChat>();
+  final Map<String, _PendingPayload> _pendingPayloads = {};
 
   @override
   ChatViewState build() {
     final initialConn = ref.read(connectionProvider);
     final initialClient = initialConn.client;
+    final initialHostId = initialConn.host.id;
     final initialIsLocal = initialConn.host.isLocal;
     final initialSessionId = ref.read(activeSessionIdProvider);
 
     _boundClient = initialClient;
+    _prefs = _tryReadPrefs();
+    _boundHostId = initialHostId;
     _isLocalHost = initialIsLocal;
     _boundSessionId = initialSessionId;
 
-    ref.listen<DshClient?>(
-      connectionProvider.select((c) => c.client),
+    ref.listen<({String hostId, DshClient? client, bool isLocal})>(
+      connectionProvider.select(
+        (c) => (hostId: c.host.id, client: c.client, isLocal: c.host.isLocal),
+      ),
       (previous, next) {
-        if (identical(previous, next) && identical(next, _boundClient)) return;
-        final isLocal = ref.read(connectionProvider).host.isLocal;
-        _onConnectionChanged(next, isLocalHost: isLocal);
-      },
-    );
-
-    ref.listen<bool>(
-      connectionProvider.select((c) => c.host.isLocal),
-      (_, next) {
-        _isLocalHost = next;
+        final hostChanged = previous != null && previous.hostId != next.hostId;
+        _isLocalHost = next.isLocal;
+        if (!hostChanged && identical(next.client, _boundClient)) return;
+        _onConnectionChanged(
+          next.client,
+          hostId: next.hostId,
+          isLocalHost: next.isLocal,
+          hostChanged: hostChanged,
+        );
       },
     );
 
@@ -227,12 +342,34 @@ class ChatController extends Notifier<ChatViewState> {
       },
     );
 
+    // Keep memory cache in sync when sessions are permanently deleted or archived.
+    ref.listen<List<SessionSummary>>(
+      sessionsProvider.select((s) => s.sessions),
+      (previous, next) {
+        if (previous == null || previous.isEmpty || _memoryCache.isEmpty) return;
+        final liveIds = {for (final s in next) s.sessionId};
+        for (final prev in previous) {
+          if (!liveIds.contains(prev.sessionId)) {
+            _memoryCache.remove(prev.sessionId);
+          }
+        }
+      },
+    );
+
     ref.onDispose(() {
       _connectionGen++;
       _watchGen++;
+      _flushPreviewSaveNow();
       _cleanupWatch();
       _cleanupHostEvents();
+      if (_lastReportedRunning) {
+        _syncRunningActivity(false, isLocalHost: _isLocalHost);
+      }
     });
+
+    final preview = initialSessionId != null
+        ? _readChatPreview(initialHostId, expectedSessionId: initialSessionId)
+        : null;
 
     if (initialClient != null) {
       final connGen = ++_connectionGen;
@@ -246,38 +383,164 @@ class ChatController extends Notifier<ChatViewState> {
       }
     }
 
+    if (preview != null && preview.items.isNotEmpty) {
+      return ChatViewState(
+        sessionId: initialSessionId,
+        items: preview.items,
+        settledItems: preview.items,
+        title: preview.title,
+        currentProvider: preview.provider,
+        currentModel: preview.model,
+        currentReasoningEffort: preview.reasoningEffort,
+        isCachedPreview: true,
+      );
+    }
+
     return ChatViewState(sessionId: initialSessionId);
   }
 
-  void _onConnectionChanged(DshClient? client, {required bool isLocalHost}) {
+  /// Drops all in-memory cached transcripts (e.g. under Android memory pressure).
+  void clearMemoryCache() {
+    _memoryCache.clear();
+  }
+
+  void clearCommandNotice() {
+    if (state.commandNotice == null) return;
+    state = state.copyWith(clearCommandNotice: true);
+  }
+
+  void dismissPendingMessage(String requestId) {
+    _pendingPayloads.remove(requestId);
+    final next = [
+      for (final msg in state.pendingMessages)
+        if (msg.requestId != requestId) msg,
+    ];
+    if (next.length == state.pendingMessages.length) return;
+    state = state.copyWith(
+      pendingMessages: List<PendingUserMessage>.unmodifiable(next),
+      clearError: next.every((m) => m.error == null),
+    );
+  }
+
+  Future<void> retryPendingMessage(String requestId) async {
+    final payload = _pendingPayloads[requestId];
+    PendingUserMessage? existing;
+    for (final msg in state.pendingMessages) {
+      if (msg.requestId == requestId) {
+        existing = msg;
+        break;
+      }
+    }
+    if (payload == null && existing == null) return;
+
+    await sendMessage(
+      payload?.text ?? existing!.text,
+      images: payload?.images ?? const [],
+      files: payload?.files ?? const [],
+      retryRequestId: requestId,
+    );
+  }
+
+  void _onConnectionChanged(
+    DshClient? client, {
+    required String hostId,
+    required bool isLocalHost,
+    required bool hostChanged,
+  }) {
     final connGen = ++_connectionGen;
     final previousIsLocal = _isLocalHost;
     _watchGen++;
+    _creatingSessionForSend = false;
+    _createdSessionIdForSend = null;
+    if (!hostChanged) {
+      _stashCurrentSessionToMemoryCache();
+    }
+    _flushPreviewSaveNow();
     _cleanupWatch();
     _cleanupHostEvents();
     _boundClient = client;
+    _boundHostId = hostId;
     _isLocalHost = isLocalHost;
+
+    if (hostChanged) {
+      _memoryCache.clear();
+      _pendingPayloads.clear();
+    }
 
     if (_lastReportedRunning) {
       _syncRunningActivity(false, isLocalHost: previousIsLocal);
     }
+    _telemetry()?.reset();
 
     final sessionId = ref.read(activeSessionIdProvider);
     _boundSessionId = sessionId;
 
-    state = ChatViewState(sessionId: sessionId);
+    // On same-host reconnect (e.g. tunnel auto-recovery), reuse warm memory cache
+    // so the conversation stays visible while the fresh watch resumes cleanly.
+    final cached = (!hostChanged && sessionId != null) ? _takeCachedSession(sessionId) : null;
+    if (cached != null) {
+      final restoredItems = _settledOnlyItems(cached.settledItems);
+      state = ChatViewState(
+        sessionId: sessionId,
+        items: restoredItems,
+        settledItems: restoredItems,
+        running: false,
+        title: cached.title,
+        todos: cached.todos,
+        hasMoreHistory: cached.hasMoreHistory,
+        lastUsage: cached.lastUsage,
+        currentProvider: cached.currentProvider ?? state.currentProvider,
+        currentModel: cached.currentModel ?? state.currentModel,
+        currentReasoningEffort: cached.currentReasoningEffort ?? state.currentReasoningEffort,
+        catalog: state.catalog,
+        pendingMessages: state.pendingMessages,
+      );
+    } else {
+      final preview = sessionId != null
+          ? _readChatPreview(hostId, expectedSessionId: sessionId)
+          : null;
+      if (preview != null && preview.items.isNotEmpty) {
+        state = ChatViewState(
+          sessionId: sessionId,
+          items: preview.items,
+          settledItems: preview.items,
+          title: preview.title,
+          currentProvider: preview.provider,
+          currentModel: preview.model,
+          currentReasoningEffort: preview.reasoningEffort,
+          isCachedPreview: true,
+        );
+      } else {
+        state = ChatViewState(sessionId: sessionId);
+      }
+    }
 
     if (client == null) return;
 
     _subscribeHostEvents(client, connGen);
     unawaited(_loadCatalog(client, connGen));
     if (sessionId != null) {
-      _startWatch(client, sessionId, ++_watchGen);
+      _startWatch(
+        client,
+        sessionId,
+        ++_watchGen,
+        existingTranscript: cached?.transcript,
+        resumeFromSeq: (cached != null && cached.transcript.cursor >= 0)
+            ? cached.transcript.cursor
+            : null,
+      );
     }
   }
 
   void _onSessionChanged(String? sessionId) {
     final previousSessionId = _boundSessionId;
+    if (previousSessionId != null && previousSessionId != sessionId) {
+      _stashCurrentSessionToMemoryCache();
+      if (!state.isCachedPreview && state.items.isNotEmpty) {
+        _schedulePreviewSave();
+      }
+    }
+
     _boundSessionId = sessionId;
     final watchGen = ++_watchGen;
     _cleanupWatch();
@@ -286,31 +549,142 @@ class ChatController extends Notifier<ChatViewState> {
       _syncRunningActivity(false, isLocalHost: _isLocalHost);
     }
 
-    final preservePreSelectedModel = previousSessionId == null && sessionId != null && state.sending;
-    final defaultSelection = state.catalog?.defaultSelection;
+    final preserveOptimisticSend =
+        _creatingSessionForSend &&
+        sessionId != null &&
+        _createdSessionIdForSend == sessionId;
+    _creatingSessionForSend = false;
+    _createdSessionIdForSend = null;
+    if (!preserveOptimisticSend) {
+      _pendingPayloads.clear();
+      _telemetry()?.reset();
+    }
 
-    state = ChatViewState(
-      sessionId: sessionId,
-      sending: preservePreSelectedModel,
-      catalog: state.catalog,
-      currentProvider: preservePreSelectedModel ? state.currentProvider : defaultSelection?.provider,
-      currentModel: preservePreSelectedModel ? state.currentModel : defaultSelection?.model,
-      currentReasoningEffort: preservePreSelectedModel
-          ? state.currentReasoningEffort
-          : defaultSelection?.reasoningEffort,
-    );
+    final defaultSelection = state.catalog?.defaultSelection;
+    final cached = sessionId != null ? _takeCachedSession(sessionId) : null;
+
+    if (cached != null) {
+      // 0ms instant switch from warm in-memory LRU transcript cache.
+      final restoredItems = _settledOnlyItems(cached.settledItems);
+      state = ChatViewState(
+        sessionId: sessionId,
+        items: restoredItems,
+        settledItems: restoredItems,
+        running: false,
+        title: cached.title,
+        todos: cached.todos,
+        hasMoreHistory: cached.hasMoreHistory,
+        lastUsage: cached.lastUsage,
+        catalog: state.catalog,
+        currentProvider: cached.currentProvider ?? defaultSelection?.provider,
+        currentModel: cached.currentModel ?? defaultSelection?.model,
+        currentReasoningEffort: cached.currentReasoningEffort ?? defaultSelection?.reasoningEffort,
+        pendingMessages: preserveOptimisticSend ? state.pendingMessages : const [],
+        sending: preserveOptimisticSend ? state.sending : false,
+        isCachedPreview: false,
+      );
+    } else {
+      final preview = (!preserveOptimisticSend && sessionId != null)
+          ? _readChatPreview(_boundHostId, expectedSessionId: sessionId)
+          : null;
+      if (preview != null && preview.items.isNotEmpty) {
+        state = ChatViewState(
+          sessionId: sessionId,
+          items: preview.items,
+          settledItems: preview.items,
+          title: preview.title,
+          catalog: state.catalog,
+          currentProvider: preview.provider ?? defaultSelection?.provider,
+          currentModel: preview.model ?? defaultSelection?.model,
+          currentReasoningEffort: preview.reasoningEffort ?? defaultSelection?.reasoningEffort,
+          isCachedPreview: true,
+        );
+      } else {
+        state = ChatViewState(
+          sessionId: sessionId,
+          sending: preserveOptimisticSend ? state.sending : false,
+          pendingMessages: preserveOptimisticSend ? state.pendingMessages : const [],
+          catalog: state.catalog,
+          currentProvider: preserveOptimisticSend ? state.currentProvider : defaultSelection?.provider,
+          currentModel: preserveOptimisticSend ? state.currentModel : defaultSelection?.model,
+          currentReasoningEffort: preserveOptimisticSend
+              ? state.currentReasoningEffort
+              : defaultSelection?.reasoningEffort,
+        );
+      }
+    }
 
     final client = _boundClient ?? ref.read(connectionProvider).client;
     if (client != null && sessionId != null) {
-      _startWatch(client, sessionId, watchGen);
+      _startWatch(
+        client,
+        sessionId,
+        watchGen,
+        existingTranscript: cached?.transcript,
+        resumeFromSeq: (cached != null && cached.transcript.cursor >= 0)
+            ? cached.transcript.cursor
+            : null,
+      );
     }
+  }
+
+  void _stashCurrentSessionToMemoryCache() {
+    final sid = _boundSessionId;
+    final transcript = _transcript;
+    if (sid == null || transcript == null || transcript.cursor < 0 || state.isCachedPreview) {
+      return;
+    }
+    final settled = _settledOnlyItems(state.settledItems);
+    _memoryCache.remove(sid);
+    _memoryCache[sid] = _CachedChat(
+      sessionId: sid,
+      transcript: transcript,
+      title: state.title,
+      items: settled,
+      settledItems: settled,
+      todos: state.todos,
+      hasMoreHistory: state.hasMoreHistory,
+      lastUsage: state.lastUsage,
+      currentProvider: state.currentProvider,
+      currentModel: state.currentModel,
+      currentReasoningEffort: state.currentReasoningEffort,
+    );
+    while (_memoryCache.length > _kMemoryCacheCapacity) {
+      _memoryCache.remove(_memoryCache.keys.first);
+    }
+  }
+
+  static List<ChatItem> _settledOnlyItems(List<ChatItem> items) {
+    var end = items.length;
+    while (end > 0) {
+      final last = items[end - 1];
+      if (last is AssistantChatItem && last.streaming) {
+        end--;
+      } else {
+        break;
+      }
+    }
+    if (end == items.length) return items;
+    if (end == 0) return const <ChatItem>[];
+    return List<ChatItem>.unmodifiable(items.sublist(0, end));
+  }
+
+  _CachedChat? _takeCachedSession(String sessionId) {
+    final cached = _memoryCache.remove(sessionId);
+    if (cached != null) {
+      // Touch entry as most-recently-used while keeping a warm copy for subsequent switches.
+      _memoryCache[sessionId] = cached;
+    }
+    return cached;
   }
 
   void _subscribeHostEvents(DshClient client, int connGen) {
     _hostEventSub = client.mux.hostEvents.listen(
       (event) {
         if (!ref.mounted || connGen != _connectionGen) return;
-        if (event is CredentialUpdatedEvent ||
+        if (event is SessionRemovedEvent) {
+          _memoryCache.remove(event.sessionId);
+        } else if (event is CredentialUpdatedEvent ||
             (event is SettingsUpdatedEvent && event.namespace == piAiSettingsNs)) {
           unawaited(_loadCatalog(client, connGen));
         }
@@ -319,11 +693,24 @@ class ChatController extends Notifier<ChatViewState> {
     );
   }
 
-  void _startWatch(DshClient client, String sessionId, int watchGen) {
-    final transcript = ChatTranscript();
+  void _startWatch(
+    DshClient client,
+    String sessionId,
+    int watchGen, {
+    ChatTranscript? existingTranscript,
+    int? resumeFromSeq,
+  }) {
+    existingTranscript?.clearPendingHostRequests();
+    final transcript = existingTranscript ?? ChatTranscript();
     _transcript = transcript;
     _watchSub = client
-        .watch(sessionId, options: const WatchOptions(assistantStream: true))
+        .watch(
+          sessionId,
+          options: WatchOptions(
+            assistantStream: true,
+            resumeFromSeq: resumeFromSeq,
+          ),
+        )
         .listen(
           (event) {
             if (!ref.mounted || watchGen != _watchGen) return;
@@ -333,7 +720,26 @@ class ChatController extends Notifier<ChatViewState> {
             if (!ref.mounted || watchGen != _watchGen) return;
             _flushTimer?.cancel();
             _flushTimer = null;
-            state = state.copyWith(error: _formatError(error));
+            if (_lastReportedRunning) {
+              _syncRunningActivity(false, isLocalHost: _isLocalHost);
+            }
+            _telemetry()?.onTurnEnded();
+            state = state.copyWith(
+              running: false,
+              error: _formatError(error),
+            );
+          },
+          onDone: () {
+            if (!ref.mounted || watchGen != _watchGen) return;
+            _flushTimer?.cancel();
+            _flushTimer = null;
+            if (_lastReportedRunning) {
+              _syncRunningActivity(false, isLocalHost: _isLocalHost);
+            }
+            _telemetry()?.onTurnEnded();
+            if (state.running) {
+              state = state.copyWith(running: false);
+            }
           },
         );
   }
@@ -358,11 +764,29 @@ class ChatController extends Notifier<ChatViewState> {
     ChatTranscript transcript,
     String sessionId,
   ) {
+    final wasRunning = transcript.running;
     final changed = transcript.apply(event);
+
+    // Feed isolated telemetry provider without triggering ChatViewState rebuilds.
+    if (event is TurnStartedEvent) {
+      if (!(ref.mounted && ref.read(chatTelemetryProvider).active)) {
+        _telemetry()?.onTurnStarted();
+      }
+    } else if (event is AssistantChunkEvent) {
+      final chunk = event.chunk;
+      if (chunk is TextDeltaChunk) {
+        _telemetry()?.onChunkDelta(chunk.text.length);
+      } else if (chunk is ReasoningDeltaChunk) {
+        _telemetry()?.onChunkDelta(chunk.text.length);
+      }
+    } else if (event is TurnEndedEvent) {
+      _telemetry()?.onTurnEnded(usage: _extractLastUsage(transcript.items));
+    }
 
     if (event is SessionErrorEvent) {
       _flushTimer?.cancel();
       _flushTimer = null;
+      _telemetry()?.onTurnEnded(usage: _extractLastUsage(transcript.items));
       _publishTranscript(transcript, sessionId, error: event.message);
       return;
     }
@@ -398,13 +822,24 @@ class ChatController extends Notifier<ChatViewState> {
     // and durable messages appear without artificial latency.
     _flushTimer?.cancel();
     _flushTimer = null;
-    if (changed || modelUpdate != null) {
+    if (changed || modelUpdate != null || event is SessionSnapshotEvent) {
       _publishTranscript(
         transcript,
         sessionId,
         modelSelection: modelUpdate,
         clearError: event is SessionSnapshotEvent,
       );
+    }
+
+    // Persist lightweight SWR preview on turn completion or fresh snapshot.
+    final nowRunning = transcript.running;
+    if (event is TurnEndedEvent || (wasRunning && !nowRunning) || event is SessionSnapshotEvent) {
+      if (wasRunning && !nowRunning && event is! TurnEndedEvent) {
+        _telemetry()?.onTurnEnded(usage: _extractLastUsage(transcript.items));
+      }
+      if (transcript.items.isNotEmpty) {
+        _schedulePreviewSave();
+      }
     }
   }
 
@@ -422,15 +857,17 @@ class ChatController extends Notifier<ChatViewState> {
     }
 
     final items = List<ChatItem>.unmodifiable(transcript.items);
+    final settledItems = _computeStableSettledItems(state.settledItems, items);
 
     // Hot path for live streaming text/thinking deltas: reuse unchanged
-    // secondary slices by identical reference so Riverpod `.select(...)`
-    // subscribers (AppBar, Tasks strip, approvals, questions, usage) skip
-    // rebuilds completely and avoid per-tick allocations & scans.
-    if (deltaOnly && modelSelection == null && error == null && !clearError) {
+    // secondary slices AND settledItems by identical reference so Riverpod
+    // `.select(...)` subscribers (settled message list, AppBar, Tasks strip,
+    // approvals, questions, usage) skip rebuilds completely.
+    if (deltaOnly && modelSelection == null && error == null && !clearError && !state.isCachedPreview) {
       state = state.copyWith(
         sessionId: sessionId,
         items: items,
+        settledItems: settledItems,
         running: running,
       );
       return;
@@ -446,10 +883,12 @@ class ChatController extends Notifier<ChatViewState> {
     final nextApprovals = _reuseIfSameApprovals(state.pendingApprovals, transcript.pendingApprovals.values);
     final nextQuestions = _reuseIfSameQuestions(state.pendingQuestions, transcript.pendingQuestions.values);
     final lastUsage = _extractLastUsage(items);
+    final nextPending = _reconcilePendingMessages(state.pendingMessages, items);
 
     state = state.copyWith(
       sessionId: sessionId,
       items: items,
+      settledItems: settledItems,
       running: running,
       title: transcript.title,
       pendingApprovals: nextApprovals,
@@ -458,6 +897,7 @@ class ChatController extends Notifier<ChatViewState> {
       todos: todos,
       lastUsage: lastUsage,
       clearLastUsage: lastUsage == null,
+      pendingMessages: nextPending,
       currentProvider: modelSelection?.provider ?? state.currentProvider,
       currentModel: modelSelection?.model ?? state.currentModel,
       currentReasoningEffort: modelSelection != null
@@ -466,7 +906,83 @@ class ChatController extends Notifier<ChatViewState> {
       clearReasoningEffort: modelSelection != null && modelSelection.reasoningEffort == null,
       error: error,
       clearError: clearError,
+      isCachedPreview: false,
     );
+  }
+
+  List<PendingUserMessage> _reconcilePendingMessages(
+    List<PendingUserMessage> pending,
+    List<ChatItem> items,
+  ) {
+    if (pending.isEmpty) return pending;
+
+    final committedRequestIds = <String>{};
+    final recentUnkeyedUsers = <UserChatItem>[];
+    for (final item in items.reversed) {
+      if (item is! UserChatItem) continue;
+      if (item.requestId != null && item.requestId!.isNotEmpty) {
+        committedRequestIds.add(item.requestId!);
+      } else {
+        recentUnkeyedUsers.add(item);
+      }
+    }
+
+    var changed = false;
+    final remaining = <PendingUserMessage>[];
+    for (final msg in pending) {
+      if (committedRequestIds.contains(msg.requestId)) {
+        _pendingPayloads.remove(msg.requestId);
+        changed = true;
+        continue;
+      }
+      // Fallback for legacy hosts that do not echo `requestId` on user/message.
+      if (msg.error == null && recentUnkeyedUsers.isNotEmpty) {
+        final msgText = msg.text.trim();
+        final matchedIndex = recentUnkeyedUsers.indexWhere(
+          (u) =>
+              u.text.trim() == msgText &&
+              u.time.difference(msg.createdAt).inSeconds.abs() <= 30,
+        );
+        if (matchedIndex >= 0) {
+          recentUnkeyedUsers.removeAt(matchedIndex);
+          _pendingPayloads.remove(msg.requestId);
+          changed = true;
+          continue;
+        }
+      }
+      remaining.add(msg);
+    }
+
+    if (!changed) return pending;
+    return remaining.isEmpty
+        ? const <PendingUserMessage>[]
+        : List<PendingUserMessage>.unmodifiable(remaining);
+  }
+
+  static List<ChatItem> _computeStableSettledItems(
+    List<ChatItem> currentSettled,
+    List<ChatItem> incomingItems,
+  ) {
+    final hasLiveTail =
+        incomingItems.isNotEmpty &&
+        incomingItems.last is AssistantChatItem &&
+        (incomingItems.last as AssistantChatItem).streaming;
+    final settledCount = hasLiveTail ? incomingItems.length - 1 : incomingItems.length;
+
+    if (currentSettled.length == settledCount) {
+      var identicalPrefix = true;
+      for (var i = 0; i < settledCount; i++) {
+        if (!identical(currentSettled[i], incomingItems[i])) {
+          identicalPrefix = false;
+          break;
+        }
+      }
+      if (identicalPrefix) return currentSettled;
+    }
+
+    if (!hasLiveTail) return incomingItems;
+    if (settledCount == 0) return const <ChatItem>[];
+    return List<ChatItem>.unmodifiable(incomingItems.sublist(0, settledCount));
   }
 
   static bool _sameTodoList(List<TodoItem> current, List<TodoItem>? incoming) {
@@ -524,12 +1040,25 @@ class ChatController extends Notifier<ChatViewState> {
   void _syncRunningActivity(bool running, {required bool isLocalHost}) {
     _lastReportedRunning = running;
     if (isLocalHost) {
-      unawaited(ref.read(runtimeStatusProvider.notifier).setTurnRunning(running));
+      try {
+        unawaited(ref.read(runtimeStatusProvider.notifier).setTurnRunning(running));
+      } on Object {
+        // Ignore if runtimeStatusProvider is unavailable during teardown.
+      }
     }
     try {
       ref.read(engineHibernatedProvider.notifier).onTurnActivityChanged(running);
     } on Object {
       // Ignore if auto-hibernate provider is not active in isolated tests.
+    }
+  }
+
+  ChatTelemetryController? _telemetry() {
+    if (!ref.mounted) return null;
+    try {
+      return ref.read(chatTelemetryProvider.notifier);
+    } on Object {
+      return null;
     }
   }
 
@@ -553,6 +1082,7 @@ class ChatController extends Notifier<ChatViewState> {
     String text, {
     List<PromptImage> images = const [],
     List<({String name, Uint8List bytes})> files = const [],
+    String? retryRequestId,
   }) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty && images.isEmpty && files.isEmpty) return;
@@ -567,23 +1097,103 @@ class ChatController extends Notifier<ChatViewState> {
       return;
     }
 
+    final connGen = _connectionGen;
     final hadSession = (state.sessionId ?? ref.read(activeSessionIdProvider)) != null;
     final pendingProvider = state.currentProvider;
     final pendingModel = state.currentModel;
     final pendingEffort = state.currentReasoningEffort;
     final defaultSelection = state.catalog?.defaultSelection;
+    final isSlashCommand = trimmed.startsWith('/') && images.isEmpty && files.isEmpty;
 
-    state = state.copyWith(sending: true, clearError: true, clearLastFailedPrompt: true);
+    String? requestId;
+    if (!isSlashCommand) {
+      requestId = retryRequestId ?? _uuidV4();
+      final pendingEntry = PendingUserMessage(
+        requestId: requestId,
+        text: trimmed.isEmpty ? '' : text,
+        imageCount: images.length,
+        fileCount: files.length,
+        createdAt: DateTime.now(),
+      );
+      _pendingPayloads[requestId] = _PendingPayload(
+        requestId: requestId,
+        text: text,
+        images: images,
+        files: files,
+      );
+
+      final updatedPending = <PendingUserMessage>[
+        for (final existing in state.pendingMessages)
+          if (existing.requestId != requestId) existing,
+        pendingEntry,
+      ];
+
+      // 0ms optimistic instant echo before any network round-trip.
+      state = state.copyWith(
+        sending: true,
+        pendingMessages: List<PendingUserMessage>.unmodifiable(updatedPending),
+        clearError: true,
+        clearLastFailedPrompt: true,
+        clearCommandNotice: true,
+      );
+      _telemetry()?.onTurnStarted();
+    } else {
+      state = state.copyWith(
+        sending: true,
+        clearError: true,
+        clearLastFailedPrompt: true,
+        clearCommandNotice: true,
+      );
+    }
+
+    var activeWatchGen = _watchGen;
 
     try {
       var sid = state.sessionId ?? ref.read(activeSessionIdProvider);
       if (sid == null) {
-        final created = await ref.read(sessionsProvider.notifier).createSession();
-        if (!ref.mounted) return;
-        if (created == null || created.sessionId.isEmpty) {
-          throw StateError('Failed to create a new session.');
+        final createWatchGen = activeWatchGen;
+        _creatingSessionForSend = true;
+        String? handoffSessionId;
+        final String createdSessionId;
+        try {
+          String? effectiveCwd;
+          if (ref.read(connectionProvider).host.isLocal) {
+            try {
+              final localDir = ref.read(runtimeStatusProvider).workspaceDir;
+              if (localDir != null && localDir.isNotEmpty) {
+                effectiveCwd = localDir;
+              }
+            } on Object {
+              // Ignore if runtimeStatusProvider is unavailable in isolated tests.
+            }
+          }
+          final created = await client.createSession(cwd: effectiveCwd);
+          if (!ref.mounted || connGen != _connectionGen) return;
+          if (created.sessionId.isEmpty) {
+            throw StateError('Failed to create a new session.');
+          }
+          // If an unrelated session switch occurred while creating the session,
+          // abandon this optimistic send without disturbing the target session.
+          if (createWatchGen != _watchGen || _boundSessionId != null) {
+            unawaited(ref.read(sessionsProvider.notifier).refresh());
+            return;
+          }
+          createdSessionId = created.sessionId;
+          handoffSessionId = createdSessionId;
+          _createdSessionIdForSend = createdSessionId;
+          ref.read(activeSessionIdProvider.notifier).select(createdSessionId);
+        } finally {
+          if (handoffSessionId != null && _createdSessionIdForSend == handoffSessionId) {
+            _createdSessionIdForSend = null;
+          }
+          if (createWatchGen == _watchGen || handoffSessionId != null) {
+            _creatingSessionForSend = false;
+          }
         }
-        sid = created.sessionId;
+        sid = createdSessionId;
+        unawaited(ref.read(sessionsProvider.notifier).refresh());
+        if (!ref.mounted || connGen != _connectionGen || _boundSessionId != sid) return;
+        activeWatchGen = _watchGen;
 
         if (!hadSession && pendingProvider != null && pendingModel != null) {
           final matchesDefault =
@@ -602,17 +1212,28 @@ class ChatController extends Notifier<ChatViewState> {
             } on Object {
               // Keep sending even if applying pre-selected model failed.
             }
+            if (!ref.mounted ||
+                connGen != _connectionGen ||
+                activeWatchGen != _watchGen ||
+                _boundSessionId != sid) {
+              return;
+            }
           }
         }
       }
 
-      if (trimmed.startsWith('/') && images.isEmpty && files.isEmpty) {
+      if (isSlashCommand) {
         final result = await client.executeCommand(sid, trimmed);
-        if (!ref.mounted) return;
+        if (!ref.mounted || connGen != _connectionGen || activeWatchGen != _watchGen) return;
+        final resultText = result.text?.trim();
         state = state.copyWith(
           sending: false,
-          error: result.success ? null : (result.text ?? 'Command failed: $trimmed'),
+          error: result.success
+              ? null
+              : (resultText != null && resultText.isNotEmpty ? resultText : 'Command failed: $trimmed'),
           clearError: result.success,
+          commandNotice: result.success && resultText != null && resultText.isNotEmpty ? resultText : null,
+          clearCommandNotice: !(result.success && resultText != null && resultText.isNotEmpty),
           lastFailedPrompt: result.success ? null : trimmed,
           clearLastFailedPrompt: result.success,
         );
@@ -621,16 +1242,24 @@ class ChatController extends Notifier<ChatViewState> {
 
       final receiptIds = <String>[];
       final workspacePaths = <String>[];
-      for (final file in files) {
-        if (client.carrier is DshHttpCarrier || client.supportsEndpoint('fileUploads/upload')) {
-          final receipt = await client.uploadFile(sid, file.bytes, name: file.name);
-          receiptIds.add(receipt.receiptId);
-        } else if (client.supportsWorkspaceUpload) {
-          final uploaded = await client.uploadWorkspaceFile(sid, file.bytes, name: file.name);
-          workspacePaths.add(uploaded.path);
+      if (files.isNotEmpty) {
+        final useReceiptUpload =
+            client.carrier is DshHttpCarrier ||
+            client.supportsEndpoint('fileUploads/upload') ||
+            !client.supportsWorkspaceUpload;
+
+        if (useReceiptUpload) {
+          final receipts = await Future.wait([
+            for (final file in files) client.uploadFile(sid, file.bytes, name: file.name),
+          ]);
+          if (!ref.mounted || connGen != _connectionGen || activeWatchGen != _watchGen) return;
+          receiptIds.addAll(receipts.map((r) => r.receiptId));
         } else {
-          final receipt = await client.uploadFile(sid, file.bytes, name: file.name);
-          receiptIds.add(receipt.receiptId);
+          final uploaded = await Future.wait([
+            for (final file in files) client.uploadWorkspaceFile(sid, file.bytes, name: file.name),
+          ]);
+          if (!ref.mounted || connGen != _connectionGen || activeWatchGen != _watchGen) return;
+          workspacePaths.addAll(uploaded.map((u) => u.path));
         }
       }
 
@@ -645,14 +1274,25 @@ class ChatController extends Notifier<ChatViewState> {
         promptText,
         images: images,
         fileReceiptIds: receiptIds,
+        requestId: requestId,
       );
-      if (!ref.mounted) return;
+      if (!ref.mounted || connGen != _connectionGen || activeWatchGen != _watchGen) return;
       state = state.copyWith(sending: false);
     } on Object catch (error) {
-      if (!ref.mounted) return;
+      if (!ref.mounted || connGen != _connectionGen || activeWatchGen != _watchGen) return;
+      final formatted = _formatError(error);
+      List<PendingUserMessage> updatedPending = state.pendingMessages;
+      if (requestId != null) {
+        updatedPending = List<PendingUserMessage>.unmodifiable([
+          for (final msg in state.pendingMessages)
+            if (msg.requestId == requestId) msg.copyWith(error: formatted) else msg,
+        ]);
+        _telemetry()?.onTurnEnded();
+      }
       state = state.copyWith(
         sending: false,
-        error: _formatError(error),
+        pendingMessages: updatedPending,
+        error: formatted,
         lastFailedPrompt: trimmed.isNotEmpty ? trimmed : null,
         clearLastFailedPrompt: trimmed.isEmpty,
       );
@@ -663,11 +1303,13 @@ class ChatController extends Notifier<ChatViewState> {
     final client = ref.read(connectionProvider).client;
     final sid = state.sessionId ?? ref.read(activeSessionIdProvider);
     if (client == null || sid == null) return;
+    final connGen = _connectionGen;
+    final watchGen = _watchGen;
 
     try {
       await client.cancel(sid);
     } on Object catch (error) {
-      if (ref.mounted) {
+      if (ref.mounted && connGen == _connectionGen && watchGen == _watchGen) {
         state = state.copyWith(error: _formatError(error));
       }
     }
@@ -676,11 +1318,13 @@ class ChatController extends Notifier<ChatViewState> {
   Future<void> respondApproval(ApprovalRequest req, ApprovalDecision decision) async {
     final client = ref.read(connectionProvider).client;
     if (client == null) return;
+    final connGen = _connectionGen;
+    final watchGen = _watchGen;
 
     try {
       await client.respondApproval(req, decision);
     } on Object catch (error) {
-      if (ref.mounted) {
+      if (ref.mounted && connGen == _connectionGen && watchGen == _watchGen) {
         state = state.copyWith(error: _formatError(error));
       }
     }
@@ -689,11 +1333,13 @@ class ChatController extends Notifier<ChatViewState> {
   Future<void> answerQuestion(UserQuestionRequest req, List<QuestionAnswer> answers) async {
     final client = ref.read(connectionProvider).client;
     if (client == null) return;
+    final connGen = _connectionGen;
+    final watchGen = _watchGen;
 
     try {
       await client.answerQuestion(req, answers);
     } on Object catch (error) {
-      if (ref.mounted) {
+      if (ref.mounted && connGen == _connectionGen && watchGen == _watchGen) {
         state = state.copyWith(error: _formatError(error));
       }
     }
@@ -702,13 +1348,176 @@ class ChatController extends Notifier<ChatViewState> {
   Future<void> rejectQuestion(UserQuestionRequest req) async {
     final client = ref.read(connectionProvider).client;
     if (client == null) return;
+    final connGen = _connectionGen;
+    final watchGen = _watchGen;
 
     try {
       await client.rejectQuestion(req);
     } on Object catch (error) {
-      if (ref.mounted) {
+      if (ref.mounted && connGen == _connectionGen && watchGen == _watchGen) {
         state = state.copyWith(error: _formatError(error));
       }
+    }
+  }
+
+  /// Forks just before the latest user prompt and resends it to generate a fresh reply.
+  Future<void> regenerateLastTurn() async {
+    if (state.running || state.sending || _forking) return;
+    UserChatItem? lastUser;
+    for (final item in state.items.reversed) {
+      if (item is UserChatItem) {
+        lastUser = item;
+        break;
+      }
+    }
+    if (lastUser == null) return;
+    final promptText = lastUser.text.trim();
+    if (promptText.isEmpty) {
+      state = state.copyWith(error: 'Cannot regenerate an attachment-only message.');
+      return;
+    }
+    await editAndResend(lastUser, lastUser.text);
+  }
+
+  /// Forks the session immediately before [item] and sends [newText] on the fork.
+  Future<void> editAndResend(UserChatItem item, String newText) async {
+    final trimmed = newText.trim();
+    if (trimmed.isEmpty || state.running || state.sending || _forking) return;
+
+    final client = ref.read(connectionProvider).client;
+    final sid = state.sessionId;
+    final transcript = _transcript;
+    if (client == null || sid == null || transcript == null) {
+      state = state.copyWith(error: 'Connect to a host before editing a message.');
+      return;
+    }
+
+    final connGen = _connectionGen;
+    final watchGen = _watchGen;
+    final savedProvider = state.currentProvider;
+    final savedModel = state.currentModel;
+    final savedEffort = state.currentReasoningEffort;
+    final sourceTitle = state.title;
+    final cutSeq = forkPointBeforePrompt(transcript.events, item.seq);
+
+    state = state.copyWith(clearError: true);
+    _forking = true;
+    var sendAfterFork = false;
+
+    try {
+      if (cutSeq != null) {
+        final outcome = await client.forkAt(
+          sid,
+          cutSeq,
+          sourceTitle: sourceTitle,
+          bumpTitle: false,
+        );
+        if (!ref.mounted || connGen != _connectionGen || watchGen != _watchGen) return;
+        ref.read(activeSessionIdProvider.notifier).select(outcome.sessionId);
+        unawaited(ref.read(sessionsProvider.notifier).refresh());
+        sendAfterFork = true;
+      } else {
+        // First prompt in the session with no preceding durable event: start fresh
+        // preserving the active model selection.
+        UserChatItem? firstUser;
+        for (final entry in state.items) {
+          if (entry is UserChatItem) {
+            firstUser = entry;
+            break;
+          }
+        }
+        if (firstUser != null && firstUser.seq == item.seq && !state.hasMoreHistory) {
+          ref.read(activeSessionIdProvider.notifier).select(null);
+          if (!ref.mounted || connGen != _connectionGen) return;
+          state = state.copyWith(
+            currentProvider: savedProvider,
+            currentModel: savedModel,
+            currentReasoningEffort: savedEffort,
+            clearReasoningEffort: savedEffort == null,
+          );
+          sendAfterFork = true;
+        } else {
+          state = state.copyWith(error: 'Load older history before editing this earlier message.');
+        }
+      }
+    } on Object catch (error) {
+      if (ref.mounted && connGen == _connectionGen && watchGen == _watchGen) {
+        state = state.copyWith(error: _formatError(error));
+      }
+    } finally {
+      _forking = false;
+    }
+
+    if (sendAfterFork) {
+      await sendMessage(newText);
+    }
+  }
+
+  /// Creates a new forked chat session branching immediately after [item].
+  Future<String?> branchFromItem(ChatItem item) async {
+    if (_forking) return null;
+    final client = ref.read(connectionProvider).client;
+    final sid = state.sessionId;
+    final transcript = _transcript;
+    if (client == null || sid == null || transcript == null) {
+      state = state.copyWith(error: 'Connect to a host before branching.');
+      return null;
+    }
+
+    final int? cutSeq = switch (item) {
+      final AssistantChatItem a when a.seq != null =>
+        forkPointAfterReply(transcript.events, a.seq!) ?? a.seq,
+      final UserChatItem u => u.seq,
+      final ToolChatItem t => t.seq,
+      final NoticeChatItem n => n.seq,
+      _ => null,
+    };
+
+    if (cutSeq == null) {
+      state = state.copyWith(error: 'Wait for this message to finish before branching.');
+      return null;
+    }
+
+    final connGen = _connectionGen;
+    final watchGen = _watchGen;
+    final sourceTitle = state.title;
+    state = state.copyWith(clearError: true);
+    _forking = true;
+
+    try {
+      final outcome = await client.forkAt(
+        sid,
+        cutSeq,
+        sourceTitle: sourceTitle,
+        bumpTitle: true,
+      );
+      if (!ref.mounted || connGen != _connectionGen || watchGen != _watchGen) return null;
+      ref.read(activeSessionIdProvider.notifier).select(outcome.sessionId);
+      unawaited(ref.read(sessionsProvider.notifier).refresh());
+      return outcome.sessionId;
+    } on Object catch (error) {
+      if (ref.mounted && connGen == _connectionGen && watchGen == _watchGen) {
+        state = state.copyWith(error: _formatError(error));
+      }
+      return null;
+    } finally {
+      _forking = false;
+    }
+  }
+
+  /// Fetches user-invocable slash skills from the connected host for the active session.
+  Future<List<SkillInfo>> fetchAvailableSkills() async {
+    final client = ref.read(connectionProvider).client;
+    final sid = state.sessionId ?? ref.read(activeSessionIdProvider);
+    if (client == null || sid == null) return const [];
+    final connGen = _connectionGen;
+
+    try {
+      final skills = await client.listSkills(sid);
+      if (!ref.mounted || connGen != _connectionGen) return const [];
+      return skills;
+    } on Object {
+      return const [];
     }
   }
 
@@ -720,6 +1529,8 @@ class ChatController extends Notifier<ChatViewState> {
     final previousProvider = state.currentProvider;
     final previousModel = state.currentModel;
     final previousEffort = state.currentReasoningEffort;
+    final connGen = _connectionGen;
+    final watchGen = _watchGen;
 
     state = state.copyWith(
       currentProvider: provider,
@@ -740,7 +1551,7 @@ class ChatController extends Notifier<ChatViewState> {
         model: model,
         reasoningEffort: reasoningEffort,
       );
-      if (!ref.mounted) return;
+      if (!ref.mounted || connGen != _connectionGen || watchGen != _watchGen) return;
       state = state.copyWith(
         currentProvider: selected.provider,
         currentModel: selected.model,
@@ -749,7 +1560,7 @@ class ChatController extends Notifier<ChatViewState> {
         clearError: true,
       );
     } on Object catch (error) {
-      if (ref.mounted) {
+      if (ref.mounted && connGen == _connectionGen && watchGen == _watchGen) {
         state = state.copyWith(
           currentProvider: previousProvider,
           currentModel: previousModel,
@@ -765,10 +1576,11 @@ class ChatController extends Notifier<ChatViewState> {
   Future<void> refreshModels() async {
     final client = ref.read(connectionProvider).client;
     if (client == null) return;
+    final connGen = _connectionGen;
 
     try {
       final catalog = await client.listModels();
-      if (!ref.mounted) return;
+      if (!ref.mounted || connGen != _connectionGen) return;
       final defaultSelection = catalog.defaultSelection;
       state = state.copyWith(
         catalog: catalog,
@@ -778,87 +1590,38 @@ class ChatController extends Notifier<ChatViewState> {
         clearError: true,
       );
     } on Object catch (error) {
-      if (ref.mounted) {
+      if (ref.mounted && connGen == _connectionGen) {
         state = state.copyWith(error: _formatError(error));
       }
       rethrow;
     }
   }
 
-  bool get canToggleDeepThink {
-    final activeModel = _activeModelInfo();
-    if (activeModel == null) return false;
-    if (activeModel.efforts.any((e) => e.id != 'off')) {
-      return true;
-    }
-    return _findPairedDeepThinkModel(activeModel) != null;
-  }
+  bool get canToggleDeepThink => canToggleDeepThinkFor(
+    catalog: state.catalog,
+    currentProvider: state.currentProvider,
+    currentModel: state.currentModel,
+  );
 
-  bool get isDeepThinkActive {
-    final activeModel = _activeModelInfo();
-    if (activeModel != null && activeModel.efforts.isNotEmpty) {
-      final effort = state.currentReasoningEffort ?? activeModel.defaultEffort;
-      return effort != null && effort.isNotEmpty && effort != 'off';
-    }
-    final modelId = activeModel?.id ?? state.currentModel ?? state.catalog?.defaultSelection?.model;
-    if (modelId != null && modelId.isNotEmpty) {
-      return _isReasonerModelId(modelId);
-    }
-    return false;
-  }
+  bool get isDeepThinkActive => isDeepThinkActiveFor(
+    catalog: state.catalog,
+    currentProvider: state.currentProvider,
+    currentModel: state.currentModel,
+    currentReasoningEffort: state.currentReasoningEffort,
+  );
 
   Future<void> toggleDeepThink() async {
-    final activeModel = _activeModelInfo();
-    if (activeModel == null) return;
-
-    final nonOffEfforts = [
-      for (final effort in activeModel.efforts)
-        if (effort.id.isNotEmpty && effort.id != 'off') effort,
-    ];
-
-    if (nonOffEfforts.isNotEmpty) {
-      if (isDeepThinkActive) {
-        final hasOff = activeModel.efforts.any((e) => e.id == 'off');
-        if (hasOff) {
-          await _selectModelSafely(
-            provider: activeModel.provider,
-            model: activeModel.id,
-            reasoningEffort: 'off',
-          );
-          return;
-        }
-        final pairedNonReasoner = _findPairedNonReasonerModel(
-          activeModel,
-          requireCanDisableReasoning: !_isReasonerModelId(activeModel.id),
-        );
-        if (pairedNonReasoner != null) {
-          await _selectModelSafely(
-            provider: pairedNonReasoner.provider,
-            model: pairedNonReasoner.id,
-            reasoningEffort: _defaultOffEffortFor(pairedNonReasoner),
-          );
-        }
-        return;
-      }
-
-      final targetEffort = _pickEnableEffort(activeModel, nonOffEfforts);
-      await _selectModelSafely(
-        provider: activeModel.provider,
-        model: activeModel.id,
-        reasoningEffort: targetEffort,
-      );
-      return;
-    }
-
-    final paired = _findPairedDeepThinkModel(activeModel);
-    if (paired == null) return;
-
-    final switchingToReasoner = _isReasonerModelId(paired.id);
-    final pairedEffort = switchingToReasoner ? _defaultOnEffortFor(paired) : _defaultOffEffortFor(paired);
+    final target = computeDeepThinkToggleTarget(
+      catalog: state.catalog,
+      currentProvider: state.currentProvider,
+      currentModel: state.currentModel,
+      currentReasoningEffort: state.currentReasoningEffort,
+    );
+    if (target == null) return;
     await _selectModelSafely(
-      provider: paired.provider,
-      model: paired.id,
-      reasoningEffort: pairedEffort,
+      provider: target.provider,
+      model: target.model,
+      reasoningEffort: target.reasoningEffort,
     );
   }
 
@@ -887,6 +1650,8 @@ class ChatController extends Notifier<ChatViewState> {
       return;
     }
 
+    final connGen = _connectionGen;
+    final watchGen = _watchGen;
     state = state.copyWith(loadingHistory: true, clearError: true);
     try {
       final page = await client.history(
@@ -896,13 +1661,20 @@ class ChatController extends Notifier<ChatViewState> {
         maxMessages: 200,
         turnWindow: const TurnWindow(50, 2),
       );
-      if (!ref.mounted || !identical(_transcript, transcript)) return;
+      if (!ref.mounted ||
+          connGen != _connectionGen ||
+          watchGen != _watchGen ||
+          !identical(_transcript, transcript)) {
+        return;
+      }
       transcript.prependHistory(page);
       final items = List<ChatItem>.unmodifiable(transcript.items);
+      final settledItems = _computeStableSettledItems(const <ChatItem>[], items);
       final todos = List<TodoItem>.unmodifiable(transcript.todos ?? const <TodoItem>[]);
       final lastUsage = _extractLastUsage(items);
       state = state.copyWith(
         items: items,
+        settledItems: settledItems,
         todos: todos,
         lastUsage: lastUsage,
         clearLastUsage: lastUsage == null,
@@ -910,7 +1682,7 @@ class ChatController extends Notifier<ChatViewState> {
         loadingHistory: false,
       );
     } on Object catch (error) {
-      if (!ref.mounted) return;
+      if (!ref.mounted || connGen != _connectionGen || watchGen != _watchGen) return;
       state = state.copyWith(loadingHistory: false, error: _formatError(error));
     }
   }
@@ -931,161 +1703,247 @@ class ChatController extends Notifier<ChatViewState> {
     }
   }
 
-  ModelInfo? _activeModelInfo() {
-    final catalog = state.catalog;
-    if (catalog == null) return null;
+  // ---------------------------------------------------------------------------
+  // Persistent SWR Cold-Start Chat Preview (feather.cache.chat_preview.v1.<hostId>)
 
-    final providerId = state.currentProvider ?? catalog.defaultSelection?.provider;
-    final modelId = state.currentModel ?? catalog.defaultSelection?.model;
-    if (modelId == null || modelId.isEmpty) return null;
-
-    if (providerId != null && providerId.isNotEmpty) {
-      for (final group in catalog.groups) {
-        if (group.id != providerId) continue;
-        for (final model in group.models) {
-          if (model.id == modelId) return model;
-        }
-      }
+  SharedPreferences? _tryReadPrefs() {
+    try {
+      return ref.read(sharedPreferencesProvider);
+    } on Object {
+      return null;
     }
-    for (final model in catalog.models) {
-      if (model.id == modelId) return model;
-    }
-    return null;
   }
 
-  List<ModelInfo> _sameProviderSiblings(ModelInfo active) {
-    final catalog = state.catalog;
-    if (catalog == null) return const [];
-    for (final group in catalog.groups) {
-      if (group.id == active.provider) {
-        return [
-          for (final model in group.models)
-            if (model.id != active.id) model,
-        ];
-      }
+  void _schedulePreviewSave() {
+    if (!ref.mounted || state.isCachedPreview || state.sessionId == null || state.items.isEmpty) {
+      return;
     }
-    return [
-      for (final model in catalog.models)
-        if (model.provider == active.provider && model.id != active.id) model,
-    ];
+    final sid = state.sessionId!;
+    final startIndex = state.items.length > _kMaxPreviewItems
+        ? state.items.length - _kMaxPreviewItems
+        : 0;
+    final slice = state.items.sublist(startIndex);
+    final payload = <String, Object?>{
+      'v': 1,
+      'sessionId': sid,
+      if (state.title != null && state.title!.isNotEmpty) 'title': state.title,
+      if (state.currentProvider != null) 'provider': state.currentProvider,
+      if (state.currentModel != null) 'model': state.currentModel,
+      if (state.currentReasoningEffort != null) 'reasoningEffort': state.currentReasoningEffort,
+      'items': [for (final item in slice) _encodePreviewItem(item)],
+    };
+    _pendingPreviewKey = '$_kChatPreviewKeyPrefix$_boundHostId';
+    _pendingPreviewJson = jsonEncode(payload);
+    _previewSaveTimer?.cancel();
+    _previewSaveTimer = Timer(_kPreviewSaveDebounce, () {
+      _previewSaveTimer = null;
+      _flushPreviewSaveNow();
+    });
   }
 
-  ModelInfo? _findPairedDeepThinkModel(ModelInfo active) {
-    if (_isReasonerModelId(active.id)) {
-      return _findPairedNonReasonerModel(active);
-    }
-    return _findPairedReasonerModel(active);
+  void _flushPreviewSaveNow() {
+    _previewSaveTimer?.cancel();
+    _previewSaveTimer = null;
+    final key = _pendingPreviewKey;
+    final encoded = _pendingPreviewJson;
+    _pendingPreviewKey = null;
+    _pendingPreviewJson = null;
+    if (key == null || encoded == null) return;
+    final prefs = _prefs;
+    if (prefs == null) return;
+    unawaited(prefs.setString(key, encoded).catchError((Object _) => false));
   }
 
-  ModelInfo? _findPairedReasonerModel(ModelInfo active) {
-    final candidates = [
-      for (final model in _sameProviderSiblings(active))
-        if (_isReasonerModelId(model.id)) model,
-    ];
-    if (candidates.isEmpty) return null;
-
-    final stem = _stripModelSuffix(active.id);
-    for (final suffix in const ['-reasoner', '-r1', '-thinking']) {
-      final target = '$stem$suffix';
-      for (final candidate in candidates) {
-        if (candidate.id.toLowerCase() == target) return candidate;
-      }
-    }
-    for (final candidate in candidates) {
-      final id = candidate.id.toLowerCase();
-      if (id.startsWith('$stem-') || id.startsWith('$stem/')) return candidate;
-    }
-    final slashIdx = active.id.indexOf('/');
-    if (slashIdx > 0) {
-      final vendorPrefix = active.id.substring(0, slashIdx + 1).toLowerCase();
-      for (final candidate in candidates) {
-        if (candidate.id.toLowerCase().startsWith(vendorPrefix)) return candidate;
-      }
-    }
-    return candidates.first;
-  }
-
-  ModelInfo? _findPairedNonReasonerModel(
-    ModelInfo active, {
-    bool requireCanDisableReasoning = false,
+  _HydratedChatPreview? _readChatPreview(
+    String hostId, {
+    required String expectedSessionId,
   }) {
-    final allNonReasoners = [
-      for (final model in _sameProviderSiblings(active))
-        if (!_isReasonerModelId(model.id)) model,
-    ];
-    if (allNonReasoners.isEmpty) return null;
+    final prefs = _prefs;
+    if (prefs == null || hostId.isEmpty) return null;
+    final raw = prefs.getString('$_kChatPreviewKeyPrefix$hostId');
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      if (decoded['sessionId'] != expectedSessionId) return null;
+      final rawItems = decoded['items'];
+      if (rawItems is! List || rawItems.isEmpty) return null;
 
-    final disableable = [
-      for (final model in allNonReasoners)
-        if (model.efforts.isEmpty || model.efforts.any((e) => e.id == 'off')) model,
-    ];
-    final candidates = disableable.isNotEmpty
-        ? disableable
-        : (requireCanDisableReasoning ? const <ModelInfo>[] : allNonReasoners);
-    if (candidates.isEmpty) return null;
-
-    final stem = _stripModelSuffix(active.id);
-    for (final candidate in candidates) {
-      if (candidate.id.toLowerCase() == stem) return candidate;
-    }
-    final chatTarget = '$stem-chat';
-    for (final candidate in candidates) {
-      if (candidate.id.toLowerCase() == chatTarget) return candidate;
-    }
-    for (final candidate in candidates) {
-      final id = candidate.id.toLowerCase();
-      if (id.startsWith('$stem-') || id.startsWith('$stem/')) return candidate;
-    }
-    final slashIdx = active.id.indexOf('/');
-    if (slashIdx > 0) {
-      final vendorPrefix = active.id.substring(0, slashIdx + 1).toLowerCase();
-      for (final candidate in candidates) {
-        if (candidate.id.toLowerCase().startsWith(vendorPrefix)) return candidate;
+      final items = <ChatItem>[];
+      for (final entry in rawItems) {
+        if (items.length >= _kMaxPreviewItems) break;
+        final parsed = _decodePreviewItem(entry);
+        if (parsed != null) items.add(parsed);
       }
+      if (items.isEmpty) return null;
+
+      return _HydratedChatPreview(
+        sessionId: expectedSessionId,
+        items: List<ChatItem>.unmodifiable(items),
+        title: decoded['title'] is String ? decoded['title'] as String : null,
+        provider: decoded['provider'] is String ? decoded['provider'] as String : null,
+        model: decoded['model'] is String ? decoded['model'] as String : null,
+        reasoningEffort: decoded['reasoningEffort'] is String
+            ? decoded['reasoningEffort'] as String
+            : null,
+      );
+    } on Object {
+      return null;
     }
-    for (final candidate in candidates) {
-      if (candidate.id.toLowerCase().contains('chat')) return candidate;
+  }
+
+  static String _capPreviewText(String text) {
+    if (text.length <= _kMaxPreviewTextChars) return text;
+    return '${text.substring(0, _kMaxPreviewTextChars)}…';
+  }
+
+  static Map<String, Object?> _encodePreviewItem(ChatItem item) {
+    switch (item) {
+      case UserChatItem():
+        return {
+          'kind': 'user',
+          'seq': item.seq,
+          'timeMs': item.time.millisecondsSinceEpoch,
+          'text': _capPreviewText(item.text),
+          if (item.requestId != null) 'requestId': item.requestId,
+          // Store only attachment names/metadata — never base64 image/file blobs.
+          if (item.images.isNotEmpty)
+            'images': [
+              for (final img in item.images)
+                {
+                  'attachmentId': img.attachmentId,
+                  'mediaType': img.mediaType,
+                  if (img.name != null) 'name': img.name,
+                },
+            ],
+          if (item.files.isNotEmpty)
+            'files': [
+              for (final file in item.files)
+                {
+                  if (file.attachmentId != null) 'attachmentId': file.attachmentId,
+                  if (file.name != null) 'name': file.name,
+                  if (file.bytes != null) 'bytes': file.bytes,
+                },
+            ],
+        };
+      case AssistantChatItem():
+        return {
+          'kind': 'assistant',
+          'id': item.id,
+          if (item.rowKey != null) 'rowKey': item.rowKey,
+          if (item.seq != null) 'seq': item.seq,
+          if (item.time != null) 'timeMs': item.time!.millisecondsSinceEpoch,
+          'text': _capPreviewText(item.text),
+          'reasoning': _capPreviewText(item.reasoning),
+          if (item.interrupted) 'interrupted': true,
+          if (item.model != null) 'model': item.model,
+        };
+      case ToolChatItem():
+        return {
+          'kind': 'tool',
+          'callId': item.callId,
+          'name': item.name,
+          'arguments': _capPreviewText(item.arguments),
+          'status': item.status.name,
+          if (item.seq != null) 'seq': item.seq,
+          if (item.resultText.isNotEmpty) 'resultText': _capPreviewText(item.resultText),
+        };
+      case NoticeChatItem():
+        return {
+          'kind': 'notice',
+          'seq': item.seq,
+          'noticeKind': item.kind,
+          'text': _capPreviewText(item.text),
+        };
     }
-    return candidates.first;
   }
 
-  static bool _isReasonerModelId(String modelId) {
-    final lower = modelId.toLowerCase();
-    return lower.contains('reasoner') || lower.contains('-r1') || lower.contains('thinking');
-  }
-
-  static String _stripModelSuffix(String modelId) {
-    var lower = modelId.toLowerCase();
-    for (final suffix in const ['-reasoner', '-thinking', '-r1', '-chat']) {
-      if (lower.endsWith(suffix) && lower.length > suffix.length) {
-        lower = lower.substring(0, lower.length - suffix.length);
-        break;
-      }
+  static ChatItem? _decodePreviewItem(Object? raw) {
+    if (raw is! Map) return null;
+    final kind = raw['kind'];
+    switch (kind) {
+      case 'user':
+        final seq = raw['seq'] is num ? (raw['seq'] as num).toInt() : 0;
+        final timeMs = raw['timeMs'] is num ? (raw['timeMs'] as num).toInt() : 0;
+        final text = raw['text'] is String ? raw['text'] as String : '';
+        final rawImages = raw['images'];
+        final images = <ImageAttachment>[
+          if (rawImages is List)
+            for (final img in rawImages)
+              if (img is Map)
+                ImageAttachment(
+                  attachmentId: img['attachmentId'] is String ? img['attachmentId'] as String : '',
+                  mediaType: img['mediaType'] is String ? img['mediaType'] as String : 'image/png',
+                  name: img['name'] is String ? img['name'] as String : null,
+                ),
+        ];
+        final rawFiles = raw['files'];
+        final files = <FileAttachment>[
+          if (rawFiles is List)
+            for (final f in rawFiles)
+              if (f is Map)
+                FileAttachment(
+                  attachmentId: f['attachmentId'] is String ? f['attachmentId'] as String : null,
+                  name: f['name'] is String ? f['name'] as String : null,
+                  bytes: f['bytes'] is num ? (f['bytes'] as num).toInt() : null,
+                ),
+        ];
+        return UserChatItem(
+          seq: seq,
+          time: DateTime.fromMillisecondsSinceEpoch(timeMs),
+          text: text,
+          images: List<ImageAttachment>.unmodifiable(images),
+          files: List<FileAttachment>.unmodifiable(files),
+          requestId: raw['requestId'] is String ? raw['requestId'] as String : null,
+        );
+      case 'assistant':
+        final id = raw['id'] is String && (raw['id'] as String).isNotEmpty
+            ? raw['id'] as String
+            : 'preview_a';
+        final seq = raw['seq'] is num ? (raw['seq'] as num).toInt() : null;
+        final timeMs = raw['timeMs'] is num ? (raw['timeMs'] as num).toInt() : null;
+        return AssistantChatItem(
+          id: id,
+          rowKey: raw['rowKey'] is String ? raw['rowKey'] as String : null,
+          seq: seq,
+          time: timeMs != null ? DateTime.fromMillisecondsSinceEpoch(timeMs) : null,
+          text: raw['text'] is String ? raw['text'] as String : '',
+          reasoning: raw['reasoning'] is String ? raw['reasoning'] as String : '',
+          streaming: false,
+          interrupted: raw['interrupted'] == true,
+          model: raw['model'] is String ? raw['model'] as String : null,
+        );
+      case 'tool':
+        final callId = raw['callId'] is String ? raw['callId'] as String : '';
+        final name = raw['name'] is String ? raw['name'] as String : 'tool';
+        final statusName = raw['status'] is String ? raw['status'] as String : 'succeeded';
+        var status = ToolStatus.succeeded;
+        for (final candidate in ToolStatus.values) {
+          if (candidate.name == statusName) {
+            status = candidate;
+            break;
+          }
+        }
+        final resultText = raw['resultText'] is String ? raw['resultText'] as String : '';
+        return ToolChatItem(
+          callId: callId,
+          name: name,
+          arguments: raw['arguments'] is String ? raw['arguments'] as String : '',
+          status: status == ToolStatus.streaming || status == ToolStatus.running
+              ? ToolStatus.succeeded
+              : status,
+          seq: raw['seq'] is num ? (raw['seq'] as num).toInt() : null,
+          resultParts: resultText.isNotEmpty ? [TextPart(resultText)] : const [],
+        );
+      case 'notice':
+        return NoticeChatItem(
+          seq: raw['seq'] is num ? (raw['seq'] as num).toInt() : 0,
+          kind: raw['noticeKind'] is String ? raw['noticeKind'] as String : 'info',
+          text: raw['text'] is String ? raw['text'] as String : '',
+        );
+      default:
+        return null;
     }
-    return lower;
-  }
-
-  static String _pickEnableEffort(ModelInfo model, List<ReasoningEffort> nonOffEfforts) {
-    if (nonOffEfforts.any((e) => e.id == 'medium')) return 'medium';
-    final defaultEffort = model.defaultEffort;
-    if (defaultEffort != null && defaultEffort.isNotEmpty && defaultEffort != 'off') {
-      return defaultEffort;
-    }
-    return nonOffEfforts.first.id;
-  }
-
-  static String? _defaultOnEffortFor(ModelInfo model) {
-    final nonOff = [
-      for (final effort in model.efforts)
-        if (effort.id.isNotEmpty && effort.id != 'off') effort,
-    ];
-    if (nonOff.isEmpty) return model.defaultEffort;
-    return _pickEnableEffort(model, nonOff);
-  }
-
-  static String? _defaultOffEffortFor(ModelInfo model) {
-    if (model.efforts.any((e) => e.id == 'off')) return 'off';
-    return null;
   }
 
   static TokenUsage? _extractLastUsage(List<ChatItem> items) {
