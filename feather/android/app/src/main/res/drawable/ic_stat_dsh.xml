@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Status-bar notification icon: original DSH Feather silhouette fitted in the 22dp live area. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M20.941,1.039C22.287,3.573 22.129,7.137 20.862,10.147C19.436,10.463 17.298,11.255 16.189,12.127C17.852,12.127 19.595,12.483 20.387,12.998C19.595,17.749 16.348,21.947 11.437,22.66C7.874,23.174 4.31,22.66 1.617,22.976C1.063,23.016 0.825,22.58 1.142,22.066C1.775,21.076 2.171,20.125 2.092,19.096C1.538,15.849 2.488,12.047 5.102,8.879C6.606,8.8 8.666,8.483 9.853,8.167C8.349,7.454 7.082,6.9 6.606,6.504C10.012,2.94 15.318,0.801 20.941,1.039Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M21.258,17.908C22.22,17.908 23,18.688 23,19.65C23,20.612 22.22,21.392 21.258,21.392C20.295,21.392 19.515,20.612 19.515,19.65C19.515,18.688 20.295,17.908 21.258,17.908Z" />
+</vector>

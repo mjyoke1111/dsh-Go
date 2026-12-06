@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="18 18 72 72">
+<defs>
+  <linearGradient id="bg" gradientUnits="userSpaceOnUse" x1="7.57" y1="-5.87" x2="100.43" y2="113.87">
+    <stop offset="0" stop-color="#4D6BFE"/>
+    <stop offset="1" stop-color="#2B46D9"/>
+  </linearGradient>
+  <linearGradient id="f-body" gradientUnits="userSpaceOnUse" x1="28" y1="78" x2="76" y2="26">
+    <stop offset="0" stop-color="#D8E5FF"/>
+    <stop offset="1" stop-color="#FFFFFF"/>
+  </linearGradient>
+  <linearGradient id="f-fin" gradientUnits="userSpaceOnUse" x1="32" y1="68" x2="74" y2="28">
+    <stop offset="0" stop-color="#EEF4FF"/>
+    <stop offset="1" stop-color="#FFFFFF"/>
+  </linearGradient>
+  <linearGradient id="f-belly" gradientUnits="userSpaceOnUse" x1="34" y1="76" x2="72" y2="56">
+    <stop offset="0" stop-color="#C3D6FF"/>
+    <stop offset="1" stop-color="#EAF1FF"/>
+  </linearGradient>
+  <radialGradient id="f-bubble" gradientUnits="userSpaceOnUse" cx="76" cy="70.5" r="6">
+    <stop offset="0" stop-color="#FFFFFF"/>
+    <stop offset="1" stop-color="#CFE0FF"/>
+  </radialGradient>
+  <clipPath id="clip"><path d="M34.5,18C34.5,18 73.5,18 73.5,18C82.613,18 90,25.387 90,34.5C90,34.5 90,73.5 90,73.5C90,82.613 82.613,90 73.5,90C73.5,90 34.5,90 34.5,90C25.387,90 18,82.613 18,73.5C18,73.5 18,34.5 18,34.5C18,25.387 25.387,18 34.5,18Z"/></clipPath>
+</defs>
+<g clip-path="url(#clip)">
+  <rect x="0" y="0" width="108" height="108" fill="url(#bg)"/>
+  <path d="M76.4,25C79.8,31.4 79.4,40.4 76.2,48C72.6,48.8 67.2,50.8 64.4,53C68.6,53 73,53.9 75,55.2C73,67.2 64.8,77.8 52.4,79.6C43.4,80.9 34.4,79.6 27.6,80.4C26.2,80.5 25.6,79.4 26.4,78.1C28,75.6 29,73.2 28.8,70.6C27.4,62.4 29.8,52.8 36.4,44.8C40.2,44.6 45.4,43.8 48.4,43C44.6,41.2 41.4,39.8 40.2,38.8C48.8,29.8 62.2,24.4 76.4,25Z" fill="url(#f-body)"/>
+  <path d="M74.8,26.8C77.2,32.2 77,39.2 74.6,46.2C67,48.6 57.6,52.6 47.8,58.6C40,63.4 34.4,68.4 30.8,72.4C29.8,64.4 31.8,55 37.8,46.8C41.8,46.4 47,45.2 51.2,43.4C47.2,41 44,39.6 42.8,38.8C50.6,31.4 62.6,26.4 74.8,26.8Z" fill="url(#f-fin)"/>
+  <path d="M72.8,56.6C70.8,66.2 63.4,75.8 52.2,77.7C44.6,78.9 37.6,78 32.6,76.6C37.4,71 44.4,65 53.2,60C60.4,55.8 67.4,54.8 72.8,56.6Z" fill="url(#f-belly)"/>
+  <path d="M77.2,67.6C79.63,67.6 81.6,69.57 81.6,72C81.6,74.43 79.63,76.4 77.2,76.4C74.77,76.4 72.8,74.43 72.8,72C72.8,69.57 74.77,67.6 77.2,67.6Z" fill="url(#f-bubble)"/>
+</g>
+</svg>

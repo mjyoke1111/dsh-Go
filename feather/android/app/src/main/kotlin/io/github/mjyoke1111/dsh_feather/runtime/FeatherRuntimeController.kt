@@ -1,0 +1,585 @@
+package io.github.mjyoke1111.dsh_feather.runtime
+
+import android.app.ActivityManager
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import java.io.File
+import java.util.concurrent.Executors
+
+/**
+ * Process-wide singleton coordinating DSH Feather's local runtime lifecycle:
+ * on-demand download & SHA-256 verification, extraction, process launch,
+ * backend fallback (`direct` -> `tawcroot` -> `proot`), WakeLock policy,
+ * redacted log ring buffer, and `RuntimeStatus` broadcasts matching
+ * `feather/lib/core/runtime_contract.dart`.
+ */
+class FeatherRuntimeController private constructor(private val app: Context) {
+
+    enum class RuntimePhase(val wire: String) {
+        NOT_INSTALLED("not_installed"),
+        DOWNLOADING("downloading"),
+        EXTRACTING("extracting"),
+        INSTALLED("installed"),
+        STARTING("starting"),
+        RUNNING("running"),
+        STOPPING("stopping"),
+        ERROR("error"),
+    }
+
+    fun interface StatusListener {
+        fun onStatus(snapshot: Map<String, Any?>)
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "feather-runtime-worker") }
+    private val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val downloader = FeatherRuntimeDownloader()
+
+    private val stateLock = Any()
+    private val logLock = Any()
+    private val listenersLock = Any()
+
+    private val listeners = LinkedHashSet<StatusListener>()
+    private val logRing = ArrayDeque<String>(FeatherDshProcess.MAX_LOG_LINES)
+
+    private val totalMemoryBytes: Long?
+    private val lowRamDevice: Boolean
+    val v8HeapCapMb: Int
+
+    private val wakeLockPolicy = WakeLockPolicy(
+        onAcquire = { FeatherDshService.syncWakeLock(app) },
+        onRelease = { FeatherDshService.syncWakeLock(app) },
+    )
+
+    private var phase: RuntimePhase = RuntimePhase.NOT_INSTALLED
+    private var progress: Double = 0.0
+    private var downloadedBytes: Long = 0L
+    private var totalBytes: Long = FeatherRuntimeDownloader.ROOTFS_SIZE_BYTES
+    private var detail: String? = null
+    private var baseUrl: String? = null
+    private var token: String? = null
+    private var installedVersion: String? = null
+    private var dshVersion: String? = null
+    private var errorMessage: String? = null
+    private var launchMethod: FeatherLaunch.LaunchMethod? = null
+
+    private var activeProcess: FeatherDshProcess? = null
+    private var operationGen: Int = 0
+
+    init {
+        val (memBytes, lowRam) = runCatching {
+            val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val info = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(info)
+            info.totalMem.takeIf { it > 0L } to am.isLowRamDevice
+        }.getOrDefault(null to false)
+        totalMemoryBytes = memBytes
+        lowRamDevice = lowRam
+        v8HeapCapMb = PerformanceRules.v8HeapCapMb(totalMemoryBytes, lowRamDevice)
+
+        val version = FeatherRuntimeDownloader.installedVersion(app)
+        val manifest = if (version != null) FeatherRuntimeDownloader.loadInstalledManifest(app) else null
+        if (version != null && manifest != null) {
+            installedVersion = version
+            dshVersion = manifest.dshVersion.ifEmpty { FeatherRuntimeDownloader.DSH_VERSION }
+            phase = RuntimePhase.INSTALLED
+        } else {
+            phase = RuntimePhase.NOT_INSTALLED
+        }
+    }
+
+    fun addStatusListener(listener: StatusListener) {
+        synchronized(listenersLock) { listeners += listener }
+    }
+
+    fun removeStatusListener(listener: StatusListener) {
+        synchronized(listenersLock) { listeners -= listener }
+    }
+
+    fun shouldHoldWakeLock(): Boolean = wakeLockPolicy.isHeld
+
+    fun setTurnRunning(running: Boolean) {
+        wakeLockPolicy.setTurnRunning(running)
+    }
+
+    fun logs(limit: Int = FeatherDshProcess.MAX_LOG_LINES): List<String> = synchronized(logLock) {
+        val capped = limit.coerceIn(0, FeatherDshProcess.MAX_LOG_LINES)
+        if (capped == 0) emptyList()
+        else if (logRing.size <= capped) logRing.toList()
+        else logRing.toList().takeLast(capped)
+    }
+
+    fun status(): Map<String, Any?> = synchronized(stateLock) {
+        snapshotLocked()
+    }
+
+    fun isInstalled(): Boolean = synchronized(stateLock) { isInstalledLocked() }
+
+    /**
+     * Installs the pinned arm64-v8a runtime on demand if not yet installed,
+     * then immediately boots `dsh web`.
+     */
+    fun installAndStart(callerEnv: Map<String, String> = emptyMap()) {
+        val gen: Int
+        val alreadyInstalled: Boolean
+        synchronized(stateLock) {
+            if (phase == RuntimePhase.RUNNING ||
+                phase == RuntimePhase.DOWNLOADING ||
+                phase == RuntimePhase.EXTRACTING ||
+                phase == RuntimePhase.STARTING ||
+                phase == RuntimePhase.STOPPING
+            ) {
+                return
+            }
+            alreadyInstalled = isInstalledLocked()
+            if (alreadyInstalled) {
+                gen = ++operationGen
+                phase = RuntimePhase.STARTING
+                progress = 0.0
+                detail = "Starting local engine..."
+                baseUrl = null
+                token = null
+                errorMessage = null
+                launchMethod = null
+            } else {
+                gen = ++operationGen
+                phase = RuntimePhase.DOWNLOADING
+                progress = 0.0
+                downloadedBytes = 0L
+                totalBytes = FeatherRuntimeDownloader.ROOTFS_SIZE_BYTES
+                detail = "Downloading manifest..."
+                baseUrl = null
+                token = null
+                errorMessage = null
+                launchMethod = null
+            }
+        }
+        broadcastStatus()
+
+        if (alreadyInstalled) {
+            worker.execute { startInternal(callerEnv, gen) }
+            return
+        }
+
+        worker.execute {
+            try {
+                val manifest = downloader.install(
+                    context = app,
+                    onDownloadProgress = { done, total ->
+                        val safeTotal = if (total > 0L) total else FeatherRuntimeDownloader.ROOTFS_SIZE_BYTES
+                        val doneMb = done / (1024L * 1024L)
+                        val totalMb = maxOf(safeTotal / (1024L * 1024L), 1L)
+                        val ratio = (done.toDouble() / safeTotal.toDouble()).coerceIn(0.0, 1.0)
+                        val shouldBroadcast = synchronized(stateLock) {
+                            if (gen != operationGen) return@synchronized false
+                            phase = RuntimePhase.DOWNLOADING
+                            downloadedBytes = done
+                            totalBytes = safeTotal
+                            progress = ratio
+                            detail = "Downloading $doneMb / $totalMb MB"
+                            true
+                        }
+                        if (shouldBroadcast) broadcastStatus()
+                    },
+                    onExtractProgress = { done, total ->
+                        val safeTotal = if (total > 0L) total else FeatherRuntimeDownloader.ROOTFS_SIZE_BYTES
+                        val pct = ((done * 100L) / safeTotal).toInt().coerceIn(0, 100)
+                        val ratio = (done.toDouble() / safeTotal.toDouble()).coerceIn(0.0, 1.0)
+                        val shouldBroadcast = synchronized(stateLock) {
+                            if (gen != operationGen) return@synchronized false
+                            phase = RuntimePhase.EXTRACTING
+                            downloadedBytes = done
+                            totalBytes = safeTotal
+                            progress = ratio
+                            detail = "Extracting $pct%"
+                            true
+                        }
+                        if (shouldBroadcast) broadcastStatus()
+                    },
+                    onLog = ::appendLog,
+                    isCancelled = { synchronized(stateLock) { gen != operationGen } },
+                )
+
+                val proceed = synchronized(stateLock) {
+                    if (gen != operationGen) return@synchronized false
+                    installedVersion = manifest.runtimeVersion
+                    dshVersion = manifest.dshVersion.ifEmpty { FeatherRuntimeDownloader.DSH_VERSION }
+                    phase = RuntimePhase.INSTALLED
+                    progress = 1.0
+                    detail = "Runtime installed"
+                    errorMessage = null
+                    true
+                }
+                if (!proceed) return@execute
+                broadcastStatus()
+
+                val startAllowed = synchronized(stateLock) {
+                    if (gen != operationGen) return@synchronized false
+                    phase = RuntimePhase.STARTING
+                    progress = 0.0
+                    detail = "Starting local engine..."
+                    true
+                }
+                if (!startAllowed) return@execute
+                broadcastStatus()
+
+                startInternal(callerEnv, gen)
+            } catch (e: Throwable) {
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                appendLog("[feather] install failed: $msg")
+                val shouldBroadcast = synchronized(stateLock) {
+                    if (gen != operationGen) return@synchronized false
+                    phase = RuntimePhase.ERROR
+                    errorMessage = msg
+                    detail = null
+                    true
+                }
+                if (shouldBroadcast) broadcastStatus()
+            }
+        }
+    }
+
+    /** Starts the already-installed local DSH runtime. Returns false if not installed. */
+    fun start(callerEnv: Map<String, String> = emptyMap()): Boolean {
+        val gen: Int
+        synchronized(stateLock) {
+            if (phase == RuntimePhase.RUNNING ||
+                phase == RuntimePhase.STARTING ||
+                phase == RuntimePhase.DOWNLOADING ||
+                phase == RuntimePhase.EXTRACTING
+            ) {
+                return true
+            }
+            if (!isInstalledLocked()) {
+                return false
+            }
+            gen = ++operationGen
+            phase = RuntimePhase.STARTING
+            progress = 0.0
+            detail = "Starting local engine..."
+            baseUrl = null
+            token = null
+            errorMessage = null
+            launchMethod = null
+        }
+        broadcastStatus()
+        worker.execute { startInternal(callerEnv, gen) }
+        return true
+    }
+
+    fun stop() {
+        wakeLockPolicy.setEngineRunning(false)
+        val proc: FeatherDshProcess?
+        val needsStop: Boolean
+        synchronized(stateLock) {
+            operationGen++
+            proc = activeProcess
+            needsStop = proc != null ||
+                phase == RuntimePhase.STARTING ||
+                phase == RuntimePhase.RUNNING ||
+                phase == RuntimePhase.STOPPING
+            if (needsStop) {
+                phase = RuntimePhase.STOPPING
+                detail = "Stopping local engine..."
+                baseUrl = null
+                token = null
+                errorMessage = null
+            } else if (phase == RuntimePhase.DOWNLOADING || phase == RuntimePhase.EXTRACTING) {
+                phase = if (isInstalledLocked()) RuntimePhase.INSTALLED else RuntimePhase.NOT_INSTALLED
+                detail = null
+                errorMessage = null
+            }
+        }
+        broadcastStatus()
+
+        if (!needsStop) return
+
+        worker.execute {
+            try {
+                proc?.stop(expected = true)
+                proc?.awaitExit(8_000L)
+            } finally {
+                FeatherDshService.stopForegroundEngine(app)
+                synchronized(stateLock) {
+                    if (activeProcess === proc) activeProcess = null
+                    if (phase == RuntimePhase.STOPPING) {
+                        phase = if (isInstalledLocked()) RuntimePhase.INSTALLED else RuntimePhase.NOT_INSTALLED
+                        detail = null
+                        errorMessage = null
+                        baseUrl = null
+                        token = null
+                    }
+                }
+                broadcastStatus()
+            }
+        }
+    }
+
+    fun uninstall(onComplete: (Map<String, Any?>) -> Unit = {}) {
+        wakeLockPolicy.reset()
+        val proc: FeatherDshProcess?
+        synchronized(stateLock) {
+            operationGen++
+            proc = activeProcess
+            phase = RuntimePhase.STOPPING
+            detail = "Removing runtime..."
+            baseUrl = null
+            token = null
+            errorMessage = null
+        }
+        broadcastStatus()
+
+        worker.execute {
+            try {
+                proc?.stop(expected = true)
+                proc?.awaitExit(8_000L)
+                FeatherDshService.stopForegroundEngine(app)
+                FeatherRuntimeDownloader.deleteRecursivelySafely(FeatherRuntimeDownloader.runtimeDir(app))
+                FeatherRuntimeDownloader.deleteRecursivelySafely(File(app.cacheDir, "proot-tmp"))
+                prefs.edit()
+                    .remove(KEY_DIRECT_FAILED_VERSION)
+                    .remove(KEY_TAWC_FAILED_VERSION)
+                    .apply()
+                appendLog("[feather] local runtime uninstalled")
+            } catch (e: Throwable) {
+                appendLog("[feather] uninstall cleanup warning: ${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                val snapshot = synchronized(stateLock) {
+                    activeProcess = null
+                    installedVersion = null
+                    dshVersion = null
+                    launchMethod = null
+                    downloadedBytes = 0L
+                    totalBytes = FeatherRuntimeDownloader.ROOTFS_SIZE_BYTES
+                    progress = 0.0
+                    detail = null
+                    baseUrl = null
+                    token = null
+                    errorMessage = null
+                    phase = RuntimePhase.NOT_INSTALLED
+                    snapshotLocked()
+                }
+                broadcastStatus()
+                mainHandler.post { onComplete(snapshot) }
+            }
+        }
+    }
+
+    private fun startInternal(callerEnv: Map<String, String>, expectedGen: Int) {
+        val rootfs = FeatherRuntimeDownloader.rootfsDir(app)
+        val manifest = FeatherRuntimeDownloader.loadInstalledManifest(app)
+        if (!rootfs.isDirectory || manifest == null) {
+            synchronized(stateLock) {
+                if (expectedGen != operationGen) return
+                phase = RuntimePhase.ERROR
+                errorMessage = "Installed runtime files are incomplete"
+                detail = null
+            }
+            broadcastStatus()
+            return
+        }
+
+        FeatherDshService.startForegroundEngine(app)
+        FeatherRuntimeDownloader.refreshResolvConf(app, rootfs)
+
+        val directFailed = prefs.getString(KEY_DIRECT_FAILED_VERSION, null) == manifest.runtimeVersion
+        val tawcFailed = prefs.getString(KEY_TAWC_FAILED_VERSION, null) == manifest.runtimeVersion
+
+        val listener = object : FeatherDshProcess.Listener {
+            override fun onLog(redactedLine: String) {
+                appendLog(redactedLine)
+            }
+
+            override fun onReady(source: FeatherDshProcess, baseUrl: String, token: String) {
+                val updated = synchronized(stateLock) {
+                    if (source !== activeProcess || expectedGen != operationGen) return@synchronized false
+                    this@FeatherRuntimeController.phase = RuntimePhase.RUNNING
+                    this@FeatherRuntimeController.baseUrl = baseUrl
+                    this@FeatherRuntimeController.token = token
+                    this@FeatherRuntimeController.detail = "Local engine active"
+                    this@FeatherRuntimeController.errorMessage = null
+                    this@FeatherRuntimeController.launchMethod = source.launchMethod
+                    true
+                }
+                if (!updated) return
+                wakeLockPolicy.setEngineRunning(true)
+                FeatherDshService.updateNotification(app)
+                broadcastStatus()
+            }
+
+            override fun onExit(source: FeatherDshProcess, exitCode: Int, expected: Boolean, readySeen: Boolean) {
+                wakeLockPolicy.setEngineRunning(false)
+
+                // Automatic fallback when direct or tawcroot fails before DSH ever came up (e.g. seccomp SIGSYS).
+                if (!expected && !readySeen) {
+                    val method = source.launchMethod
+                    val shouldRetry = synchronized(stateLock) {
+                        source === activeProcess && expectedGen == operationGen &&
+                            (method == FeatherLaunch.LaunchMethod.DIRECT || method == FeatherLaunch.LaunchMethod.TAWCROOT)
+                    }
+                    if (shouldRetry && method != null) {
+                        when (method) {
+                            FeatherLaunch.LaunchMethod.DIRECT -> {
+                                prefs.edit().putString(KEY_DIRECT_FAILED_VERSION, manifest.runtimeVersion).apply()
+                                appendLog("[feather] direct launch exited before ready (code $exitCode); falling back")
+                            }
+                            FeatherLaunch.LaunchMethod.TAWCROOT -> {
+                                prefs.edit().putString(KEY_TAWC_FAILED_VERSION, manifest.runtimeVersion).apply()
+                                appendLog("[feather] tawcroot launch exited before ready (code $exitCode); falling back to proot")
+                            }
+                            FeatherLaunch.LaunchMethod.PROOT -> Unit
+                        }
+                        synchronized(stateLock) {
+                            if (source === activeProcess && expectedGen == operationGen) {
+                                activeProcess = null
+                                phase = RuntimePhase.STARTING
+                                detail = "Retrying with fallback launcher..."
+                                baseUrl = null
+                                token = null
+                                errorMessage = null
+                            }
+                        }
+                        broadcastStatus()
+                        worker.execute { startInternal(callerEnv, expectedGen) }
+                        return
+                    }
+                }
+
+                val updated = synchronized(stateLock) {
+                    if (source !== activeProcess) return@synchronized false
+                    activeProcess = null
+                    baseUrl = null
+                    token = null
+                    if (expected) {
+                        phase = if (isInstalledLocked()) RuntimePhase.INSTALLED else RuntimePhase.NOT_INSTALLED
+                        detail = null
+                        errorMessage = null
+                    } else {
+                        phase = RuntimePhase.ERROR
+                        detail = null
+                        errorMessage = source.startupError ?: "Local engine exited unexpectedly (code $exitCode)"
+                    }
+                    true
+                }
+                if (updated) {
+                    FeatherDshService.stopForegroundEngine(app)
+                    broadcastStatus()
+                }
+            }
+        }
+
+        val proc = FeatherDshProcess(
+            context = app,
+            manifest = manifest,
+            rootfs = rootfs,
+            totalMemoryBytes = totalMemoryBytes,
+            lowRamDevice = lowRamDevice,
+            listener = listener,
+        )
+
+        val published = synchronized(stateLock) {
+            if (expectedGen != operationGen) return@synchronized false
+            activeProcess = proc
+            true
+        }
+        if (!published) {
+            FeatherDshService.stopForegroundEngine(app)
+            return
+        }
+
+        try {
+            proc.start(
+                callerEnv = callerEnv,
+                directFailed = directFailed,
+                tawcFailed = tawcFailed,
+            )
+            synchronized(stateLock) {
+                if (activeProcess === proc && expectedGen == operationGen) {
+                    launchMethod = proc.launchMethod
+                }
+            }
+            broadcastStatus()
+        } catch (e: Throwable) {
+            val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            appendLog("[feather] process launch failed: $msg")
+            proc.stop(expected = false)
+            proc.awaitExit(3_000L)
+            FeatherDshService.stopForegroundEngine(app)
+            val shouldBroadcast = synchronized(stateLock) {
+                if (activeProcess === proc) activeProcess = null
+                if (expectedGen != operationGen) return@synchronized false
+                phase = RuntimePhase.ERROR
+                errorMessage = msg
+                detail = null
+                baseUrl = null
+                token = null
+                true
+            }
+            if (shouldBroadcast) broadcastStatus()
+        }
+    }
+
+    private fun isInstalledLocked(): Boolean {
+        val ver = FeatherRuntimeDownloader.installedVersion(app)
+        if (ver == null) {
+            installedVersion = null
+            return false
+        }
+        installedVersion = ver
+        if (dshVersion == null) {
+            dshVersion = FeatherRuntimeDownloader.loadInstalledManifest(app)
+                ?.dshVersion?.ifEmpty { FeatherRuntimeDownloader.DSH_VERSION }
+                ?: FeatherRuntimeDownloader.DSH_VERSION
+        }
+        return true
+    }
+
+    private fun snapshotLocked(): Map<String, Any?> = linkedMapOf(
+        "phase" to phase.wire,
+        "progress" to progress.coerceIn(0.0, 1.0),
+        "downloadedBytes" to downloadedBytes,
+        "totalBytes" to totalBytes,
+        "detail" to detail,
+        "baseUrl" to baseUrl,
+        "token" to token,
+        "workspaceDir" to if (installedVersion != null) FeatherRuntimeDownloader.WORKSPACE_GUEST_PATH else null,
+        "runtimeVersion" to installedVersion,
+        "dshVersion" to dshVersion,
+        "v8HeapCapMb" to v8HeapCapMb,
+        "errorMessage" to errorMessage,
+        "launchMethod" to launchMethod?.wire,
+    )
+
+    private fun broadcastStatus() {
+        val snapshot = status()
+        mainHandler.post {
+            val targets = synchronized(listenersLock) { listeners.toList() }
+            for (target in targets) {
+                runCatching { target.onStatus(snapshot) }
+            }
+        }
+    }
+
+    private fun appendLog(line: String) {
+        val clean = FeatherLogRedactor.redactStateless(line)
+        synchronized(logLock) {
+            if (logRing.size >= FeatherDshProcess.MAX_LOG_LINES) logRing.removeFirst()
+            logRing.addLast(clean)
+        }
+    }
+
+    companion object {
+        private const val PREFS_NAME = "dsh_feather_runtime_prefs"
+        private const val KEY_DIRECT_FAILED_VERSION = "direct_failed_version"
+        private const val KEY_TAWC_FAILED_VERSION = "tawc_failed_version"
+
+        @Volatile
+        private var instance: FeatherRuntimeController? = null
+
+        fun get(context: Context): FeatherRuntimeController =
+            instance ?: synchronized(this) {
+                instance ?: FeatherRuntimeController(context.applicationContext).also { instance = it }
+            }
+    }
+}

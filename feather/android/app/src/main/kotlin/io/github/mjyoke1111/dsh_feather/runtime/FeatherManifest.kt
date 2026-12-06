@@ -1,0 +1,145 @@
+package io.github.mjyoke1111.dsh_feather.runtime
+
+import java.io.File
+import org.json.JSONException
+import org.json.JSONObject
+
+data class RuntimeArchive(
+    val asset: String,
+    val bytes: Long,
+    val sha256: String?,
+    val uncompressedBytes: Long,
+)
+
+/**
+ * Parsed representation of a standalone DSH runtime `manifest.json`
+ * (e.g. `runtime-arm64-v8a-r15/manifest.json`). Pure JVM and unit-testable.
+ */
+data class FeatherManifest(
+    val schema: Int,
+    val runtimeVersion: String,
+    val abi: String,
+    val archives: List<RuntimeArchive>,
+    val dshVersion: String,
+    val nodeVersion: String,
+    val launchArgv: List<String>,
+    val launchEnv: Map<String, String>,
+    val raw: JSONObject,
+) {
+    val primaryArchive: RuntimeArchive get() = archives.first()
+    val rootfsAsset: String get() = primaryArchive.asset
+    val rootfsBytes: Long get() = archives.sumOf { it.bytes.coerceAtLeast(0L) }
+    val rootfsSha256: String? get() = if (archives.size == 1) archives[0].sha256 else null
+    val uncompressedBytes: Long get() = archives.sumOf { it.uncompressedBytes.coerceAtLeast(0L) }
+
+    companion object {
+        private val SHA256_REGEX = Regex("[0-9a-fA-F]{64}")
+        private val SUPPORTED_ABIS = setOf("arm64-v8a", "x86_64")
+
+        fun load(file: File): FeatherManifest = parse(file.readText(Charsets.UTF_8))
+
+        fun parse(text: String): FeatherManifest {
+            val json = try {
+                JSONObject(text)
+            } catch (e: JSONException) {
+                throw IllegalArgumentException("Invalid runtime manifest JSON: ${e.message}", e)
+            }
+            return fromJson(json)
+        }
+
+        private fun JSONObject.str(key: String): String =
+            if (isNull(key)) "" else optString(key, "").trim()
+
+        fun fromJson(json: JSONObject): FeatherManifest {
+            val schema = try {
+                if (json.has("schema")) json.getInt("schema") else 1
+            } catch (e: Exception) {
+                throw IllegalArgumentException("Invalid manifest schema field", e)
+            }
+            val runtimeVersion = json.str("runtimeVersion")
+            require(runtimeVersion.isNotEmpty()) { "Manifest missing runtimeVersion" }
+
+            val abi = json.str("abi")
+            val archives = when (schema) {
+                1 -> {
+                    require(!json.has("layers")) { "Schema 1 manifest must not declare layers" }
+                    val rootfs = json.str("rootfs")
+                    require(rootfs.isNotEmpty()) { "Schema 1 manifest missing rootfs asset name" }
+                    val sha = json.str("rootfsSha256").ifEmpty { null }
+                    if (sha != null) {
+                        require(SHA256_REGEX.matches(sha)) { "Invalid rootfsSha256 digest" }
+                    }
+                    listOf(
+                        RuntimeArchive(
+                            asset = rootfs,
+                            bytes = json.optLong("rootfsBytes", -1L),
+                            sha256 = sha?.lowercase(),
+                            uncompressedBytes = json.optLong("uncompressedBytes", -1L),
+                        ),
+                    )
+                }
+                2 -> {
+                    require(!json.has("rootfs") && !json.has("rootfsSha256") && !json.has("rootfsFormat")) {
+                        "Schema 2 manifest must not mix legacy rootfs fields"
+                    }
+                    require(abi in SUPPORTED_ABIS) { "Unsupported manifest ABI: $abi" }
+                    val layers = json.optJSONObject("layers")
+                        ?: throw IllegalArgumentException("Schema 2 manifest missing layers")
+                    listOf("base", "engine").map { name ->
+                        val layer = layers.optJSONObject(name)
+                            ?: throw IllegalArgumentException("Schema 2 manifest missing layer: $name")
+                        val asset = layer.str("asset")
+                        val bytes = layer.optLong("bytes", -1L)
+                        val tarBytes = layer.optLong("tarBytes", -1L)
+                        val uncompressed = layer.optLong("uncompressedBytes", -1L)
+                        val digest = layer.str("sha256")
+                        val tarDigest = layer.str("tarSha256")
+                        require(bytes > 0L && uncompressed >= 0L && tarBytes >= 0L) {
+                            "Invalid layer byte counts for $name"
+                        }
+                        require(asset in setOf("$name-$abi.tar.xz", "$name-$abi.tar.gz")) {
+                            "Unexpected layer asset name: $asset"
+                        }
+                        require(SHA256_REGEX.matches(digest) && SHA256_REGEX.matches(tarDigest)) {
+                            "Invalid SHA-256 digest for layer $name"
+                        }
+                        RuntimeArchive(
+                            asset = asset,
+                            bytes = bytes,
+                            sha256 = digest.lowercase(),
+                            uncompressedBytes = uncompressed,
+                        )
+                    }
+                }
+                else -> throw IllegalArgumentException("Unsupported manifest schema: $schema")
+            }
+
+            val launch = json.optJSONObject("launch") ?: JSONObject()
+            val argvJson = launch.optJSONArray("argv")
+            val argv = if (argvJson != null) {
+                List(argvJson.length()) { index -> argvJson.getString(index) }
+            } else {
+                emptyList()
+            }
+            val envJson = launch.optJSONObject("env") ?: JSONObject()
+            val env = linkedMapOf<String, String>()
+            val keys = envJson.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                env[key] = envJson.getString(key)
+            }
+
+            return FeatherManifest(
+                schema = schema,
+                runtimeVersion = runtimeVersion,
+                abi = abi.ifEmpty { "arm64-v8a" },
+                archives = archives,
+                dshVersion = json.str("dshVersion"),
+                nodeVersion = json.str("nodeVersion"),
+                launchArgv = argv,
+                launchEnv = env,
+                raw = json,
+            )
+        }
+    }
+}

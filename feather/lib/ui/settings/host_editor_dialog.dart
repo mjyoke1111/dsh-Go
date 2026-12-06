@@ -1,0 +1,482 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:dsh_client/dsh_client.dart' show DshLaunchUrl;
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+
+import '../../state/hosts_state.dart';
+import '../../theme/feather_theme.dart';
+
+/// Shows a clean modal sheet to add or edit a Direct HTTP/WS or SSH Tunnel host.
+Future<HostProfile?> showHostEditorSheet(
+  BuildContext context, {
+  HostProfile? existing,
+}) {
+  return showModalBottomSheet<HostProfile>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (sheetContext) => _HostEditorSheet(existing: existing),
+  );
+}
+
+class _HostEditorSheet extends StatefulWidget {
+  const _HostEditorSheet({this.existing});
+
+  final HostProfile? existing;
+
+  @override
+  State<_HostEditorSheet> createState() => _HostEditorSheetState();
+}
+
+class _HostEditorSheetState extends State<_HostEditorSheet> {
+  late HostKind _kind;
+  late final TextEditingController _nameController;
+  late final TextEditingController _urlController;
+  late final TextEditingController _tokenController;
+  late final TextEditingController _sshHostController;
+  late final TextEditingController _sshPortController;
+  late final TextEditingController _sshUserController;
+  late final TextEditingController _sshPasswordController;
+  late final TextEditingController _sshKeyController;
+  late final TextEditingController _remotePortController;
+  late final TextEditingController _remoteTokenController;
+
+  bool _usePrivateKey = false;
+  bool _obscureSecret = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    final e = widget.existing;
+    _kind = e == null || e.kind == HostKind.local ? HostKind.directHttp : e.kind;
+    _nameController = TextEditingController(text: e?.name ?? '');
+    _urlController = TextEditingController(text: e?.url ?? '');
+    _tokenController = TextEditingController(text: e?.token ?? '');
+    _sshHostController = TextEditingController(text: e?.sshHost ?? '');
+    _sshPortController = TextEditingController(text: '${e?.sshPort ?? 22}');
+    _sshUserController = TextEditingController(text: e?.sshUsername ?? '');
+    _sshPasswordController = TextEditingController(text: e?.sshPassword ?? '');
+    _sshKeyController = TextEditingController(text: e?.sshPrivateKey ?? '');
+    _remotePortController = TextEditingController(text: '${e?.remotePort ?? 3080}');
+    _remoteTokenController = TextEditingController(text: e?.remoteToken ?? '');
+    _usePrivateKey = (e?.sshPrivateKey?.trim().isNotEmpty ?? false);
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _urlController.dispose();
+    _tokenController.dispose();
+    _sshHostController.dispose();
+    _sshPortController.dispose();
+    _sshUserController.dispose();
+    _sshPasswordController.dispose();
+    _sshKeyController.dispose();
+    _remotePortController.dispose();
+    _remoteTokenController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _importKeyFile() async {
+    try {
+      final file = await FilePicker.pickFile();
+      if (file == null || !mounted) return;
+      final builder = BytesBuilder(copy: false);
+      await for (final chunk in file.readAsByteStream()) {
+        if (!mounted) return;
+        if (builder.length + chunk.length > 64 * 1024) {
+          setState(() => _error = 'Private key file is too large (max 64 KB).');
+          return;
+        }
+        builder.add(chunk);
+      }
+      if (!mounted) return;
+      _sshKeyController.text = utf8.decode(builder.takeBytes(), allowMalformed: true).trim();
+      setState(() => _error = null);
+    } catch (e) {
+      if (mounted) setState(() => _error = 'Failed to read key file: $e');
+    }
+  }
+
+  void _save() {
+    final name = _nameController.text.trim();
+    final id = widget.existing?.id ?? 'host_${DateTime.now().microsecondsSinceEpoch}';
+
+    if (_kind == HostKind.directHttp) {
+      var rawUrl = _urlController.text.trim();
+      var token = _tokenController.text.trim();
+      if (rawUrl.isEmpty) {
+        setState(() => _error = 'Enter a server URL or dsh web launch URL.');
+        return;
+      }
+      final launch = DshLaunchUrl.tryParse(rawUrl);
+      final Uri? uri;
+      if (launch != null) {
+        uri = launch.baseUri;
+        if (token.isEmpty) token = launch.token;
+      } else {
+        uri = Uri.tryParse(rawUrl);
+      }
+      if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https') || uri.host.isEmpty) {
+        setState(() => _error = 'Enter a valid http:// or https:// URL.');
+        return;
+      }
+      if (token.isEmpty && (uri.queryParameters['token']?.isNotEmpty ?? false)) {
+        token = uri.queryParameters['token']!;
+      }
+      final cleanUri = Uri(
+        scheme: uri.scheme,
+        host: uri.host,
+        port: uri.hasPort ? uri.port : null,
+        path: uri.path == '/' ? '' : uri.path,
+      );
+      rawUrl = cleanUri.toString();
+      final profile = HostProfile(
+        id: id,
+        name: name.isEmpty ? cleanUri.host : name,
+        kind: HostKind.directHttp,
+        url: rawUrl,
+        token: token.isEmpty ? null : token,
+      );
+      Navigator.of(context).pop(profile);
+      return;
+    }
+
+    final sshHost = _sshHostController.text.trim();
+    final sshUser = _sshUserController.text.trim();
+    final sshPort = int.tryParse(_sshPortController.text.trim());
+    final remotePort = int.tryParse(_remotePortController.text.trim());
+    final password = _sshPasswordController.text;
+    final privateKey = _sshKeyController.text.trim();
+    final remoteToken = _remoteTokenController.text.trim();
+
+    if (sshHost.isEmpty) {
+      setState(() => _error = 'Enter an SSH hostname or IP address.');
+      return;
+    }
+    if (sshUser.isEmpty) {
+      setState(() => _error = 'Enter an SSH username.');
+      return;
+    }
+    if (sshPort == null || sshPort < 1 || sshPort > 65535) {
+      setState(() => _error = 'SSH port must be between 1 and 65535.');
+      return;
+    }
+    if (remotePort == null || remotePort < 1 || remotePort > 65535) {
+      setState(() => _error = 'Remote DSH port must be between 1 and 65535.');
+      return;
+    }
+    if (_usePrivateKey && privateKey.isEmpty) {
+      setState(() => _error = 'Paste or import an SSH private key.');
+      return;
+    }
+    if (!_usePrivateKey && password.isEmpty) {
+      setState(() => _error = 'Enter an SSH password or switch to Private Key.');
+      return;
+    }
+    if (remoteToken.isEmpty) {
+      setState(() => _error = 'Enter the remote dsh web launch token or URL.');
+      return;
+    }
+
+    final profile = HostProfile(
+      id: id,
+      name: name.isEmpty ? '$sshUser@$sshHost' : name,
+      kind: HostKind.sshTunnel,
+      sshHost: sshHost,
+      sshPort: sshPort,
+      sshUsername: sshUser,
+      sshPassword: _usePrivateKey ? null : password,
+      sshPrivateKey: _usePrivateKey ? privateKey : null,
+      remotePort: remotePort,
+      remoteToken: remoteToken.isEmpty ? null : remoteToken,
+    );
+    Navigator.of(context).pop(profile);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.88),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 10, 12),
+              child: Row(
+                children: [
+                  Text(
+                    widget.existing == null ? 'Add Host' : 'Edit Host',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: Icon(Icons.close_rounded, size: 20, color: c.inkSecondary),
+                  ),
+                ],
+              ),
+            ),
+            Divider(color: c.border, height: 1),
+            Flexible(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _SegmentPair(
+                      leftLabel: 'Direct HTTP / WS',
+                      rightLabel: 'SSH Tunnel',
+                      rightSelected: _kind == HostKind.sshTunnel,
+                      onChanged: (isSsh) => setState(() {
+                        _kind = isSsh ? HostKind.sshTunnel : HostKind.directHttp;
+                        _error = null;
+                      }),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: _nameController,
+                      decoration: const InputDecoration(
+                        labelText: 'Display name',
+                        hintText: 'e.g. Workstation or Cloud VM',
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    if (_kind == HostKind.directHttp) ...[
+                      TextField(
+                        controller: _urlController,
+                        keyboardType: TextInputType.url,
+                        autocorrect: false,
+                        decoration: const InputDecoration(
+                          labelText: 'Server or Launch URL',
+                          hintText: 'http://192.168.1.10:3080/?token=...',
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: _tokenController,
+                        obscureText: _obscureSecret,
+                        autocorrect: false,
+                        decoration: InputDecoration(
+                          labelText: 'Launch token (optional if in URL)',
+                          suffixIcon: IconButton(
+                            onPressed: () => setState(() => _obscureSecret = !_obscureSecret),
+                            icon: Icon(
+                              _obscureSecret ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+                              size: 18,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ] else ...[
+                      Row(
+                        children: [
+                          Expanded(
+                            flex: 3,
+                            child: TextField(
+                              controller: _sshHostController,
+                              autocorrect: false,
+                              decoration: const InputDecoration(
+                                labelText: 'SSH Host',
+                                hintText: '192.168.1.20',
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: TextField(
+                              controller: _sshPortController,
+                              keyboardType: TextInputType.number,
+                              decoration: const InputDecoration(labelText: 'Port'),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: _sshUserController,
+                        autocorrect: false,
+                        decoration: const InputDecoration(
+                          labelText: 'SSH Username',
+                          hintText: 'ubuntu',
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      _SegmentPair(
+                        leftLabel: 'Password',
+                        rightLabel: 'Private Key (PEM)',
+                        rightSelected: _usePrivateKey,
+                        onChanged: (useKey) => setState(() {
+                          _usePrivateKey = useKey;
+                          _error = null;
+                        }),
+                      ),
+                      const SizedBox(height: 12),
+                      if (!_usePrivateKey)
+                        TextField(
+                          controller: _sshPasswordController,
+                          obscureText: _obscureSecret,
+                          autocorrect: false,
+                          decoration: InputDecoration(
+                            labelText: 'SSH Password',
+                            suffixIcon: IconButton(
+                              onPressed: () => setState(() => _obscureSecret = !_obscureSecret),
+                              icon: Icon(
+                                _obscureSecret ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+                                size: 18,
+                              ),
+                            ),
+                          ),
+                        )
+                      else ...[
+                        TextField(
+                          controller: _sshKeyController,
+                          minLines: 4,
+                          maxLines: 6,
+                          autocorrect: false,
+                          style: FeatherStyle.mono(fontSize: 11.5, color: c.ink),
+                          decoration: const InputDecoration(
+                            labelText: 'SSH Private Key (PEM)',
+                            hintText: '-----BEGIN OPENSSH PRIVATE KEY-----',
+                            alignLabelWithHint: true,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: TextButton.icon(
+                            onPressed: _importKeyFile,
+                            icon: const Icon(Icons.file_open_outlined, size: 16),
+                            label: const Text('Import key file'),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: _remotePortController,
+                              keyboardType: TextInputType.number,
+                              decoration: const InputDecoration(labelText: 'Remote DSH Port'),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            flex: 2,
+                            child: TextField(
+                              controller: _remoteTokenController,
+                              obscureText: _obscureSecret,
+                              autocorrect: false,
+                              decoration: const InputDecoration(
+                                labelText: 'Remote Launch Token',
+                                hintText: 'Token or dsh web URL',
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                    if (_error != null) ...[
+                      const SizedBox(height: 12),
+                      Text(_error!, style: TextStyle(fontSize: 12.5, color: c.danger)),
+                    ],
+                    const SizedBox(height: 18),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: () => Navigator.of(context).pop(),
+                            child: const Text('Cancel'),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          flex: 2,
+                          child: FilledButton(
+                            onPressed: _save,
+                            child: const Text('Save Host'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SegmentPair extends StatelessWidget {
+  const _SegmentPair({
+    required this.leftLabel,
+    required this.rightLabel,
+    required this.rightSelected,
+    required this.onChanged,
+  });
+
+  final String leftLabel;
+  final String rightLabel;
+  final bool rightSelected;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    Widget item(String label, bool selected, VoidCallback onTap) {
+      return Expanded(
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(8),
+          child: AnimatedContainer(
+            duration: FeatherStyle.animFast,
+            curve: FeatherStyle.animCurve,
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            decoration: BoxDecoration(
+              color: selected ? c.bg : Colors.transparent,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: selected ? c.border : Colors.transparent, width: 1),
+            ),
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                color: selected ? c.ink : c.inkSecondary,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: c.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: c.border, width: 1),
+      ),
+      child: Row(
+        children: [
+          item(leftLabel, !rightSelected, () => onChanged(false)),
+          item(rightLabel, rightSelected, () => onChanged(true)),
+        ],
+      ),
+    );
+  }
+}

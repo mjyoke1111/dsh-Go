@@ -1,0 +1,1013 @@
+import 'dart:async';
+
+import 'package:dsh_client/dsh_client.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../core/runtime_contract.dart';
+import '../../runtime/engine_hibernate.dart';
+import '../../runtime/runtime_controller.dart';
+import '../../state/chat_state.dart';
+import '../../state/connection_state.dart';
+import '../../state/hosts_state.dart';
+import '../../state/sessions_state.dart';
+import '../../state/settings_state.dart';
+import '../../theme/feather_theme.dart';
+import '../drawer/sessions_drawer.dart';
+import '../settings/host_editor_dialog.dart';
+import '../settings/settings_page.dart';
+import '../widgets/feather_mark.dart';
+import 'approval_and_question.dart';
+import 'composer_bar.dart';
+import 'markdown_view.dart';
+import 'thinking_block.dart';
+import 'tool_card.dart';
+
+/// Primary DSH Feather chat canvas — launches directly into a calm, ultra-crisp
+/// DeepSeek-inspired workspace with zero onboarding maze.
+class ChatPage extends ConsumerStatefulWidget {
+  const ChatPage({super.key});
+
+  @override
+  ConsumerState<ChatPage> createState() => _ChatPageState();
+}
+
+class _ChatPageState extends ConsumerState<ChatPage> {
+  final ScrollController _scrollController = ScrollController();
+  final Set<String> _autoApprovedSessions = {};
+  final Set<String> _autoAnsweredEventIds = {};
+  int _lastItemCount = 0;
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _openSettings() {
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => const SettingsPage()),
+      ),
+    );
+  }
+
+  Future<void> _addAndSelectHost() async {
+    final host = await showHostEditorSheet(context);
+    if (host == null || !mounted) return;
+    await ref.read(hostsProvider.notifier).saveHost(host);
+    if (!mounted) return;
+    await ref.read(hostsProvider.notifier).selectHost(host.id);
+    if (!mounted) return;
+    ref.read(engineHibernatedProvider.notifier).onActiveHostChanged(host.isLocal);
+  }
+
+  void _scrollToBottomIfNear() {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    if (pos.maxScrollExtent - pos.pixels < 180) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_scrollController.hasClients) return;
+        _scrollController.animateTo(
+          _scrollController.position.maxScrollExtent,
+          duration: FeatherStyle.animFast,
+          curve: FeatherStyle.animCurve,
+        );
+      });
+    }
+  }
+
+  Future<void> _allowAlways(ApprovalRequest request) async {
+    setState(() {
+      _autoApprovedSessions.add(request.sessionId);
+      _autoAnsweredEventIds.add(request.eventId);
+    });
+    await ref.read(chatProvider.notifier).respondApproval(request, ApprovalDecision.allowOnce);
+  }
+
+  Future<void> _showEngineAndHostSheet() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => _EngineHostControlSheet(
+        onOpenSettings: _openSettings,
+        onAddHost: _addAndSelectHost,
+      ),
+    );
+  }
+
+  String? _argumentsForCall(List<ChatItem> items, String? callId) {
+    if (callId == null || callId.isEmpty) return null;
+    for (final item in items.reversed) {
+      if (item is ToolChatItem && item.callId == callId) {
+        return item.arguments;
+      }
+    }
+    return null;
+  }
+
+  ({String label, Color dotColor}) _hostPillInfo(
+    FeatherColors c,
+    HostProfile host,
+    RuntimeStatus runtime,
+    FeatherConnectionState conn,
+    bool hibernated,
+  ) {
+    if (host.isLocal) {
+      if (conn.isConnected && runtime.phase == RuntimePhase.running) {
+        return (label: 'Local · Ready', dotColor: c.success);
+      }
+      if (hibernated && runtime.phase == RuntimePhase.installed) {
+        return (label: 'Local · Hibernated', dotColor: c.warning);
+      }
+      return switch (runtime.phase) {
+        RuntimePhase.notInstalled => (label: 'Local · Not installed', dotColor: c.inkMuted),
+        RuntimePhase.downloading => (label: 'Local · Downloading...', dotColor: c.accent),
+        RuntimePhase.extracting => (label: 'Local · Extracting...', dotColor: c.accent),
+        RuntimePhase.starting => (label: 'Local · Starting...', dotColor: c.accent),
+        RuntimePhase.stopping => (label: 'Local · Stopping...', dotColor: c.inkMuted),
+        RuntimePhase.running => conn.phase == ConnectionPhase.error
+            ? (label: 'Local · Error', dotColor: c.danger)
+            : (label: 'Local · Connecting...', dotColor: c.accent),
+        RuntimePhase.installed => (label: 'Local · Stopped', dotColor: c.inkMuted),
+        RuntimePhase.error => (label: 'Local · Error', dotColor: c.danger),
+      };
+    }
+
+    final prefix = host.kind == HostKind.sshTunnel ? 'SSH' : 'Remote';
+    return switch (conn.phase) {
+      ConnectionPhase.connected => (label: '$prefix · ${host.name}', dotColor: c.success),
+      ConnectionPhase.connecting => (label: '$prefix · Connecting...', dotColor: c.accent),
+      ConnectionPhase.error => (label: '$prefix · Error', dotColor: c.danger),
+      ConnectionPhase.disconnected => (label: '$prefix · ${host.name}', dotColor: c.inkMuted),
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    final chat = ref.watch(chatProvider);
+    final hostsState = ref.watch(hostsProvider);
+    final runtime = ref.watch(runtimeStatusProvider);
+    final conn = ref.watch(connectionProvider);
+    final hibernated = ref.watch(engineHibernatedProvider);
+    final settings = ref.watch(settingsProvider);
+
+    // Auto-approve subsequent approvals for sessions where the user tapped "Allow Always".
+    ref.listen<ChatViewState>(chatProvider, (previous, next) {
+      for (final req in next.pendingApprovals) {
+        if (_autoApprovedSessions.contains(req.sessionId) && _autoAnsweredEventIds.add(req.eventId)) {
+          unawaited(ref.read(chatProvider.notifier).respondApproval(req, ApprovalDecision.allowOnce));
+        }
+      }
+      if (next.items.length != _lastItemCount || next.running) {
+        _lastItemCount = next.items.length;
+        _scrollToBottomIfNear();
+      }
+    });
+
+    final host = hostsState.activeHost;
+    final pill = _hostPillInfo(c, host, runtime, conn, hibernated);
+    final pendingApprovals = chat.pendingApprovals;
+    final pendingQuestions = chat.pendingQuestions;
+    final sessionTitle = (chat.title?.trim().isNotEmpty ?? false) ? chat.title!.trim() : 'DSH Feather';
+    final bannerError = chat.error ?? conn.errorMessage;
+
+    return Scaffold(
+      drawer: SessionsDrawer(
+        onOpenSettings: _openSettings,
+        onAddHost: _addAndSelectHost,
+      ),
+      appBar: AppBar(
+        toolbarHeight: 52,
+        leadingWidth: 48,
+        titleSpacing: 4,
+        leading: Builder(
+          builder: (ctx) => IconButton(
+            tooltip: 'Chats',
+            onPressed: () => Scaffold.of(ctx).openDrawer(),
+            icon: const Icon(Icons.menu_rounded, size: 22),
+          ),
+        ),
+        title: InkWell(
+          onTap: _showEngineAndHostSheet,
+          borderRadius: BorderRadius.circular(10),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  sessionTitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: c.ink, height: 1.2),
+                ),
+                const SizedBox(height: 2),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(color: pill.dotColor, shape: BoxShape.circle),
+                    ),
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        pill.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: c.inkSecondary, height: 1.15),
+                      ),
+                    ),
+                    const SizedBox(width: 2),
+                    Icon(Icons.keyboard_arrow_down_rounded, size: 14, color: c.inkMuted),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'New Chat',
+            onPressed: () => ref.read(activeSessionIdProvider.notifier).select(null),
+            icon: const Icon(Icons.add_rounded, size: 23),
+          ),
+          const SizedBox(width: 4),
+        ],
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(1),
+          child: Divider(color: c.border, height: 1),
+        ),
+      ),
+      body: Column(
+        children: [
+          if (bannerError != null && bannerError.trim().isNotEmpty)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: BoxDecoration(
+                color: c.danger.withValues(alpha: 0.08),
+                border: Border(bottom: BorderSide(color: c.danger.withValues(alpha: 0.25), width: 1)),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.error_outline_rounded, size: 15, color: c.danger),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      bannerError,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12.5, color: c.danger),
+                    ),
+                  ),
+                  if (conn.errorMessage != null)
+                    TextButton(
+                      onPressed: () => unawaited(ref.read(connectionProvider.notifier).reconnect()),
+                      style: TextButton.styleFrom(
+                        foregroundColor: c.danger,
+                        minimumSize: const Size(0, 28),
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      child: const Text('Retry'),
+                    ),
+                ],
+              ),
+            ),
+          Expanded(
+            child: chat.items.isEmpty
+                ? _EmptyChatCanvas(
+                    host: host,
+                    runtime: runtime,
+                    conn: conn,
+                    hibernated: hibernated,
+                    settings: settings,
+                    onInstallLocal: () => unawaited(ref.read(runtimeStatusProvider.notifier).installAndStart()),
+                    onStartLocal: () {
+                      if (hibernated) {
+                        unawaited(ref.read(engineHibernatedProvider.notifier).wakeIfHibernated());
+                      } else {
+                        unawaited(ref.read(runtimeStatusProvider.notifier).start());
+                      }
+                    },
+                    onReconnect: () => unawaited(ref.read(connectionProvider.notifier).reconnect()),
+                    onConnectRemote: _addAndSelectHost,
+                    onOpenSettings: _openSettings,
+                  )
+                : ListView.builder(
+                    controller: _scrollController,
+                    padding: const EdgeInsets.only(top: 12, bottom: 16),
+                    itemCount: chat.items.length + (chat.hasMoreHistory ? 1 : 0),
+                    itemBuilder: (context, index) {
+                      if (chat.hasMoreHistory && index == 0) {
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: Center(
+                            child: OutlinedButton(
+                              onPressed: chat.loadingHistory
+                                  ? null
+                                  : () => unawaited(ref.read(chatProvider.notifier).loadOlderHistory()),
+                              style: OutlinedButton.styleFrom(
+                                minimumSize: const Size(0, 34),
+                                padding: const EdgeInsets.symmetric(horizontal: 14),
+                                textStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
+                              ),
+                              child: chat.loadingHistory
+                                  ? SizedBox.square(
+                                      dimension: 14,
+                                      child: CircularProgressIndicator(strokeWidth: 1.7, color: c.accent),
+                                    )
+                                  : const Text('Load earlier messages'),
+                            ),
+                          ),
+                        );
+                      }
+                      final item = chat.items[chat.hasMoreHistory ? index - 1 : index];
+                      return _ChatItemView(key: ValueKey(item.key), item: item);
+                    },
+                  ),
+          ),
+          if (pendingApprovals.isNotEmpty)
+            ApprovalBanner(
+              key: ValueKey('approval-${pendingApprovals.first.eventId}'),
+              request: pendingApprovals.first,
+              argumentsPreview: _argumentsForCall(chat.items, pendingApprovals.first.callId),
+              onRespond: (req, decision) => ref.read(chatProvider.notifier).respondApproval(req, decision),
+              onAllowAlways: _allowAlways,
+            ),
+          if (pendingQuestions.isNotEmpty)
+            QuestionBanner(
+              key: ValueKey('question-${pendingQuestions.first.eventId}'),
+              request: pendingQuestions.first,
+              onAnswer: (req, answers) => ref.read(chatProvider.notifier).answerQuestion(req, answers),
+              onReject: (req) => ref.read(chatProvider.notifier).rejectQuestion(req),
+            ),
+          ComposerBar(onOpenSettings: _openSettings),
+        ],
+      ),
+    );
+  }
+}
+
+class _EmptyChatCanvas extends StatelessWidget {
+  const _EmptyChatCanvas({
+    required this.host,
+    required this.runtime,
+    required this.conn,
+    required this.hibernated,
+    required this.settings,
+    required this.onInstallLocal,
+    required this.onStartLocal,
+    required this.onReconnect,
+    required this.onConnectRemote,
+    required this.onOpenSettings,
+  });
+
+  final HostProfile host;
+  final RuntimeStatus runtime;
+  final FeatherConnectionState conn;
+  final bool hibernated;
+  final FeatherSettingsState settings;
+  final VoidCallback onInstallLocal;
+  final VoidCallback onStartLocal;
+  final VoidCallback onReconnect;
+  final Future<void> Function() onConnectRemote;
+  final VoidCallback onOpenSettings;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    final showInstallCard = host.isLocal &&
+        (runtime.phase == RuntimePhase.notInstalled ||
+            runtime.phase == RuntimePhase.downloading ||
+            runtime.phase == RuntimePhase.extracting ||
+            runtime.phase == RuntimePhase.error);
+    final showStartButton = host.isLocal && runtime.phase == RuntimePhase.installed;
+    final showStarting = host.isLocal && runtime.phase == RuntimePhase.starting;
+    final showRemoteReconnect = !host.isLocal && !conn.isConnected;
+    final showAddKeyHint = conn.isConnected && !settings.deepseekKeyConfigured && settings.customProviders.isEmpty;
+
+    return LayoutBuilder(
+      builder: (context, constraints) => SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: (constraints.maxHeight - 48).clamp(0, double.infinity)),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 400),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const FeatherMark(size: 42),
+                  const SizedBox(height: 16),
+                  Text(
+                    "Hi, I'm DSH Feather.",
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.headlineSmall,
+                  ),
+                  const SizedBox(height: 5),
+                  Text(
+                    'Inspired by DeepSeek Harness',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 13.5, color: c.inkMuted),
+                  ),
+                  if (showInstallCard) ...[
+                    const SizedBox(height: 24),
+                    Container(
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: c.surface,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: c.border, width: 1),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            'Local Engine (Optional)',
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            'Download the ~148 MB Linux + Node + DSH runtime once to run agents '
+                            'directly on this phone, or connect a remote/SSH host.',
+                            style: TextStyle(fontSize: 13, height: 1.5, color: c.inkSecondary),
+                          ),
+                          if (runtime.phase == RuntimePhase.downloading ||
+                              runtime.phase == RuntimePhase.extracting) ...[
+                            const SizedBox(height: 14),
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(4),
+                              child: LinearProgressIndicator(
+                                value: runtime.progress > 0 ? runtime.progress : null,
+                                minHeight: 5,
+                                backgroundColor: c.surfaceRaised,
+                                color: c.accent,
+                              ),
+                            ),
+                            if (runtime.detail != null && runtime.detail!.isNotEmpty) ...[
+                              const SizedBox(height: 6),
+                              Text(
+                                runtime.detail!,
+                                style: FeatherStyle.mono(fontSize: 11.5, color: c.inkSecondary),
+                              ),
+                            ],
+                          ],
+                          if (runtime.phase == RuntimePhase.error &&
+                              runtime.errorMessage != null &&
+                              runtime.errorMessage!.isNotEmpty) ...[
+                            const SizedBox(height: 10),
+                            Text(
+                              runtime.errorMessage!,
+                              style: TextStyle(fontSize: 12.5, color: c.danger),
+                            ),
+                          ],
+                          const SizedBox(height: 14),
+                          FilledButton(
+                            onPressed: runtime.phase.isBusy ? null : onInstallLocal,
+                            child: Text(
+                              runtime.phase.isBusy ? 'Installing...' : 'Install Local Engine (~148 MB)',
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          TextButton(
+                            onPressed: () => unawaited(onConnectRemote()),
+                            child: const Text('Connect Remote / SSH Host'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ] else if (showStartButton) ...[
+                    const SizedBox(height: 22),
+                    FilledButton(
+                      onPressed: onStartLocal,
+                      child: Text(hibernated ? 'Wake Local Engine' : 'Start Local Engine'),
+                    ),
+                  ] else if (showStarting) ...[
+                    const SizedBox(height: 22),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox.square(
+                          dimension: 15,
+                          child: CircularProgressIndicator(strokeWidth: 1.8, color: c.accent),
+                        ),
+                        const SizedBox(width: 10),
+                        Text('Starting local engine...', style: TextStyle(fontSize: 13.5, color: c.inkSecondary)),
+                      ],
+                    ),
+                  ] else if (showRemoteReconnect) ...[
+                    const SizedBox(height: 22),
+                    FilledButton(
+                      onPressed: conn.phase == ConnectionPhase.connecting ? null : onReconnect,
+                      child: Text(
+                        conn.phase == ConnectionPhase.connecting ? 'Connecting...' : 'Connect to ${host.name}',
+                      ),
+                    ),
+                  ] else if (showAddKeyHint) ...[
+                    const SizedBox(height: 18),
+                    TextButton(
+                      onPressed: onOpenSettings,
+                      child: const Text('Add DeepSeek API key or custom provider in Settings'),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ChatItemView extends StatelessWidget {
+  const _ChatItemView({super.key, required this.item});
+
+  final ChatItem item;
+
+  @override
+  Widget build(BuildContext context) {
+    return switch (item) {
+      final UserChatItem u => _UserBubble(item: u),
+      final AssistantChatItem a => _AssistantTurn(item: a),
+      final ToolChatItem t => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: ToolCard(item: t),
+      ),
+      final NoticeChatItem n => _NoticeLine(item: n),
+    };
+  }
+}
+
+class _UserBubble extends StatelessWidget {
+  const _UserBubble({required this.item});
+
+  final UserChatItem item;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    final maxWidth = MediaQuery.sizeOf(context).width * 0.82;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: maxWidth),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              if (item.images.isNotEmpty || item.files.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    alignment: WrapAlignment.end,
+                    children: [
+                      for (final img in item.images)
+                        _SentAttachmentTag(
+                          icon: Icons.image_outlined,
+                          label: img.name ?? 'image',
+                        ),
+                      for (final file in item.files)
+                        _SentAttachmentTag(
+                          icon: Icons.description_outlined,
+                          label: file.name ?? 'file',
+                        ),
+                    ],
+                  ),
+                ),
+              if (item.text.trim().isNotEmpty)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: c.userBubble,
+                    borderRadius: BorderRadius.circular(18),
+                  ),
+                  child: SelectableText(
+                    item.text.trim(),
+                    style: TextStyle(fontSize: 15, height: 1.55, color: c.ink),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SentAttachmentTag extends StatelessWidget {
+  const _SentAttachmentTag({required this.icon, required this.label});
+
+  final IconData icon;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: c.surface,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: c.border, width: 1),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 13.5, color: c.inkSecondary),
+          const SizedBox(width: 5),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 160),
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12, color: c.inkSecondary),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AssistantTurn extends StatelessWidget {
+  const _AssistantTurn({required this.item});
+
+  final AssistantChatItem item;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    final hasReasoning = item.reasoning.trim().isNotEmpty;
+    final hasText = item.text.trim().isNotEmpty;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (hasReasoning)
+            ThinkingBlock(
+              reasoning: item.reasoning,
+              streaming: item.streaming,
+              hasAnswerText: hasText,
+            ),
+          if (hasText) FeatherMarkdownView(text: item.text),
+          if (item.interrupted)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                'Interrupted',
+                style: TextStyle(fontSize: 12, fontStyle: FontStyle.italic, color: c.inkMuted),
+              ),
+            ),
+          if (!item.streaming && hasText)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: _CopyReplyButton(text: item.text),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CopyReplyButton extends StatefulWidget {
+  const _CopyReplyButton({required this.text});
+
+  final String text;
+
+  @override
+  State<_CopyReplyButton> createState() => _CopyReplyButtonState();
+}
+
+class _CopyReplyButtonState extends State<_CopyReplyButton> {
+  bool _copied = false;
+  Timer? _timer;
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _copy() {
+    unawaited(Clipboard.setData(ClipboardData(text: widget.text)));
+    setState(() => _copied = true);
+    _timer?.cancel();
+    _timer = Timer(const Duration(milliseconds: 1400), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    return InkWell(
+      onTap: _copy,
+      borderRadius: BorderRadius.circular(6),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              _copied ? Icons.check_rounded : Icons.copy_rounded,
+              size: 14,
+              color: _copied ? c.success : c.inkMuted,
+            ),
+            if (_copied) ...[
+              const SizedBox(width: 4),
+              Text('Copied', style: TextStyle(fontSize: 11.5, color: c.success)),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _NoticeLine extends StatelessWidget {
+  const _NoticeLine({required this.item});
+
+  final NoticeChatItem item;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    final isError = item.kind == 'error';
+    final isWarning = item.kind == 'blocked' || item.kind == 'max-tokens' || item.kind == 'retry';
+    final accentColor = isError ? c.danger : (isWarning ? c.warning : c.inkMuted);
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      child: Container(
+        padding: const EdgeInsets.only(left: 10, top: 2, bottom: 2),
+        decoration: BoxDecoration(
+          border: Border(left: BorderSide(color: accentColor, width: 2)),
+        ),
+        child: Text(
+          item.text,
+          style: TextStyle(fontSize: 12.5, height: 1.45, color: isError ? c.danger : c.inkSecondary),
+        ),
+      ),
+    );
+  }
+}
+
+class _EngineHostControlSheet extends ConsumerWidget {
+  const _EngineHostControlSheet({
+    required this.onOpenSettings,
+    required this.onAddHost,
+  });
+
+  final VoidCallback onOpenSettings;
+  final Future<void> Function() onAddHost;
+
+  Future<void> _showLogs(BuildContext context, WidgetRef ref) async {
+    String logs;
+    try {
+      final lines = await ref.read(runtimeStatusProvider.notifier).fetchLogs();
+      logs = lines.join('\n');
+    } catch (e) {
+      logs = 'Failed to fetch logs: $e';
+    }
+    if (!context.mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        final c = dialogContext.featherColors;
+        return AlertDialog(
+          title: const Text('Local Engine Logs'),
+          content: SizedBox(
+            width: double.maxFinite,
+            height: 320,
+            child: SingleChildScrollView(
+              child: SelectableText(
+                logs.trim().isEmpty ? '(No engine logs yet)' : logs.trim(),
+                style: FeatherStyle.mono(fontSize: 11.5, color: c.ink),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(dialogContext).pop(), child: const Text('Close')),
+          ],
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final c = context.featherColors;
+    final hostsState = ref.watch(hostsProvider);
+    final runtime = ref.watch(runtimeStatusProvider);
+    final conn = ref.watch(connectionProvider);
+    final hibernated = ref.watch(engineHibernatedProvider);
+    final host = hostsState.activeHost;
+
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.78),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 10, 12),
+            child: Row(
+              children: [
+                Text('Host & Engine', style: Theme.of(context).textTheme.titleMedium),
+                const Spacer(),
+                IconButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: Icon(Icons.close_rounded, size: 20, color: c.inkSecondary),
+                ),
+              ],
+            ),
+          ),
+          Divider(color: c.border, height: 1),
+          Flexible(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // Active host controls
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: c.surface,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: c.border, width: 1),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(host.name, style: Theme.of(context).textTheme.titleSmall),
+                        const SizedBox(height: 2),
+                        Text(host.subtitle, style: FeatherStyle.mono(fontSize: 11.5, color: c.inkMuted)),
+                        if (host.isLocal &&
+                            (runtime.phase == RuntimePhase.downloading ||
+                                runtime.phase == RuntimePhase.extracting)) ...[
+                          const SizedBox(height: 10),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(4),
+                            child: LinearProgressIndicator(
+                              value: runtime.progress > 0 ? runtime.progress : null,
+                              minHeight: 5,
+                              backgroundColor: c.surfaceRaised,
+                              color: c.accent,
+                            ),
+                          ),
+                          if (runtime.detail != null) ...[
+                            const SizedBox(height: 4),
+                            Text(runtime.detail!, style: FeatherStyle.mono(fontSize: 11, color: c.inkSecondary)),
+                          ],
+                        ],
+                        const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            if (host.isLocal) ...[
+                              if (!(runtime.phase.isInstalled || runtime.runtimeVersion != null) && !runtime.phase.isBusy)
+                                FilledButton(
+                                  onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).installAndStart()),
+                                  child: const Text('Install (~148 MB)'),
+                                ),
+                              if (runtime.phase == RuntimePhase.installed ||
+                                  (runtime.phase == RuntimePhase.error && runtime.runtimeVersion != null))
+                                FilledButton(
+                                  onPressed: () {
+                                    if (hibernated) {
+                                      unawaited(ref.read(engineHibernatedProvider.notifier).wakeIfHibernated());
+                                    } else {
+                                      unawaited(ref.read(runtimeStatusProvider.notifier).start());
+                                    }
+                                  },
+                                  child: Text(hibernated ? 'Wake' : 'Start'),
+                                ),
+                              if (runtime.phase == RuntimePhase.running) ...[
+                                OutlinedButton(
+                                  onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).stop()),
+                                  child: const Text('Stop'),
+                                ),
+                                OutlinedButton(
+                                  onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).restart()),
+                                  child: const Text('Restart'),
+                                ),
+                              ],
+                              if (runtime.phase.isInstalled || runtime.phase == RuntimePhase.error)
+                                OutlinedButton(
+                                  onPressed: () => unawaited(_showLogs(context, ref)),
+                                  child: const Text('Logs'),
+                                ),
+                            ] else ...[
+                              FilledButton(
+                                onPressed: () => unawaited(ref.read(connectionProvider.notifier).reconnect()),
+                                child: Text(conn.isConnected ? 'Reconnect' : 'Connect'),
+                              ),
+                              if (conn.isConnected)
+                                OutlinedButton(
+                                  onPressed: () => unawaited(ref.read(connectionProvider.notifier).disconnect()),
+                                  child: const Text('Disconnect'),
+                                ),
+                            ],
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Text('Switch Host', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: c.inkMuted)),
+                  const SizedBox(height: 8),
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: c.surface,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: c.border, width: 1),
+                    ),
+                    child: Column(
+                      children: [
+                        for (var i = 0; i < hostsState.hosts.length; i++) ...[
+                          if (i > 0) Divider(color: c.border, height: 1),
+                          InkWell(
+                            onTap: () {
+                              final target = hostsState.hosts[i];
+                              unawaited(ref.read(hostsProvider.notifier).selectHost(target.id));
+                              ref.read(engineHibernatedProvider.notifier).onActiveHostChanged(target.isLocal);
+                              Navigator.of(context).pop();
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    hostsState.hosts[i].id == hostsState.activeHostId
+                                        ? Icons.check_circle_rounded
+                                        : Icons.circle_outlined,
+                                    size: 17,
+                                    color: hostsState.hosts[i].id == hostsState.activeHostId ? c.accent : c.border,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      hostsState.hosts[i].name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(fontSize: 14, color: c.ink),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      TextButton.icon(
+                        onPressed: () {
+                          Navigator.of(context).pop();
+                          unawaited(onAddHost());
+                        },
+                        icon: const Icon(Icons.add_rounded, size: 17),
+                        label: const Text('Add Host'),
+                      ),
+                      const Spacer(),
+                      TextButton(
+                        onPressed: () {
+                          Navigator.of(context).pop();
+                          onOpenSettings();
+                        },
+                        child: const Text('Settings'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
