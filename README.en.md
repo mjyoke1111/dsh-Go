@@ -44,15 +44,18 @@
 - **SSH Tunnel & Direct HTTP Remote Hosts**:
   - Connect straight to any remote `dsh web` instance via **Direct HTTP / WS** or built-in **`dartssh2` SSH Tunnel** (password or PEM private key import).
   - Built-in live **Test Connection** button inside the host editor verifies reachability, latency, and launch token auth before saving.
-- **Efficiency Core & In-App Updates**:
-  - Automatic local engine hibernation after 3 minutes idle in the background or 15 seconds after switching to a remote host, turn-scoped `PARTIAL_WAKE_LOCK`, and adaptive Node.js V8 heap caps (`256 / 384 / 512 MiB`).
-  - Built-in **Check for Updates** in Settings queries GitHub Releases for newer `arm64` APKs, paired with a **persistent release keystore** for seamless in-place updates.
+- **Hyper-Speed Core & Low-RAM Efficiency (`v2.2.0`)**:
+  - **Incremental Streaming Markdown & Bounded LRU Syntax Cache**: Splits long replies at safe `gpt_markdown` segment boundaries into `RepaintBoundary`-isolated cached blocks so only the live tail re-parses and repaints; 96-entry LRU syntax cache + deferred lexing for unclosed streaming code fences eliminates frame drops.
+  - **Surgical Riverpod `.select(...)` Isolation & Zero-Work Collapsed Cards**: Streaming deltas never rebuild `AppBar`, `ComposerBar`, `SessionsDrawer`, or `Tasks`; collapsed `ToolCard` and `ThinkingBlock` items perform zero pretty-JSON formatting and mount zero off-screen `SelectableText` subtrees; session drawer uses flattened `ListView.builder` over day-cached groups.
+  - **Worker-Isolate Decoding & End-to-End `TCP_NODELAY`**: Offloads HTTP/gzip/JSON decoding for session lists, model catalogs, and provider metadata to `dsh_client`'s background worker isolate, and disables TCP Nagle on both `dartssh2` and local forwarding sockets.
+  - **Multi-Core Extraction, Node 24 Compile Cache & R8 Shrinking**: Adaptive 4-thread XZ decoding, symlink-safe parent-canonical caching in `TarExtractor`, 256 KiB downloader buffers, native Node 24 `NODE_COMPILE_CACHE` for faster warm starts & wake-from-hibernate, full V8 TurboFan JIT + 4 libuv threads on `> 6 GiB` devices (with strict `256 / 384 / 512 MiB` heap caps), and R8 full optimization + resource shrinking.
+  - Automatic local engine hibernation after 3 minutes idle in the background or 15 seconds after switching to a remote host, turn-scoped `PARTIAL_WAKE_LOCK`, and on-demand SemVer **Check for Updates** in Settings.
 
 ## Download & Install
 
 Requirements: **Android 8.0 (API 26) or later**, 64-bit **`arm64-v8a`** device.
 
-1. Download the latest stable release (e.g., `v2.1.0`) `dsh-feather-v<version>-android-arm64.apk` (~`14.4 MB`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases).
+1. Download the latest stable release (e.g., `v2.2.0`) `dsh-feather-v<version>-android-arm64.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases).
 2. Package ID is `io.github.mjyoke1111.dsh_feather` (app label `DSH Feather`), signed with a persistent release keystore for seamless upgrades and clean side-by-side coexistence alongside official DSH Go.
 3. Launch and choose your workflow:
    - **Remote first**: Tap the host pill or **Connect Remote / SSH Host**, enter your Direct HTTP launch URL or SSH tunnel credentials, click **Test Connection**, and save.
@@ -83,15 +86,11 @@ source tooling/env.sh
 # 2. Build the 5 small PRoot / Tawcroot native helpers (~0.25 MB into runtime/out*/jniLibs)
 bash runtime/build-runtime.sh arm64-v8a
 
-# 3. Fetch dependencies, analyze, test, and build the 14 MB release APK
-cd feather
-flutter pub get
-flutter analyze
-flutter test
-flutter build apk --release
+# 3. Analyze, run Flutter + Kotlin tests, build R8 + split-debug-info release APK & run 6-permission audit
+bash tooling/build-feather.sh --out dist/
 ```
 
-The built APK is written to `feather/build/app/outputs/flutter-apk/app-release.apk`.
+Release artifacts are written to `dist/dsh-feather-v<version>-android-arm64.apk` (and `feather/build/app/outputs/flutter-apk/app-release.apk`). See [feather/README.md](feather/README.md) for architecture and performance engineering notes.
 
 - Configure `feather/android/key.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`) to sign locally with your persistent release keystore (never commit keystores or credentials). Without `key.properties`, release builds fall back to debug signing.
 

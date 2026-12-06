@@ -44,15 +44,18 @@
 - **SSH Tunnel 与 Direct HTTP 远程主机**：
   - 内置纯 Dart `dartssh2` SSH 端口转发（支持密码与 PEM 私钥导入）及 Direct HTTP/WS 直连。
   - 主机编辑弹窗内置实时 **Test Connection** 连通性测试，保存前即可验证延迟与 Token 鉴权。
-- **低内存、省电与自维护**：
-  - 本机引擎支持后台闲置 3 分钟 / 切换远程主机 15 秒自动休眠，按轮次持有 `PARTIAL_WAKE_LOCK`，按设备内存自适应收紧 Node.js V8 堆上限（`256 / 384 / 512 MiB`）。
-  - 设置页内置 **Check for Updates**，可直接查询 GitHub Releases 新版本并下载对应 `arm64` APK；依托持久化 Release Keystore 实现无痛覆盖升级。
+- **高性能与极低开销（v2.2.0 Hyper-Speed Core）**：
+  - **增量流式 Markdown 分块与 LRU 语法高亮缓存**：长回复按安全块边界拆分为独立 `RepaintBoundary` 缓存块，流式输出仅重绘末尾尾块；96 项 LRU 语法缓存与未闭合代码块延迟着色彻底消除流式掉帧。
+  - **精准 Riverpod `.select(...)` 隔离与零开销折叠卡片**：流式 Token 更新不触发顶栏、输入框、抽屉或任务条重建；折叠状态的工具调用卡片与思考块零 JSON 格式化、零富文本布局；会话列表与分组结果按天缓存并采用 `ListView.builder` 虚拟化渲染。
+  - **后台 Isolate 解码与端到端 `TCP_NODELAY`**：启用 `dsh_client` 后台 Worker Isolate 卸载会话列表、模型目录与 Provider 元数据的 HTTP/JSON 解码；SSH 远端与本地转发双端启用 `TCP_NODELAY` 消除 Nagle 延迟抖动。
+  - **本机运行时多核提速与 Node 24 字节码编译缓存**：按 CPU 核数自适应 4 线程并行 XZ 解压、路径规范化缓存加速 25,000+ 文件 tar 解包（软链安全实时失效）、启用 Node 24 原生 `NODE_COMPILE_CACHE` 提速热启动与休眠唤醒，6 GB 以上大内存机型释放完整 V8 TurboFan JIT 与 4 线程 libuv 线程池，并开启 R8 全量优化与资源压缩。
+  - 本机引擎支持后台闲置 3 分钟 / 切换远程主机 15 秒自动休眠，按轮次持有 `PARTIAL_WAKE_LOCK`，设置页内置 **Check for Updates**（SemVer 2.0.0）与持久化 Release Keystore 无痛升级。
 
 ## 下载与安装
 
 系统要求：**Android 8.0（API 26）及以上**，64 位 **`arm64-v8a`** 设备。
 
-1. 前往 [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases) 下载最新正式版本（如 `v2.1.0`）的 `dsh-feather-v<version>-android-arm64.apk`（约 `14.4 MB`）及 `SHA256SUMS.txt` 校验文件。
+1. 前往 [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases) 下载最新正式版本（如 `v2.2.0`）的 `dsh-feather-v<version>-android-arm64.apk` 及 `SHA256SUMS.txt` 校验文件。
 2. 应用包名为 `io.github.mjyoke1111.dsh_feather`（应用名 `DSH Feather`），使用持久化 Release 密钥签名，可直接覆盖升级并可与官方 DSH Go 共存。
 3. 打开应用即可：
    - **远程模式**：点击顶部主机栏或「Connect Remote / SSH Host」，填写 Direct HTTP / Launch URL 或 SSH Tunnel 参数，点击 **Test Connection** 验证通过后保存即可对话；
@@ -83,15 +86,11 @@ source tooling/env.sh
 # 2. 构建本机 PRoot / Tawcroot 辅助二进制（约 0.25 MB，放至 runtime/out*/jniLibs）
 bash runtime/build-runtime.sh arm64-v8a
 
-# 3. 获取依赖、静态分析、单元测试与构建 14 MB Release APK
-cd feather
-flutter pub get
-flutter analyze
-flutter test
-flutter build apk --release
+# 3. 一键执行静态分析、Flutter + Kotlin 单测、R8 + 符号剥离 Release APK 构建与 6 权限审计
+bash tooling/build-feather.sh --out dist/
 ```
 
-产物位于 `feather/build/app/outputs/flutter-apk/app-release.apk`。
+产物位于 `dist/dsh-feather-v<version>-android-arm64.apk`（以及 `feather/build/app/outputs/flutter-apk/app-release.apk`）。更多架构与性能细节见 [feather/README.md](feather/README.md)。
 
 - 如需使用自己的正式签名，请在 `feather/android/key.properties` 中配置 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`（切勿提交到 Git）；未配置时本地 release 构建会自动回退为 debug 签名。
 - CI 构建同样支持在仓库 Secrets 中配置持久化 Release Keystore，确保正式发布包之间的平滑覆盖升级。

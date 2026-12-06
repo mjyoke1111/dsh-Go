@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-const String kFeatherAppVersion = '2.1.0';
+const String kFeatherAppVersion = '2.2.0';
 const String kFeatherReleasesApiUrl =
     'https://api.github.com/repos/mjyoke1111/dsh-Go/releases?per_page=10';
 const String kFeatherReleasesWebUrl =

@@ -27,12 +27,13 @@ internal class FeatherLogRedactor {
 
     fun redactLine(raw: String): String {
         if (privateKeyLines >= MAX_PRIVATE_KEY_LINES) privateKeyLines = 0
-        val stripped = ANSI.replace(raw, "")
+        val stripped = if (raw.indexOf('\u001B') >= 0) ANSI.replace(raw, "") else raw
         val pemSafe = maskPemStream(stripped)
         return redactStateless(pemSafe)
     }
 
     private fun maskPemStream(text: String): String {
+        if (privateKeyLines == 0 && !text.contains("PRIVATE KEY")) return text
         val out = StringBuilder()
         var at = 0
         while (at < text.length || privateKeyLines != 0) {
@@ -90,21 +91,39 @@ internal class FeatherLogRedactor {
         private val URL_PASSWORD = Regex("""(?<![A-Za-z0-9_])([a-z][a-z0-9+.-]{1,15}://[^\s/:@?#]{1,128}:)([^\s/@?#]+)@""")
 
         fun redactStateless(raw: String): String {
-            var text = ANSI.replace(raw, "")
+            var text = if (raw.indexOf('\u001B') >= 0) ANSI.replace(raw, "") else raw
             if (text.length > MAX_LINE_LENGTH) {
                 text = text.substring(0, MAX_LINE_LENGTH) + "…"
             }
-            text = TOKEN_QUERY.replace(text) { "${it.groupValues[1]}=$MARK" }
-            text = SK_AND_PROVIDERS.replace(text) { m ->
-                val value = m.value
-                when {
-                    value.startsWith("sk-") -> "sk-$MARK"
-                    else -> MARK
+            if (text.indexOf('=') >= 0 && text.contains("token", ignoreCase = true)) {
+                text = TOKEN_QUERY.replace(text) { "${it.groupValues[1]}=$MARK" }
+            }
+            if (text.indexOf('-') >= 0 ||
+                text.indexOf('_') >= 0 ||
+                text.contains("AIza") ||
+                text.contains("AKIA") ||
+                text.contains("ASIA") ||
+                text.contains("eyJ")
+            ) {
+                text = SK_AND_PROVIDERS.replace(text) { m ->
+                    val value = m.value
+                    when {
+                        value.startsWith("sk-") -> "sk-$MARK"
+                        else -> MARK
+                    }
                 }
             }
-            text = AUTH_HEADER.replace(text) { "${it.groupValues[1]} $MARK" }
-            text = URL_PASSWORD.replace(text) { "${it.groupValues[1]}$MARK@" }
-            text = SECRET_ASSIGN.replace(text) { "${it.groupValues[1]}${it.groupValues[2]}$MARK" }
+            if ((text.indexOf(' ') >= 0 || text.indexOf('\t') >= 0) &&
+                (text.contains("bearer", ignoreCase = true) || text.contains("basic", ignoreCase = true))
+            ) {
+                text = AUTH_HEADER.replace(text) { "${it.groupValues[1]} $MARK" }
+            }
+            if (text.contains("://") && text.indexOf('@') >= 0) {
+                text = URL_PASSWORD.replace(text) { "${it.groupValues[1]}$MARK@" }
+            }
+            if (text.indexOf('=') >= 0 || text.indexOf(':') >= 0) {
+                text = SECRET_ASSIGN.replace(text) { "${it.groupValues[1]}${it.groupValues[2]}$MARK" }
+            }
             return text
         }
     }
@@ -340,7 +359,7 @@ class FeatherDshProcess(
     @Synchronized
     private fun detectReadyToken(rawLine: String) {
         if (readyReported || stopping) return
-        val cleanLine = ANSI_ESCAPE.replace(rawLine, "")
+        val cleanLine = if (rawLine.indexOf('\u001B') >= 0) ANSI_ESCAPE.replace(rawLine, "") else rawLine
         val match = TOKEN_URL.find(cleanLine) ?: return
         val parsedPort = match.groupValues[1].toIntOrNull()?.takeIf { it in 1..65535 } ?: port
         val token = match.groupValues[2]
@@ -353,12 +372,18 @@ class FeatherDshProcess(
 
         thread(name = "feather-dsh-ready", isDaemon = true) {
             val deadline = System.currentTimeMillis() + PORT_READY_TIMEOUT_MS
+            var delayMs = 15L
             while (System.currentTimeMillis() < deadline && !stopping && process?.isAlive == true) {
                 if (canConnectLoopback(parsedPort)) {
                     listener.onReady(this, baseUrl, token)
                     return@thread
                 }
-                Thread.sleep(200L)
+                try {
+                    Thread.sleep(delayMs)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                delayMs = minOf(delayMs * 2L, 100L)
             }
             if (!stopping && process?.isAlive == true) {
                 failStart("Startup token received but 127.0.0.1:$parsedPort did not accept connections")
@@ -374,12 +399,11 @@ class FeatherDshProcess(
         listener.onLog(line)
     }
 
-    private fun waitExit(p: Process, millis: Long): Boolean {
-        val deadline = System.nanoTime() + millis * 1_000_000L
-        while (p.isAlive && System.nanoTime() < deadline) {
-            Thread.sleep(100L)
-        }
-        return !p.isAlive
+    private fun waitExit(p: Process, millis: Long): Boolean = try {
+        p.waitFor(millis, TimeUnit.MILLISECONDS)
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        !p.isAlive
     }
 
     private fun readOwnedGuestPid(): Int? = runCatching {
@@ -483,7 +507,7 @@ class FeatherDshProcess(
 
         fun canConnectLoopback(port: Int): Boolean = try {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress("127.0.0.1", port), 500)
+                socket.connect(InetSocketAddress("127.0.0.1", port), 250)
                 true
             }
         } catch (_: Exception) {

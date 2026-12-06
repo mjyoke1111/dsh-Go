@@ -100,7 +100,9 @@ android {
         }
         release {
             signingConfig = signingConfigs.getByName(if (keyProps.isEmpty) "debug" else "release")
-            proguardFiles("proguard-rules.pro")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 }

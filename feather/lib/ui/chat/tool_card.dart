@@ -19,9 +19,31 @@ class ToolCard extends StatefulWidget {
 }
 
 class _ToolCardState extends State<ToolCard> {
+  static final RegExp _wsRegex = RegExp(r'\s+');
+  static const JsonEncoder _prettyJson = JsonEncoder.withIndent('  ');
+
   bool _expanded = false;
   bool _copied = false;
   Timer? _resetTimer;
+
+  String? _cachedArgsSource;
+  String _cachedPreview = '';
+  String? _cachedPrettyArgs;
+  bool _hasArgs = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncArgumentsCache();
+  }
+
+  @override
+  void didUpdateWidget(ToolCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item.arguments != widget.item.arguments) {
+      _syncArgumentsCache();
+    }
+  }
 
   @override
   void dispose() {
@@ -29,9 +51,19 @@ class _ToolCardState extends State<ToolCard> {
     super.dispose();
   }
 
-  String _argumentPreview() {
-    final raw = widget.item.arguments.trim();
-    if (raw.isEmpty) return '';
+  void _syncArgumentsCache() {
+    final source = widget.item.arguments;
+    if (identical(source, _cachedArgsSource) || source == _cachedArgsSource) {
+      return;
+    }
+    _cachedArgsSource = source;
+    _cachedPrettyArgs = null;
+    final raw = source.trim();
+    _hasArgs = raw.isNotEmpty;
+    _cachedPreview = _hasArgs ? _computeArgumentPreview(raw) : '';
+  }
+
+  String _computeArgumentPreview(String raw) {
     try {
       final decoded = jsonDecode(raw);
       if (decoded is Map) {
@@ -65,15 +97,19 @@ class _ToolCardState extends State<ToolCard> {
     return _singleLine(raw);
   }
 
-  String _singleLine(String value) => value.replaceAll(RegExp(r'\s+'), ' ').trim();
+  String _singleLine(String value) => value.replaceAll(_wsRegex, ' ').trim();
 
   String _prettyArgs() {
+    final cached = _cachedPrettyArgs;
+    if (cached != null) return cached;
     final raw = widget.item.arguments.trim();
-    if (raw.isEmpty) return '';
+    if (raw.isEmpty) {
+      return _cachedPrettyArgs = '';
+    }
     try {
-      return const JsonEncoder.withIndent('  ').convert(jsonDecode(raw));
+      return _cachedPrettyArgs = _prettyJson.convert(jsonDecode(raw));
     } catch (_) {
-      return raw;
+      return _cachedPrettyArgs = raw;
     }
   }
 
@@ -107,13 +143,13 @@ class _ToolCardState extends State<ToolCard> {
   Widget build(BuildContext context) {
     final c = context.featherColors;
     final item = widget.item;
-    final preview = _argumentPreview();
-    final args = _prettyArgs();
+    final preview = _cachedPreview;
     final resultText = item.resultText.trim();
     final failureText = item.failure == null
         ? null
         : [item.failure!.name, if (item.failure!.reason != null) item.failure!.reason!].join(': ');
-    final hasDetails = args.isNotEmpty || resultText.isNotEmpty || (failureText != null && failureText.isNotEmpty);
+    final hasDetails = _hasArgs || resultText.isNotEmpty || (failureText != null && failureText.isNotEmpty);
+    final args = _expanded && _hasArgs ? _prettyArgs() : '';
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
@@ -177,102 +213,103 @@ class _ToolCardState extends State<ToolCard> {
                   ),
                 ),
               ),
-              AnimatedCrossFade(
-                firstChild: const SizedBox.shrink(),
-                secondChild: Container(
-                  width: double.infinity,
-                  decoration: BoxDecoration(
-                    color: c.codeBg,
-                    border: Border(top: BorderSide(color: c.border, width: 1)),
-                  ),
-                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
-                        children: [
-                          Text(
-                            _statusLabel(item.status),
-                            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: c.inkMuted),
-                          ),
-                          const Spacer(),
-                          InkWell(
-                            onTap: _copyContent,
-                            borderRadius: BorderRadius.circular(6),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    _copied ? Icons.check_rounded : Icons.copy_rounded,
-                                    size: 13,
-                                    color: _copied ? c.success : c.inkSecondary,
-                                  ),
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    _copied ? 'Copied' : 'Copy',
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w500,
-                                      color: _copied ? c.success : c.inkSecondary,
+              AnimatedSize(
+                duration: FeatherStyle.animMedium,
+                curve: FeatherStyle.animCurve,
+                alignment: Alignment.topCenter,
+                child: _expanded
+                    ? Container(
+                        width: double.infinity,
+                        decoration: BoxDecoration(
+                          color: c.codeBg,
+                          border: Border(top: BorderSide(color: c.border, width: 1)),
+                        ),
+                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Row(
+                              children: [
+                                Text(
+                                  _statusLabel(item.status),
+                                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: c.inkMuted),
+                                ),
+                                const Spacer(),
+                                InkWell(
+                                  onTap: _copyContent,
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          _copied ? Icons.check_rounded : Icons.copy_rounded,
+                                          size: 13,
+                                          color: _copied ? c.success : c.inkSecondary,
+                                        ),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          _copied ? 'Copied' : 'Copy',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w500,
+                                            color: _copied ? c.success : c.inkSecondary,
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
-                                ],
+                                ),
+                              ],
+                            ),
+                            if (args.isNotEmpty) ...[
+                              const SizedBox(height: 6),
+                              Text('Arguments', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: c.inkMuted)),
+                              const SizedBox(height: 4),
+                              ConstrainedBox(
+                                constraints: const BoxConstraints(maxHeight: 160),
+                                child: SingleChildScrollView(
+                                  child: SelectableText(
+                                    args,
+                                    style: FeatherStyle.mono(fontSize: 12, height: 1.45, color: c.ink),
+                                  ),
+                                ),
                               ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (args.isNotEmpty) ...[
-                        const SizedBox(height: 6),
-                        Text('Arguments', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: c.inkMuted)),
-                        const SizedBox(height: 4),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxHeight: 160),
-                          child: SingleChildScrollView(
-                            child: SelectableText(
-                              args,
-                              style: FeatherStyle.mono(fontSize: 12, height: 1.45, color: c.ink),
-                            ),
-                          ),
-                        ),
-                      ],
-                      if (resultText.isNotEmpty || (failureText != null && failureText.isNotEmpty)) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          item.status == ToolStatus.failed || item.status == ToolStatus.denied ? 'Error' : 'Output',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: item.status == ToolStatus.failed || item.status == ToolStatus.denied
-                                ? c.danger
-                                : c.inkMuted,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxHeight: 220),
-                          child: SingleChildScrollView(
-                            child: SelectableText(
-                              resultText.isNotEmpty ? resultText : failureText!,
-                              style: FeatherStyle.mono(
-                                fontSize: 12,
-                                height: 1.45,
-                                color: item.status == ToolStatus.failed || item.status == ToolStatus.denied
-                                    ? c.danger
-                                    : c.inkSecondary,
+                            ],
+                            if (resultText.isNotEmpty || (failureText != null && failureText.isNotEmpty)) ...[
+                              const SizedBox(height: 8),
+                              Text(
+                                item.status == ToolStatus.failed || item.status == ToolStatus.denied ? 'Error' : 'Output',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: item.status == ToolStatus.failed || item.status == ToolStatus.denied
+                                      ? c.danger
+                                      : c.inkMuted,
+                                ),
                               ),
-                            ),
-                          ),
+                              const SizedBox(height: 4),
+                              ConstrainedBox(
+                                constraints: const BoxConstraints(maxHeight: 220),
+                                child: SingleChildScrollView(
+                                  child: SelectableText(
+                                    resultText.isNotEmpty ? resultText : failureText!,
+                                    style: FeatherStyle.mono(
+                                      fontSize: 12,
+                                      height: 1.45,
+                                      color: item.status == ToolStatus.failed || item.status == ToolStatus.denied
+                                          ? c.danger
+                                          : c.inkSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
-                      ],
-                    ],
-                  ),
-                ),
-                crossFadeState: _expanded ? CrossFadeState.showSecond : CrossFadeState.showFirst,
-                duration: FeatherStyle.animMedium,
-                sizeCurve: FeatherStyle.animCurve,
+                      )
+                    : const SizedBox.shrink(),
               ),
             ],
           ),

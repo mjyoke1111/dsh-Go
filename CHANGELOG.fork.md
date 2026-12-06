@@ -2,6 +2,32 @@
 
 This file records modifications made in the `mjyoke1111/dsh-Go` development fork relative to upstream [`ccch1mneyyy/dsh-Go`](https://github.com/ccch1mneyyy/dsh-Go).
 
+## v2.2.0 — Hyper-Speed Core, Zero-Jank Streaming & Repo Tooling Overhaul
+
+### Performance & Architecture
+- **Incremental Streaming Markdown & Bounded LRU Syntax Cache** (`feather/lib/ui/chat/markdown_splitter.dart`, `feather/lib/ui/chat/markdown_view.dart`):
+  - Added `FeatherMarkdownSplitter` to split long/streaming replies (`>= 1,600` chars) at safe `gpt_markdown` segment boundaries into `RepaintBoundary`-isolated blocks that preserve exact `String` & `Widget` identity for settled prefixes — only the live tail block re-parses and repaints on incoming tokens.
+  - Added bounded 96-entry LRU `FeatherSyntaxCache`, memoized `GptMarkdownThemeData` per `(Brightness, compact)`, O(1) `Set` language lookup, state-cached code block spans (zero re-lexing on Copy/scroll), and streaming plain-monospace deferral for large unclosed code fences.
+- **Surgical Riverpod `.select(...)` Rebuild Isolation & Virtualized Lists** (`feather/lib/ui/chat/chat_page.dart`, `feather/lib/ui/chat/composer_bar.dart`, `feather/lib/ui/drawer/sessions_drawer.dart`, `feather/lib/theme/feather_theme.dart`, `feather/lib/app.dart`):
+  - Decomposed `ChatPage` into scoped `.select(...)` subtrees (`_ChatAppBarTitle`, `_ChatAppBarMenu`, `_ChatErrorBanner`, `_ChatTasksSection`, `_ChatBodySection`, `_ChatPendingOverlays`) and isolated scroll-to-bottom via `ValueNotifier<bool>`, so streaming deltas never rebuild `AppBar`, `ComposerBar`, `SessionsDrawer`, or `Tasks`.
+  - Edge-triggered `ComposerBar` draft state (typing 500 characters causes 1 rebuild instead of 500), coalesced post-frame `jumpTo` streaming auto-scroll (zero competing `animateTo` controllers), static cached `FeatherTheme.lightTheme`/`darkTheme`, and flattened `ListView.builder` in `SessionsDrawer`.
+- **Zero-Work Collapsed Cards** (`feather/lib/ui/chat/tool_card.dart`, `feather/lib/ui/chat/thinking_block.dart`):
+  - Replaced eager `AnimatedCrossFade` with `AnimatedSize` + conditional mounting across `ToolCard`, `ThinkingBlock`, `_TasksStrip`, and drawer host switcher; `ToolCard` caches argument previews and lazily pretty-prints JSON only when expanded or copied.
+- **Worker-Isolate Decoding, End-to-End `TCP_NODELAY` & Zero-Copy Deltas** (`feather/lib/state/connection_state.dart`, `feather/lib/state/chat_state.dart`, `feather/lib/state/sessions_state.dart`, `feather/lib/state/ssh_tunnel.dart`, `packages/dartssh2/lib/src/socket/ssh_socket_io.dart`):
+  - Enabled `dsh_client`'s background worker isolate (`backgroundSessionLists: true, backgroundLists: true`) to decode session lists, model catalogs, and provider settings off the UI thread.
+  - Enabled `SocketOption.tcpNoDelay` on both outgoing `dartssh2` sockets and local loopback forwarding sockets to eliminate double Nagle / Delayed-ACK latency spikes over SSH.
+  - Added zero-copy `deltaOnly` streaming flushes in `ChatController`, day-cached `SessionsState.filteredSessions`/`groupedSessions`, and O(N) descending insertion on live session activity.
+- **Multi-Core Extraction, Node 24 Compile Cache & R8 Shrinking** (`feather/android/`):
+  - Scaled `ParallelXZInputStream` adaptively up to 4 worker threads with pooled block buffers and skipped redundant pre-extraction block header probing once SHA-256 is verified.
+  - Cached verified canonical parent directories in `TarExtractor` (strictly invalidated on symlink creation to preserve path-traversal security), added fresh-staging `lstat` skip, 256 KiB I/O buffers, and 8-byte unrolled sparse zero-page scans.
+  - Enabled Node 24 native `NODE_COMPILE_CACHE` (`/root/.cache/node-compile-cache`, host-path translated in `direct` mode), unlocked full V8 TurboFan JIT + 4 libuv threads on `> 6 GiB` devices while keeping strict `256 / 384 / 512 MiB` heap caps, switched loopback ready polling to 15 ms exponential ramp + native `Process.waitFor(timeout)`, added ASCII fast-paths to `FeatherLogRedactor`, cached `FeatherManifest` in memory, and enabled R8 full optimization + resource shrinking (`isMinifyEnabled = true`, `isShrinkResources = true`).
+
+### Added
+- **Repository Tooling, CI & Tests** (`tooling/build-feather.sh`, `.github/workflows/feather-ci.yml`, `feather/README.md`, `feather/test/performance_optimization_test.dart`, `feather/android/app/src/test/.../ExtractionAndFastPathTest.kt`):
+  - One-command local builder & verifier (`tooling/build-feather.sh`) with `--split-debug-info`, strict 6-permission `aapt2` gate, `apksigner` check, and APK breakdown table.
+  - Dedicated cached GitHub Actions CI & SemVer `v2.*` release workflow for `feather/`.
+  - Comprehensive Flutter and Kotlin unit/widget tests validating incremental Markdown splitting, LRU syntax caching, lazy collapsed cards, session memoization, 4-core XZ decompression, symlink-escape rejection after cache warmup, Node 24 compile cache, and log redactor fast paths.
+
 ## v2.1.0 — DSH Feather Daily-Driver Polish, Resumable Runtime & Diagnostics
 
 ### Added

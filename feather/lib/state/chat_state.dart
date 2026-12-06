@@ -24,10 +24,15 @@ String formatTranscriptMarkdown({
   String? title,
   required List<ChatItem> items,
 }) {
-  final sections = <String>[];
+  final out = StringBuffer();
+  void addSection(String section) {
+    if (out.isNotEmpty) out.write('\n\n');
+    out.write(section);
+  }
+
   final trimmedTitle = title?.trim();
   if (trimmedTitle != null && trimmedTitle.isNotEmpty) {
-    sections.add('# $trimmedTitle');
+    addSection('# $trimmedTitle');
   }
 
   for (final item in items) {
@@ -40,31 +45,47 @@ String formatTranscriptMarkdown({
           for (final file in item.files)
             if (file.name != null && file.name!.trim().isNotEmpty) file.name!.trim() else 'file',
         ];
-        final parts = <String>[
-          if (body.isNotEmpty) body,
-          if (attachmentNames.isNotEmpty) '_Attachments: ${attachmentNames.join(', ')}_',
-        ];
-        sections.add(parts.isEmpty ? '## User' : '## User\n\n${parts.join('\n\n')}');
+        final section = StringBuffer('## User');
+        if (body.isNotEmpty) {
+          section
+            ..write('\n\n')
+            ..write(body);
+        }
+        if (attachmentNames.isNotEmpty) {
+          section
+            ..write('\n\n_Attachments: ')
+            ..write(attachmentNames.join(', '))
+            ..write('_');
+        }
+        addSection(section.toString());
 
       case AssistantChatItem():
         final reasoning = item.reasoning.trim();
         final text = item.text.trim();
-        final parts = <String>[
-          if (reasoning.isNotEmpty) '<details>\n<summary>Thought process</summary>\n\n$reasoning\n</details>',
-          if (text.isNotEmpty) text,
-        ];
-        sections.add(parts.isEmpty ? '## Assistant' : '## Assistant\n\n${parts.join('\n\n')}');
+        final section = StringBuffer('## Assistant');
+        if (reasoning.isNotEmpty) {
+          section
+            ..write('\n\n<details>\n<summary>Thought process</summary>\n\n')
+            ..write(reasoning)
+            ..write('\n</details>');
+        }
+        if (text.isNotEmpty) {
+          section
+            ..write('\n\n')
+            ..write(text);
+        }
+        addSection(section.toString());
 
       case ToolChatItem():
         final toolName = item.name.trim().isEmpty ? 'tool' : item.name.trim();
-        sections.add('> Tool `$toolName` (${item.status.name})');
+        addSection('> Tool `$toolName` (${item.status.name})');
 
       case NoticeChatItem():
-        sections.add('> Note (${item.kind}): ${item.text.trim()}');
+        addSection('> Note (${item.kind}): ${item.text.trim()}');
     }
   }
 
-  return sections.join('\n\n');
+  return out.toString();
 }
 
 /// Immutable view state for the active chat screen.
@@ -367,7 +388,7 @@ class ChatController extends Notifier<ChatViewState> {
         _flushTimer = Timer(delay, () {
           _flushTimer = null;
           if (!ref.mounted || !identical(_transcript, transcript)) return;
-          _publishTranscript(transcript, sessionId);
+          _publishTranscript(transcript, sessionId, deltaOnly: true);
         });
       }
       return;
@@ -393,6 +414,7 @@ class ChatController extends Notifier<ChatViewState> {
     ModelSelection? modelSelection,
     String? error,
     bool clearError = false,
+    bool deltaOnly = false,
   }) {
     final running = transcript.running;
     if (running != _lastReportedRunning) {
@@ -400,7 +422,29 @@ class ChatController extends Notifier<ChatViewState> {
     }
 
     final items = List<ChatItem>.unmodifiable(transcript.items);
-    final todos = List<TodoItem>.unmodifiable(transcript.todos ?? const <TodoItem>[]);
+
+    // Hot path for live streaming text/thinking deltas: reuse unchanged
+    // secondary slices by identical reference so Riverpod `.select(...)`
+    // subscribers (AppBar, Tasks strip, approvals, questions, usage) skip
+    // rebuilds completely and avoid per-tick allocations & scans.
+    if (deltaOnly && modelSelection == null && error == null && !clearError) {
+      state = state.copyWith(
+        sessionId: sessionId,
+        items: items,
+        running: running,
+      );
+      return;
+    }
+
+    final nextTodosRaw = transcript.todos;
+    final todos = _sameTodoList(state.todos, nextTodosRaw)
+        ? state.todos
+        : (nextTodosRaw == null || nextTodosRaw.isEmpty
+              ? const <TodoItem>[]
+              : List<TodoItem>.unmodifiable(nextTodosRaw));
+
+    final nextApprovals = _reuseIfSameApprovals(state.pendingApprovals, transcript.pendingApprovals.values);
+    final nextQuestions = _reuseIfSameQuestions(state.pendingQuestions, transcript.pendingQuestions.values);
     final lastUsage = _extractLastUsage(items);
 
     state = state.copyWith(
@@ -408,8 +452,8 @@ class ChatController extends Notifier<ChatViewState> {
       items: items,
       running: running,
       title: transcript.title,
-      pendingApprovals: List<ApprovalRequest>.unmodifiable(transcript.pendingApprovals.values),
-      pendingQuestions: List<UserQuestionRequest>.unmodifiable(transcript.pendingQuestions.values),
+      pendingApprovals: nextApprovals,
+      pendingQuestions: nextQuestions,
       hasMoreHistory: transcript.hasMoreHistory,
       todos: todos,
       lastUsage: lastUsage,
@@ -423,6 +467,58 @@ class ChatController extends Notifier<ChatViewState> {
       error: error,
       clearError: clearError,
     );
+  }
+
+  static bool _sameTodoList(List<TodoItem> current, List<TodoItem>? incoming) {
+    if (incoming == null || incoming.isEmpty) return current.isEmpty;
+    if (identical(current, incoming)) return true;
+    if (current.length != incoming.length) return false;
+    for (var i = 0; i < current.length; i++) {
+      final a = current[i];
+      final b = incoming[i];
+      if (!identical(a, b) && (a.id != b.id || a.status != b.status || a.content != b.content)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static List<ApprovalRequest> _reuseIfSameApprovals(
+    List<ApprovalRequest> current,
+    Iterable<ApprovalRequest> incoming,
+  ) {
+    if (incoming.isEmpty) return current.isEmpty ? current : const <ApprovalRequest>[];
+    final next = incoming.toList(growable: false);
+    if (current.length == next.length) {
+      var same = true;
+      for (var i = 0; i < current.length; i++) {
+        if (current[i].eventId != next[i].eventId) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return current;
+    }
+    return List<ApprovalRequest>.unmodifiable(next);
+  }
+
+  static List<UserQuestionRequest> _reuseIfSameQuestions(
+    List<UserQuestionRequest> current,
+    Iterable<UserQuestionRequest> incoming,
+  ) {
+    if (incoming.isEmpty) return current.isEmpty ? current : const <UserQuestionRequest>[];
+    final next = incoming.toList(growable: false);
+    if (current.length == next.length) {
+      var same = true;
+      for (var i = 0; i < current.length; i++) {
+        if (current[i].eventId != next[i].eventId) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return current;
+    }
+    return List<UserQuestionRequest>.unmodifiable(next);
   }
 
   void _syncRunningActivity(bool running, {required bool isLocalHost}) {

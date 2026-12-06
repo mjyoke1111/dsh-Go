@@ -48,6 +48,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   final List<_QueuedImage> _images = [];
   final List<_QueuedFile> _files = [];
   bool _focused = false;
+  bool _hasText = false;
   bool _picking = false;
   bool _togglingThink = false;
 
@@ -65,7 +66,10 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   }
 
   void _onTextChange() {
-    setState(() {});
+    final nextHasText = _controller.text.trim().isNotEmpty;
+    if (nextHasText != _hasText) {
+      setState(() => _hasText = nextHasText);
+    }
   }
 
   @override
@@ -79,7 +83,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
 
   int get _attachmentCount => _images.length + _files.length;
 
-  bool get _hasDraft => _controller.text.trim().isNotEmpty || _images.isNotEmpty || _files.isNotEmpty;
+  bool get _hasDraft => _hasText || _images.isNotEmpty || _files.isNotEmpty;
 
   String? _sniffImageMediaType(Uint8List bytes) {
     bool matches(int offset, List<int> sig) {
@@ -249,6 +253,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
 
     _controller.clear();
     setState(() {
+      _hasText = false;
       _images.clear();
       _files.clear();
     });
@@ -256,14 +261,13 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     await ref.read(chatProvider.notifier).sendMessage(text, images: images, files: files);
   }
 
-  String _modelLabel(ChatViewState chat) {
-    final catalog = chat.catalog;
-    final currentId = chat.currentModel ?? catalog?.defaultSelection?.model;
-    final currentProvider = chat.currentProvider ?? catalog?.defaultSelection?.provider;
+  String _modelLabel(ModelCatalog? catalog, String? currentProvider, String? currentModel) {
+    final currentId = currentModel ?? catalog?.defaultSelection?.model;
+    final provider = currentProvider ?? catalog?.defaultSelection?.provider;
     if (currentId == null || currentId.isEmpty) return 'Select model';
     if (catalog != null) {
       for (final m in catalog.models) {
-        if (m.id == currentId && (currentProvider == null || m.provider == currentProvider)) {
+        if (m.id == currentId && (provider == null || m.provider == provider)) {
           return m.name;
         }
       }
@@ -274,13 +278,16 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
-    final chat = ref.watch(chatProvider);
+    final running = ref.watch(chatProvider.select((s) => s.running));
+    final sending = ref.watch(chatProvider.select((s) => s.sending));
+    final (catalog, currentProvider, currentModel, effort) = ref.watch(
+      chatProvider.select((s) => (s.catalog, s.currentProvider, s.currentModel, s.currentReasoningEffort)),
+    );
     final chatNotifier = ref.read(chatProvider.notifier);
     final canToggleDeepThink = chatNotifier.canToggleDeepThink;
     final isDeepThinkActive = chatNotifier.isDeepThinkActive;
-    final effort = chat.currentReasoningEffort;
     final hasThinking = effort != null && effort.isNotEmpty && effort != 'off';
-    final canSend = _hasDraft && !chat.sending;
+    final canSend = _hasDraft && !sending;
     final onPrimary = Theme.of(context).colorScheme.onPrimary;
 
     return SafeArea(
@@ -385,7 +392,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
                                     ],
                                     Flexible(
                                       child: Text(
-                                        _modelLabel(chat),
+                                        _modelLabel(catalog, currentProvider, currentModel),
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
@@ -466,7 +473,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
                       icon: Icon(Icons.attach_file_rounded, size: 20, color: c.inkSecondary),
                     ),
                     const SizedBox(width: 6),
-                    if (chat.running)
+                    if (running)
                       Material(
                         color: c.ink,
                         shape: const CircleBorder(),
@@ -488,7 +495,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
                           onTap: canSend ? _send : null,
                           child: SizedBox.square(
                             dimension: 34,
-                            child: chat.sending
+                            child: sending
                                 ? Padding(
                                     padding: const EdgeInsets.all(9),
                                     child: CircularProgressIndicator(strokeWidth: 1.8, color: c.inkMuted),

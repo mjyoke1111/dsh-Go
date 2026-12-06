@@ -52,8 +52,8 @@ class _FeatherAppState extends ConsumerState<FeatherApp> with WidgetsBindingObse
 
     return MaterialApp(
       title: 'DSH Feather',
-      theme: FeatherTheme.light(),
-      darkTheme: FeatherTheme.dark(),
+      theme: FeatherTheme.lightTheme,
+      darkTheme: FeatherTheme.darkTheme,
       themeMode: themeMode,
       debugShowCheckedModeBanner: false,
       home: const ChatPage(),

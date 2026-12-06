@@ -30,11 +30,14 @@ class SessionsDrawer extends ConsumerStatefulWidget {
 class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
   final TextEditingController _searchController = TextEditingController();
   bool _hostsExpanded = false;
+  bool _hasQuery = false;
 
   @override
   void initState() {
     super.initState();
-    _searchController.text = ref.read(sessionsProvider).searchQuery;
+    final initialQuery = ref.read(sessionsProvider).searchQuery;
+    _searchController.text = initialQuery;
+    _hasQuery = initialQuery.isNotEmpty;
   }
 
   @override
@@ -112,7 +115,7 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
     final sessionsState = ref.watch(sessionsProvider);
     final activeId = ref.watch(activeSessionIdProvider);
     final hostsState = ref.watch(hostsProvider);
-    final conn = ref.watch(connectionProvider);
+    final isConnected = ref.watch(connectionProvider.select((c) => c.isConnected));
     final groups = sessionsState.groupedSessions;
 
     return Drawer(
@@ -141,7 +144,7 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
                         style: Theme.of(context).textTheme.titleMedium?.copyWith(fontSize: 15.5),
                       ),
                     ),
-                    if (conn.isConnected)
+                    if (isConnected)
                       IconButton(
                         tooltip: 'Refresh chats',
                         visualDensity: VisualDensity.compact,
@@ -183,7 +186,10 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
                   controller: _searchController,
                   onChanged: (q) {
                     ref.read(sessionsProvider.notifier).setSearchQuery(q);
-                    setState(() {});
+                    final nextHasQuery = q.isNotEmpty;
+                    if (nextHasQuery != _hasQuery) {
+                      setState(() => _hasQuery = nextHasQuery);
+                    }
                   },
                   style: TextStyle(fontSize: 13.5, color: c.ink),
                   decoration: InputDecoration(
@@ -192,13 +198,15 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
                     contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
                     prefixIcon: Icon(Icons.search_rounded, size: 17, color: c.inkMuted),
                     prefixIconConstraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                    suffixIcon: _searchController.text.isEmpty
+                    suffixIcon: !_hasQuery
                         ? null
                         : IconButton(
                             onPressed: () {
                               _searchController.clear();
                               ref.read(sessionsProvider.notifier).setSearchQuery('');
-                              setState(() {});
+                              if (_hasQuery) {
+                                setState(() => _hasQuery = false);
+                              }
                             },
                             icon: Icon(Icons.close_rounded, size: 16, color: c.inkMuted),
                           ),
@@ -210,91 +218,92 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
 
               // Grouped sessions list
               Expanded(
-                child: _buildSessionsList(context, sessionsState, groups, activeId, conn.isConnected),
+                child: _buildSessionsList(context, sessionsState, groups, activeId, isConnected),
               ),
 
               // Bottom host switcher + settings
               Divider(color: c.border, height: 1),
-              AnimatedCrossFade(
-                firstChild: const SizedBox.shrink(),
-                secondChild: Container(
-                  color: c.bg,
-                  constraints: const BoxConstraints(maxHeight: 190),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Flexible(
-                        child: ListView(
-                          shrinkWrap: true,
-                          padding: const EdgeInsets.symmetric(vertical: 4),
+              AnimatedSize(
+                duration: FeatherStyle.animFast,
+                curve: FeatherStyle.animCurve,
+                alignment: Alignment.bottomCenter,
+                child: _hostsExpanded
+                    ? Container(
+                        color: c.bg,
+                        constraints: const BoxConstraints(maxHeight: 190),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
                           children: [
-                            for (final host in hostsState.hosts)
-                              InkWell(
-                                onTap: () {
-                                  unawaited(ref.read(hostsProvider.notifier).selectHost(host.id));
-                                  ref.read(engineHibernatedProvider.notifier).onActiveHostChanged(host.isLocal);
-                                  setState(() => _hostsExpanded = false);
-                                },
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                                  child: Row(
-                                    children: [
-                                      Icon(
-                                        host.id == hostsState.activeHostId
-                                            ? Icons.check_circle_rounded
-                                            : Icons.circle_outlined,
-                                        size: 15,
-                                        color: host.id == hostsState.activeHostId ? c.accent : c.inkMuted,
-                                      ),
-                                      const SizedBox(width: 9),
-                                      Expanded(
-                                        child: Text(
-                                          host.name,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 13,
-                                            fontWeight: host.id == hostsState.activeHostId
-                                                ? FontWeight.w600
-                                                : FontWeight.w400,
-                                            color: c.ink,
-                                          ),
+                            Flexible(
+                              child: ListView(
+                                shrinkWrap: true,
+                                padding: const EdgeInsets.symmetric(vertical: 4),
+                                children: [
+                                  for (final host in hostsState.hosts)
+                                    InkWell(
+                                      onTap: () {
+                                        unawaited(ref.read(hostsProvider.notifier).selectHost(host.id));
+                                        ref.read(engineHibernatedProvider.notifier).onActiveHostChanged(host.isLocal);
+                                        setState(() => _hostsExpanded = false);
+                                      },
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                                        child: Row(
+                                          children: [
+                                            Icon(
+                                              host.id == hostsState.activeHostId
+                                                  ? Icons.check_circle_rounded
+                                                  : Icons.circle_outlined,
+                                              size: 15,
+                                              color: host.id == hostsState.activeHostId ? c.accent : c.inkMuted,
+                                            ),
+                                            const SizedBox(width: 9),
+                                            Expanded(
+                                              child: Text(
+                                                host.name,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 13,
+                                                  fontWeight: host.id == hostsState.activeHostId
+                                                      ? FontWeight.w600
+                                                      : FontWeight.w400,
+                                                  color: c.ink,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
                                         ),
                                       ),
-                                    ],
-                                  ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            Divider(color: c.border, height: 1),
+                            InkWell(
+                              onTap: () {
+                                Navigator.of(context).pop();
+                                unawaited(widget.onAddHost());
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                                child: Row(
+                                  children: [
+                                    Icon(Icons.add_rounded, size: 16, color: c.accent),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      'Add Host',
+                                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: c.accent),
+                                    ),
+                                  ],
                                 ),
                               ),
+                            ),
+                            Divider(color: c.border, height: 1),
                           ],
                         ),
-                      ),
-                      Divider(color: c.border, height: 1),
-                      InkWell(
-                        onTap: () {
-                          Navigator.of(context).pop();
-                          unawaited(widget.onAddHost());
-                        },
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-                          child: Row(
-                            children: [
-                              Icon(Icons.add_rounded, size: 16, color: c.accent),
-                              const SizedBox(width: 8),
-                              Text(
-                                'Add Host',
-                                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: c.accent),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      Divider(color: c.border, height: 1),
-                    ],
-                  ),
-                ),
-                crossFadeState: _hostsExpanded ? CrossFadeState.showSecond : CrossFadeState.showFirst,
-                duration: FeatherStyle.animFast,
-                sizeCurve: FeatherStyle.animCurve,
+                      )
+                    : const SizedBox.shrink(),
               ),
               InkWell(
                 onTap: () => setState(() => _hostsExpanded = !_hostsExpanded),
@@ -309,7 +318,7 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
                             ? Icons.terminal_rounded
                             : Icons.lan_outlined,
                         size: 18,
-                        color: conn.isConnected ? c.success : c.inkSecondary,
+                        color: isConnected ? c.success : c.inkSecondary,
                       ),
                       const SizedBox(width: 10),
                       Expanded(
@@ -405,35 +414,47 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
       );
     }
 
-    return ListView(
+    final flatItems = <(bool isHeader, String? header, SessionSummary? session)>[
+      for (final entry in groups.entries) ...[
+        (true, entry.key, null),
+        for (final session in entry.value) (false, null, session),
+      ],
+    ];
+
+    return ListView.builder(
       padding: const EdgeInsets.fromLTRB(8, 8, 8, 12),
-      children: [
-        for (final entry in groups.entries) ...[
-          Padding(
+      addAutomaticKeepAlives: false,
+      itemCount: flatItems.length,
+      itemBuilder: (context, index) {
+        final (isHeader, header, session) = flatItems[index];
+        if (isHeader) {
+          return Padding(
             padding: const EdgeInsets.fromLTRB(8, 10, 8, 4),
             child: Text(
-              entry.key,
+              header!,
               style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: c.inkMuted),
             ),
-          ),
-          for (final session in entry.value)
-            _SessionRow(
-              session: session,
-              active: session.sessionId == activeId,
-              onTap: () {
-                ref.read(activeSessionIdProvider.notifier).select(session.sessionId);
-                Navigator.of(context).pop();
-              },
-              onMore: () => unawaited(_showSessionActions(session)),
-            ),
-        ],
-      ],
+          );
+        }
+        final item = session!;
+        return _SessionRow(
+          key: ValueKey(item.sessionId),
+          session: item,
+          active: item.sessionId == activeId,
+          onTap: () {
+            ref.read(activeSessionIdProvider.notifier).select(item.sessionId);
+            Navigator.of(context).pop();
+          },
+          onMore: () => unawaited(_showSessionActions(item)),
+        );
+      },
     );
   }
 }
 
 class _SessionRow extends StatelessWidget {
   const _SessionRow({
+    super.key,
     required this.session,
     required this.active,
     required this.onTap,

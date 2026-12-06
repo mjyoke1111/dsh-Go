@@ -221,7 +221,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('About'), findsOneWidget);
-      expect(find.text('DSH Feather v2.1.0'), findsOneWidget);
+      expect(find.text('DSH Feather v2.2.0'), findsOneWidget);
       expect(find.text('Check for Updates'), findsOneWidget);
       expect(find.text('AGPL-3.0'), findsOneWidget);
       expect(find.text('github.com/mjyoke1111/dsh-Go'), findsOneWidget);

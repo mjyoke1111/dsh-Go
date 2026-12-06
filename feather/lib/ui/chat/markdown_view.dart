@@ -28,8 +28,10 @@ import 'package:re_highlight/re_highlight.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../theme/feather_theme.dart';
+import 'markdown_splitter.dart';
 
 const int _kHighlightMaxChars = 16000;
+const int _kStreamingPlainCodeThreshold = 200;
 
 /// Focused 21-language highlighter keeping AOT binary size lean.
 final Highlight _highlight = Highlight()
@@ -83,14 +85,6 @@ const Map<String, String> _languageAliases = {
   'patch': 'diff',
   'jsonc': 'json',
 };
-
-String? _resolveLanguage(String? raw) {
-  if (raw == null) return null;
-  final token = raw.trim().toLowerCase().split(RegExp(r'\s+')).firstOrNull;
-  if (token == null || token.isEmpty) return null;
-  final mapped = _languageAliases[token] ?? token;
-  return _highlight.listLanguages().contains(mapped) ? mapped : null;
-}
 
 const Map<String, TextStyle> _lightSyntax = {
   'root': TextStyle(color: Color(0xFF0F172A)),
@@ -152,18 +146,137 @@ const Map<String, TextStyle> _darkSyntax = {
   'strong': TextStyle(fontWeight: FontWeight.w600),
 };
 
+/// Bounded LRU cache for syntax-highlighted code [TextSpan]s.
+///
+/// Keyed by `'$lang|${brightness.index}|$code'` with a hard cap of [capacity]
+/// entries so scrolling and widget recycling reuse highlighted spans in O(1)
+/// without unbounded memory growth.
+abstract final class FeatherSyntaxCache {
+  static const int capacity = 96;
+
+  static final Map<String, TextSpan> _entries = <String, TextSpan>{};
+
+  @visibleForTesting
+  static int hits = 0;
+
+  @visibleForTesting
+  static int misses = 0;
+
+  @visibleForTesting
+  static int get length => _entries.length;
+
+  @visibleForTesting
+  static void clear() {
+    _entries.clear();
+    hits = 0;
+    misses = 0;
+  }
+
+  static String keyFor(String lang, Brightness brightness, String code) =>
+      '$lang|${brightness.index}|$code';
+
+  static TextSpan? get(String key) {
+    final existing = _entries.remove(key);
+    if (existing == null) {
+      misses++;
+      return null;
+    }
+    hits++;
+    _entries[key] = existing;
+    return existing;
+  }
+
+  static void put(String key, TextSpan span) {
+    _entries.remove(key);
+    _entries[key] = span;
+    if (_entries.length > capacity) {
+      _entries.remove(_entries.keys.first);
+    }
+  }
+
+  static TextSpan highlight({
+    required String lang,
+    required Brightness brightness,
+    required String code,
+    required TextStyle baseStyle,
+  }) {
+    final key = keyFor(lang, brightness, code);
+    final cached = get(key);
+    if (cached != null) return cached;
+
+    TextSpan span;
+    try {
+      final result = _highlight.highlight(code: code, language: lang);
+      final renderer = TextSpanRenderer(
+        baseStyle,
+        brightness == Brightness.dark ? _darkSyntax : _lightSyntax,
+      );
+      result.render(renderer);
+      span = renderer.span ?? TextSpan(text: code, style: baseStyle);
+    } catch (_) {
+      span = TextSpan(text: code, style: baseStyle);
+    }
+    put(key, span);
+    return span;
+  }
+}
+
 /// Clean, lean assistant Markdown renderer using `gpt_markdown` and `re_highlight`.
-class FeatherMarkdownView extends StatelessWidget {
+///
+/// Splits streaming and long responses into cached, repaint-isolated blocks so
+/// settled prefix blocks never re-parse or re-render while new tokens arrive.
+class FeatherMarkdownView extends StatefulWidget {
   const FeatherMarkdownView({
     super.key,
     required this.text,
     this.selectable = true,
     this.compact = false,
+    this.streaming = false,
   });
 
   final String text;
   final bool selectable;
   final bool compact;
+  final bool streaming;
+
+  @visibleForTesting
+  static int blockThreshold = 1600;
+
+  static const Set<String> _registeredLanguages = {
+    'bash',
+    'c',
+    'cpp',
+    'css',
+    'dart',
+    'diff',
+    'dockerfile',
+    'go',
+    'java',
+    'javascript',
+    'json',
+    'kotlin',
+    'markdown',
+    'python',
+    'rust',
+    'shell',
+    'sql',
+    'swift',
+    'typescript',
+    'xml',
+    'yaml',
+  };
+
+  static final RegExp _wsRegex = RegExp(r'\s+');
+
+  static final Map<(Brightness, bool), GptMarkdownThemeData> _themeCache = {};
+
+  static String? _resolveLanguage(String? raw) {
+    if (raw == null) return null;
+    final token = raw.trim().toLowerCase().split(_wsRegex).firstOrNull;
+    if (token == null || token.isEmpty) return null;
+    final mapped = _languageAliases[token] ?? token;
+    return _registeredLanguages.contains(mapped) ? mapped : null;
+  }
 
   static void _onLinkTap(String url, String title) {
     final uri = Uri.tryParse(url.trim());
@@ -174,7 +287,7 @@ class FeatherMarkdownView extends StatelessWidget {
   }
 
   static Widget _codeBuilder(BuildContext context, String name, String code, bool closed) {
-    return _FeatherCodeBlock(language: name, code: code);
+    return _FeatherCodeBlock(language: name, code: code, closed: closed);
   }
 
   static Widget _checkboxBuilder(BuildContext context, bool checked, Widget content, CheckboxStyle style) {
@@ -196,9 +309,14 @@ class FeatherMarkdownView extends StatelessWidget {
     );
   }
 
-  GptMarkdownThemeData _themeData(BuildContext context) {
-    final theme = Theme.of(context);
-    final c = context.featherColors;
+  static GptMarkdownThemeData _themeData(Brightness brightness, FeatherColors c, bool compact) {
+    return _themeCache.putIfAbsent(
+      (brightness, compact),
+      () => _buildThemeData(brightness, c, compact),
+    );
+  }
+
+  static GptMarkdownThemeData _buildThemeData(Brightness brightness, FeatherColors c, bool compact) {
     final scale = compact ? 0.88 : 1.0;
 
     TextStyle heading(double size) => TextStyle(
@@ -209,7 +327,7 @@ class FeatherMarkdownView extends StatelessWidget {
     );
 
     return GptMarkdownThemeData(
-      brightness: theme.brightness,
+      brightness: brightness,
       h1: heading(20),
       h2: heading(18),
       h3: heading(16.5),
@@ -265,38 +383,155 @@ class FeatherMarkdownView extends StatelessWidget {
   }
 
   @override
+  State<FeatherMarkdownView> createState() => _FeatherMarkdownViewState();
+}
+
+class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
+  late bool _useBlocks = _wantsBlocks();
+  late FeatherMarkdownSplitter _splitter = FeatherMarkdownSplitter(
+    minBlockLength: FeatherMarkdownView.blockThreshold,
+  );
+  final List<({String text, bool live, Widget widget})> _builtBlocks = [];
+  Brightness? _builtBrightness;
+  bool? _builtCompact;
+  bool? _builtSelectable;
+
+  bool _wantsBlocks() => widget.streaming || widget.text.length >= FeatherMarkdownView.blockThreshold;
+
+  @override
+  void didUpdateWidget(FeatherMarkdownView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _useBlocks = _useBlocks || _wantsBlocks();
+    if (_splitter.minBlockLength != FeatherMarkdownView.blockThreshold) {
+      _splitter = FeatherMarkdownSplitter(
+        minBlockLength: FeatherMarkdownView.blockThreshold,
+      );
+      _builtBlocks.clear();
+    }
+  }
+
+  GptMarkdown _buildMarkdown(String data, TextStyle bodyStyle, {required bool live}) {
+    return GptMarkdown(
+      data,
+      style: bodyStyle,
+      followLinkColor: false,
+      isStreaming: false,
+      animation: GptMarkdownAnimation.none,
+      blockAnimation: GptMarkdownBlockAnimation.none,
+      onLinkTap: FeatherMarkdownView._onLinkTap,
+      codeBuilder: FeatherMarkdownView._codeBuilder,
+      checkboxBuilder: FeatherMarkdownView._checkboxBuilder,
+    );
+  }
+
+  Widget _buildBlocks(Brightness brightness, TextStyle bodyStyle) {
+    if (_builtBrightness != brightness ||
+        _builtCompact != widget.compact ||
+        _builtSelectable != widget.selectable) {
+      _builtBlocks.clear();
+      _builtBrightness = brightness;
+      _builtCompact = widget.compact;
+      _builtSelectable = widget.selectable;
+    }
+
+    final blocks = _splitter.update(widget.text);
+    final children = <Widget>[];
+    for (var i = 0; i < blocks.length; i++) {
+      final blockText = blocks[i];
+      final live = widget.streaming && i == blocks.length - 1;
+      var built = i < _builtBlocks.length ? _builtBlocks[i] : null;
+      if (built == null ||
+          built.live != live ||
+          !(identical(built.text, blockText) || built.text == blockText)) {
+        final blockWidget = _buildMarkdown(blockText, bodyStyle, live: live);
+        built = (
+          text: blockText,
+          live: live,
+          widget: RepaintBoundary(child: blockWidget),
+        );
+        if (i < _builtBlocks.length) {
+          _builtBlocks[i] = built;
+        } else {
+          _builtBlocks.add(built);
+        }
+      } else if (!identical(built.text, blockText)) {
+        _builtBlocks[i] = (text: blockText, live: live, widget: built.widget);
+      }
+      children.add(built.widget);
+    }
+    if (_builtBlocks.length > blocks.length) {
+      _builtBlocks.removeRange(blocks.length, _builtBlocks.length);
+    }
+
+    return _MarkdownBlockColumn(bodyStyle: bodyStyle, children: children);
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final brightness = Theme.of(context).brightness;
     final c = context.featherColors;
     final bodyStyle = TextStyle(
-      fontSize: compact ? 13 : 15,
-      height: compact ? 1.5 : 1.55,
-      color: compact ? c.inkSecondary : c.ink,
+      fontSize: widget.compact ? 13 : 15,
+      height: widget.compact ? 1.5 : 1.55,
+      color: widget.compact ? c.inkSecondary : c.ink,
     );
 
-    Widget content = GptMarkdownTheme(
-      gptThemeData: _themeData(context),
-      child: GptMarkdown(
-        text,
-        style: bodyStyle,
-        followLinkColor: false,
-        onLinkTap: _onLinkTap,
-        codeBuilder: _codeBuilder,
-        checkboxBuilder: _checkboxBuilder,
+    Widget content = _MarkdownStreamScope(
+      streaming: widget.streaming,
+      child: GptMarkdownTheme(
+        gptThemeData: FeatherMarkdownView._themeData(brightness, c, widget.compact),
+        child: _useBlocks
+            ? _buildBlocks(brightness, bodyStyle)
+            : _buildMarkdown(widget.text, bodyStyle, live: false),
       ),
     );
 
-    if (selectable && SelectionContainer.maybeOf(context) == null) {
+    if (widget.selectable && SelectionContainer.maybeOf(context) == null) {
       content = SelectionArea(child: content);
     }
     return content;
   }
 }
 
+class _MarkdownBlockColumn extends StatelessWidget {
+  const _MarkdownBlockColumn({required this.bodyStyle, required this.children});
+
+  final TextStyle bodyStyle;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: blockGap(context, GptMarkdownConfig(style: bodyStyle)),
+      children: children,
+    );
+  }
+}
+
+class _MarkdownStreamScope extends InheritedWidget {
+  const _MarkdownStreamScope({required this.streaming, required super.child});
+
+  final bool streaming;
+
+  static bool of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_MarkdownStreamScope>()?.streaming ?? false;
+
+  @override
+  bool updateShouldNotify(_MarkdownStreamScope oldWidget) => streaming != oldWidget.streaming;
+}
+
 class _FeatherCodeBlock extends StatefulWidget {
-  const _FeatherCodeBlock({required this.language, required this.code});
+  const _FeatherCodeBlock({
+    required this.language,
+    required this.code,
+    required this.closed,
+  });
 
   final String language;
   final String code;
+  final bool closed;
 
   @override
   State<_FeatherCodeBlock> createState() => _FeatherCodeBlockState();
@@ -306,12 +541,85 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
   bool _copied = false;
   Timer? _resetTimer;
 
+  Brightness _brightness = Brightness.light;
+  Color _inkColor = FeatherColors.light.ink;
+  bool _isStreaming = false;
+
+  TextSpan? _cachedSpan;
+  String? _cachedCode;
+  String? _cachedLanguage;
+  Brightness? _cachedBrightness;
+  bool? _cachedDeferred;
+  String _cachedLabel = 'text';
+
   String get _trimmedCode => widget.code.endsWith('\n') ? widget.code.substring(0, widget.code.length - 1) : widget.code;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final c = context.featherColors;
+    _brightness = Theme.of(context).brightness;
+    _inkColor = c.ink;
+    _isStreaming = _MarkdownStreamScope.of(context);
+    _syncHighlight();
+  }
+
+  @override
+  void didUpdateWidget(_FeatherCodeBlock oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.code != widget.code ||
+        oldWidget.language != widget.language ||
+        oldWidget.closed != widget.closed) {
+      _syncHighlight();
+    }
+  }
 
   @override
   void dispose() {
     _resetTimer?.cancel();
     super.dispose();
+  }
+
+  void _syncHighlight() {
+    final code = _trimmedCode;
+    final deferred = !widget.closed && _isStreaming && code.length > _kStreamingPlainCodeThreshold;
+
+    if (_cachedSpan != null &&
+        _cachedCode == code &&
+        _cachedLanguage == widget.language &&
+        _cachedBrightness == _brightness &&
+        _cachedDeferred == deferred) {
+      return;
+    }
+
+    if (_cachedLanguage != widget.language) {
+      final rawLabel = widget.language.trim().split(FeatherMarkdownView._wsRegex).firstOrNull;
+      _cachedLabel = (rawLabel == null || rawLabel.isEmpty) ? 'text' : rawLabel;
+    }
+
+    _cachedCode = code;
+    _cachedLanguage = widget.language;
+    _cachedBrightness = _brightness;
+    _cachedDeferred = deferred;
+
+    final baseStyle = FeatherStyle.mono(fontSize: 12.5, height: 1.5, color: _inkColor);
+    if (deferred) {
+      _cachedSpan = TextSpan(text: code, style: baseStyle);
+      return;
+    }
+
+    final lang = FeatherMarkdownView._resolveLanguage(widget.language);
+    if (lang == null || code.length > _kHighlightMaxChars) {
+      _cachedSpan = TextSpan(text: code, style: baseStyle);
+      return;
+    }
+
+    _cachedSpan = FeatherSyntaxCache.highlight(
+      lang: lang,
+      brightness: _brightness,
+      code: code,
+      baseStyle: baseStyle,
+    );
   }
 
   void _copy() {
@@ -323,30 +631,10 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
     });
   }
 
-  TextSpan _buildSpan(String code, Brightness brightness, TextStyle baseStyle) {
-    final lang = _resolveLanguage(widget.language);
-    if (lang == null || code.length > _kHighlightMaxChars) {
-      return TextSpan(text: code, style: baseStyle);
-    }
-    try {
-      final result = _highlight.highlight(code: code, language: lang);
-      final renderer = TextSpanRenderer(baseStyle, brightness == Brightness.dark ? _darkSyntax : _lightSyntax);
-      result.render(renderer);
-      return renderer.span ?? TextSpan(text: code, style: baseStyle);
-    } catch (_) {
-      return TextSpan(text: code, style: baseStyle);
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
-    final brightness = Theme.of(context).brightness;
-    final code = _trimmedCode;
-    final rawLabel = widget.language.trim().split(RegExp(r'\s+')).firstOrNull;
-    final label = (rawLabel == null || rawLabel.isEmpty) ? 'text' : rawLabel;
-    final baseStyle = FeatherStyle.mono(fontSize: 12.5, height: 1.5, color: c.ink);
-    final span = _buildSpan(code, brightness, baseStyle);
+    final span = _cachedSpan!;
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
@@ -372,7 +660,7 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
                   children: [
                     Expanded(
                       child: Text(
-                        label,
+                        _cachedLabel,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: FeatherStyle.mono(fontSize: 11.5, height: 1.2, color: c.inkSecondary),

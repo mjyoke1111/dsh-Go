@@ -36,45 +36,6 @@ class ChatPage extends ConsumerStatefulWidget {
 enum _ChatMenuAction { compact, copyMarkdown, settings }
 
 class _ChatPageState extends ConsumerState<ChatPage> {
-  final ScrollController _scrollController = ScrollController();
-  final Set<String> _autoApprovedSessions = {};
-  final Set<String> _autoAnsweredEventIds = {};
-  int _lastItemCount = 0;
-  bool _showScrollToBottom = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _scrollController.addListener(_onScrollChanged);
-  }
-
-  @override
-  void dispose() {
-    _scrollController.removeListener(_onScrollChanged);
-    _scrollController.dispose();
-    super.dispose();
-  }
-
-  void _onScrollChanged() {
-    if (!_scrollController.hasClients) return;
-    final pos = _scrollController.position;
-    final shouldShow = pos.maxScrollExtent - pos.pixels > 220;
-    if (shouldShow != _showScrollToBottom) {
-      setState(() => _showScrollToBottom = shouldShow);
-    }
-  }
-
-  void _scrollToBottom() {
-    if (!_scrollController.hasClients) return;
-    unawaited(
-      _scrollController.animateTo(
-        _scrollController.position.maxScrollExtent,
-        duration: FeatherStyle.animMedium,
-        curve: FeatherStyle.animCurve,
-      ),
-    );
-  }
-
   void _showSnack(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
@@ -128,17 +89,6 @@ class _ChatPageState extends ConsumerState<ChatPage> {
     }
   }
 
-  String _formatTokenCount(int count) {
-    if (count >= 1000000) return '${(count / 1000000).toStringAsFixed(1)}M';
-    if (count >= 1000) return '${(count / 1000).toStringAsFixed(1)}k';
-    return '$count';
-  }
-
-  String _formatUsageSummary(TokenUsage usage) {
-    final totalIn = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
-    return 'Last turn: ${_formatTokenCount(totalIn)} in · ${_formatTokenCount(usage.outputTokens)} out';
-  }
-
   void _openSettings() {
     unawaited(
       Navigator.of(context).push(
@@ -157,29 +107,6 @@ class _ChatPageState extends ConsumerState<ChatPage> {
     ref.read(engineHibernatedProvider.notifier).onActiveHostChanged(host.isLocal);
   }
 
-  void _scrollToBottomIfNear() {
-    if (!_scrollController.hasClients) return;
-    final pos = _scrollController.position;
-    if (pos.maxScrollExtent - pos.pixels < 180) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!_scrollController.hasClients) return;
-        _scrollController.animateTo(
-          _scrollController.position.maxScrollExtent,
-          duration: FeatherStyle.animFast,
-          curve: FeatherStyle.animCurve,
-        );
-      });
-    }
-  }
-
-  Future<void> _allowAlways(ApprovalRequest request) async {
-    setState(() {
-      _autoApprovedSessions.add(request.sessionId);
-      _autoAnsweredEventIds.add(request.eventId);
-    });
-    await ref.read(chatProvider.notifier).respondApproval(request, ApprovalDecision.allowOnce);
-  }
-
   Future<void> _showEngineAndHostSheet() async {
     await showModalBottomSheet<void>(
       context: context,
@@ -192,85 +119,9 @@ class _ChatPageState extends ConsumerState<ChatPage> {
     );
   }
 
-  String? _argumentsForCall(List<ChatItem> items, String? callId) {
-    if (callId == null || callId.isEmpty) return null;
-    for (final item in items.reversed) {
-      if (item is ToolChatItem && item.callId == callId) {
-        return item.arguments;
-      }
-    }
-    return null;
-  }
-
-  ({String label, Color dotColor}) _hostPillInfo(
-    FeatherColors c,
-    HostProfile host,
-    RuntimeStatus runtime,
-    FeatherConnectionState conn,
-    bool hibernated,
-  ) {
-    if (host.isLocal) {
-      if (conn.isConnected && runtime.phase == RuntimePhase.running) {
-        return (label: 'Local · Ready', dotColor: c.success);
-      }
-      if (hibernated && runtime.phase == RuntimePhase.installed) {
-        return (label: 'Local · Hibernated', dotColor: c.warning);
-      }
-      return switch (runtime.phase) {
-        RuntimePhase.notInstalled => (label: 'Local · Not installed', dotColor: c.inkMuted),
-        RuntimePhase.downloading => (label: 'Local · Downloading...', dotColor: c.accent),
-        RuntimePhase.extracting => (label: 'Local · Extracting...', dotColor: c.accent),
-        RuntimePhase.starting => (label: 'Local · Starting...', dotColor: c.accent),
-        RuntimePhase.stopping => (label: 'Local · Stopping...', dotColor: c.inkMuted),
-        RuntimePhase.running => conn.phase == ConnectionPhase.error
-            ? (label: 'Local · Error', dotColor: c.danger)
-            : (label: 'Local · Connecting...', dotColor: c.accent),
-        RuntimePhase.installed => (label: 'Local · Stopped', dotColor: c.inkMuted),
-        RuntimePhase.error => (label: 'Local · Error', dotColor: c.danger),
-      };
-    }
-
-    final prefix = host.kind == HostKind.sshTunnel ? 'SSH' : 'Remote';
-    return switch (conn.phase) {
-      ConnectionPhase.connected => (label: '$prefix · ${host.name}', dotColor: c.success),
-      ConnectionPhase.connecting => (label: '$prefix · Connecting...', dotColor: c.accent),
-      ConnectionPhase.error => (label: '$prefix · Error', dotColor: c.danger),
-      ConnectionPhase.disconnected => (label: '$prefix · ${host.name}', dotColor: c.inkMuted),
-    };
-  }
-
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
-    final chat = ref.watch(chatProvider);
-    final hostsState = ref.watch(hostsProvider);
-    final runtime = ref.watch(runtimeStatusProvider);
-    final conn = ref.watch(connectionProvider);
-    final hibernated = ref.watch(engineHibernatedProvider);
-    final settings = ref.watch(settingsProvider);
-
-    // Auto-approve subsequent approvals for sessions where the user tapped "Allow Always".
-    ref.listen<ChatViewState>(chatProvider, (previous, next) {
-      for (final req in next.pendingApprovals) {
-        if (_autoApprovedSessions.contains(req.sessionId) && _autoAnsweredEventIds.add(req.eventId)) {
-          unawaited(ref.read(chatProvider.notifier).respondApproval(req, ApprovalDecision.allowOnce));
-        }
-      }
-      if (next.items.isEmpty && _showScrollToBottom) {
-        setState(() => _showScrollToBottom = false);
-      }
-      if (next.items.length != _lastItemCount || next.running) {
-        _lastItemCount = next.items.length;
-        _scrollToBottomIfNear();
-      }
-    });
-
-    final host = hostsState.activeHost;
-    final pill = _hostPillInfo(c, host, runtime, conn, hibernated);
-    final pendingApprovals = chat.pendingApprovals;
-    final pendingQuestions = chat.pendingQuestions;
-    final sessionTitle = (chat.title?.trim().isNotEmpty ?? false) ? chat.title!.trim() : 'DSH Feather';
-    final bannerError = chat.error ?? conn.errorMessage;
 
     return Scaffold(
       drawer: SessionsDrawer(
@@ -288,129 +139,14 @@ class _ChatPageState extends ConsumerState<ChatPage> {
             icon: const Icon(Icons.menu_rounded, size: 22),
           ),
         ),
-        title: InkWell(
-          onTap: _showEngineAndHostSheet,
-          borderRadius: BorderRadius.circular(10),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  sessionTitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: c.ink, height: 1.2),
-                ),
-                const SizedBox(height: 2),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 6,
-                      height: 6,
-                      decoration: BoxDecoration(color: pill.dotColor, shape: BoxShape.circle),
-                    ),
-                    const SizedBox(width: 5),
-                    Flexible(
-                      child: Text(
-                        pill.label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: c.inkSecondary, height: 1.15),
-                      ),
-                    ),
-                    const SizedBox(width: 2),
-                    Icon(Icons.keyboard_arrow_down_rounded, size: 14, color: c.inkMuted),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
+        title: _ChatAppBarTitle(onTap: _showEngineAndHostSheet),
         actions: [
           IconButton(
             tooltip: 'New Chat',
             onPressed: () => ref.read(activeSessionIdProvider.notifier).select(null),
             icon: const Icon(Icons.add_rounded, size: 23),
           ),
-          if (chat.items.isNotEmpty || conn.isConnected)
-            PopupMenuButton<_ChatMenuAction>(
-              tooltip: 'More options',
-              icon: Icon(Icons.more_horiz_rounded, size: 21, color: c.ink),
-              color: c.bg,
-              elevation: 0,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
-                side: BorderSide(color: c.border, width: 1),
-              ),
-              onSelected: _handleMenuAction,
-              itemBuilder: (_) {
-                final canCompact = chat.sessionId != null && !chat.running;
-                final canCopy = chat.items.isNotEmpty;
-                return [
-                  if (chat.lastUsage != null) ...[
-                    PopupMenuItem<_ChatMenuAction>(
-                      enabled: false,
-                      height: 32,
-                      child: Text(
-                        _formatUsageSummary(chat.lastUsage!),
-                        style: FeatherStyle.mono(fontSize: 11.5, color: c.inkMuted),
-                      ),
-                    ),
-                    const PopupMenuDivider(height: 8),
-                  ],
-                  PopupMenuItem<_ChatMenuAction>(
-                    value: _ChatMenuAction.compact,
-                    enabled: canCompact,
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.compress_rounded,
-                          size: 17,
-                          color: canCompact ? c.inkSecondary : c.inkMuted,
-                        ),
-                        const SizedBox(width: 10),
-                        Text(
-                          'Compact context (/compact)',
-                          style: TextStyle(fontSize: 13.5, color: canCompact ? c.ink : c.inkMuted),
-                        ),
-                      ],
-                    ),
-                  ),
-                  PopupMenuItem<_ChatMenuAction>(
-                    value: _ChatMenuAction.copyMarkdown,
-                    enabled: canCopy,
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.copy_all_rounded,
-                          size: 17,
-                          color: canCopy ? c.inkSecondary : c.inkMuted,
-                        ),
-                        const SizedBox(width: 10),
-                        Text(
-                          'Copy chat as Markdown',
-                          style: TextStyle(fontSize: 13.5, color: canCopy ? c.ink : c.inkMuted),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const PopupMenuDivider(height: 8),
-                  PopupMenuItem<_ChatMenuAction>(
-                    value: _ChatMenuAction.settings,
-                    child: Row(
-                      children: [
-                        Icon(Icons.settings_outlined, size: 17, color: c.inkSecondary),
-                        const SizedBox(width: 10),
-                        Text('Settings', style: TextStyle(fontSize: 13.5, color: c.ink)),
-                      ],
-                    ),
-                  ),
-                ];
-              },
-            ),
+          _ChatAppBarMenu(onSelected: _handleMenuAction),
           const SizedBox(width: 4),
         ],
         bottom: PreferredSize(
@@ -420,151 +156,563 @@ class _ChatPageState extends ConsumerState<ChatPage> {
       ),
       body: Column(
         children: [
-          if (bannerError != null && bannerError.trim().isNotEmpty)
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-              decoration: BoxDecoration(
-                color: c.danger.withValues(alpha: 0.08),
-                border: Border(bottom: BorderSide(color: c.danger.withValues(alpha: 0.25), width: 1)),
-              ),
-              child: Row(
-                children: [
-                  Icon(Icons.error_outline_rounded, size: 15, color: c.danger),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      bannerError,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12.5, color: c.danger),
-                    ),
-                  ),
-                  if (chat.lastFailedPrompt != null && (chat.error != null || conn.errorMessage == null))
-                    TextButton(
-                      onPressed: chat.sending
-                          ? null
-                          : () => unawaited(ref.read(chatProvider.notifier).retryLastFailedPrompt()),
-                      style: TextButton.styleFrom(
-                        foregroundColor: c.danger,
-                        minimumSize: const Size(0, 28),
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                      ),
-                      child: const Text('Retry'),
-                    )
-                  else if (conn.errorMessage != null)
-                    TextButton(
-                      onPressed: () => unawaited(ref.read(connectionProvider.notifier).reconnect()),
-                      style: TextButton.styleFrom(
-                        foregroundColor: c.danger,
-                        minimumSize: const Size(0, 28),
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                      ),
-                      child: const Text('Retry'),
-                    ),
-                ],
-              ),
-            ),
-          if (chat.todos.isNotEmpty) _TasksStrip(todos: chat.todos),
+          const _ChatErrorBanner(),
+          const _ChatTasksSection(),
           Expanded(
-            child: chat.items.isEmpty
-                ? _EmptyChatCanvas(
-                    host: host,
-                    runtime: runtime,
-                    conn: conn,
-                    hibernated: hibernated,
-                    settings: settings,
-                    onInstallLocal: () => unawaited(ref.read(runtimeStatusProvider.notifier).installAndStart()),
-                    onStartLocal: () {
-                      if (hibernated && runtime.phase == RuntimePhase.installed) {
-                        unawaited(ref.read(engineHibernatedProvider.notifier).wakeIfHibernated());
-                      } else {
-                        unawaited(ref.read(runtimeStatusProvider.notifier).start());
-                      }
-                    },
-                    onViewLogs: () => unawaited(_showEngineLogs()),
-                    onReconnect: () => unawaited(ref.read(connectionProvider.notifier).reconnect()),
-                    onConnectRemote: _addAndSelectHost,
-                    onOpenSettings: _openSettings,
-                  )
-                : Stack(
-                    children: [
-                      ListView.builder(
-                        controller: _scrollController,
-                        padding: const EdgeInsets.only(top: 12, bottom: 16),
-                        itemCount: chat.items.length + (chat.hasMoreHistory ? 1 : 0),
-                        itemBuilder: (context, index) {
-                          if (chat.hasMoreHistory && index == 0) {
-                            return Padding(
-                              padding: const EdgeInsets.only(bottom: 10),
-                              child: Center(
-                                child: OutlinedButton(
-                                  onPressed: chat.loadingHistory
-                                      ? null
-                                      : () => unawaited(ref.read(chatProvider.notifier).loadOlderHistory()),
-                                  style: OutlinedButton.styleFrom(
-                                    minimumSize: const Size(0, 34),
-                                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                                    textStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
-                                  ),
-                                  child: chat.loadingHistory
-                                      ? SizedBox.square(
-                                          dimension: 14,
-                                          child: CircularProgressIndicator(strokeWidth: 1.7, color: c.accent),
-                                        )
-                                      : const Text('Load earlier messages'),
-                                ),
-                              ),
-                            );
-                          }
-                          final item = chat.items[chat.hasMoreHistory ? index - 1 : index];
-                          return _ChatItemView(key: ValueKey(item.key), item: item);
-                        },
-                      ),
-                      if (_showScrollToBottom)
-                        Positioned(
-                          bottom: 12,
-                          left: 0,
-                          right: 0,
-                          child: Center(
-                            child: Tooltip(
-                              message: 'Scroll to bottom',
-                              child: Material(
-                                color: c.surface,
-                                shape: CircleBorder(side: BorderSide(color: c.border, width: 1)),
-                                child: InkWell(
-                                  customBorder: const CircleBorder(),
-                                  onTap: _scrollToBottom,
-                                  child: SizedBox.square(
-                                    dimension: 34,
-                                    child: Icon(Icons.arrow_downward_rounded, size: 18, color: c.inkSecondary),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
+            child: _ChatBodySection(
+              onViewLogs: _showEngineLogs,
+              onConnectRemote: _addAndSelectHost,
+              onOpenSettings: _openSettings,
+            ),
           ),
-          if (pendingApprovals.isNotEmpty)
-            ApprovalBanner(
-              key: ValueKey('approval-${pendingApprovals.first.eventId}'),
-              request: pendingApprovals.first,
-              argumentsPreview: _argumentsForCall(chat.items, pendingApprovals.first.callId),
-              onRespond: (req, decision) => ref.read(chatProvider.notifier).respondApproval(req, decision),
-              onAllowAlways: _allowAlways,
-            ),
-          if (pendingQuestions.isNotEmpty)
-            QuestionBanner(
-              key: ValueKey('question-${pendingQuestions.first.eventId}'),
-              request: pendingQuestions.first,
-              onAnswer: (req, answers) => ref.read(chatProvider.notifier).answerQuestion(req, answers),
-              onReject: (req) => ref.read(chatProvider.notifier).rejectQuestion(req),
-            ),
+          const _ChatPendingOverlays(),
           ComposerBar(onOpenSettings: _openSettings),
         ],
       ),
+    );
+  }
+}
+
+class _ChatAppBarTitle extends ConsumerWidget {
+  const _ChatAppBarTitle({required this.onTap});
+
+  final VoidCallback onTap;
+
+  ({String label, Color dotColor}) _hostPillInfo(
+    FeatherColors c,
+    HostProfile host,
+    RuntimeStatus runtime,
+    ConnectionPhase connPhase,
+    bool isConnected,
+    bool hibernated,
+  ) {
+    if (host.isLocal) {
+      if (isConnected && runtime.phase == RuntimePhase.running) {
+        return (label: 'Local · Ready', dotColor: c.success);
+      }
+      if (hibernated && runtime.phase == RuntimePhase.installed) {
+        return (label: 'Local · Hibernated', dotColor: c.warning);
+      }
+      return switch (runtime.phase) {
+        RuntimePhase.notInstalled => (label: 'Local · Not installed', dotColor: c.inkMuted),
+        RuntimePhase.downloading => (label: 'Local · Downloading...', dotColor: c.accent),
+        RuntimePhase.extracting => (label: 'Local · Extracting...', dotColor: c.accent),
+        RuntimePhase.starting => (label: 'Local · Starting...', dotColor: c.accent),
+        RuntimePhase.stopping => (label: 'Local · Stopping...', dotColor: c.inkMuted),
+        RuntimePhase.running => connPhase == ConnectionPhase.error
+            ? (label: 'Local · Error', dotColor: c.danger)
+            : (label: 'Local · Connecting...', dotColor: c.accent),
+        RuntimePhase.installed => (label: 'Local · Stopped', dotColor: c.inkMuted),
+        RuntimePhase.error => (label: 'Local · Error', dotColor: c.danger),
+      };
+    }
+
+    final prefix = host.kind == HostKind.sshTunnel ? 'SSH' : 'Remote';
+    return switch (connPhase) {
+      ConnectionPhase.connected => (label: '$prefix · ${host.name}', dotColor: c.success),
+      ConnectionPhase.connecting => (label: '$prefix · Connecting...', dotColor: c.accent),
+      ConnectionPhase.error => (label: '$prefix · Error', dotColor: c.danger),
+      ConnectionPhase.disconnected => (label: '$prefix · ${host.name}', dotColor: c.inkMuted),
+    };
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final c = context.featherColors;
+    final title = ref.watch(chatProvider.select((s) => s.title));
+    final host = ref.watch(hostsProvider.select((s) => s.activeHost));
+    final runtime = ref.watch(runtimeStatusProvider);
+    final (connPhase, isConnected) = ref.watch(
+      connectionProvider.select((c) => (c.phase, c.isConnected)),
+    );
+    final hibernated = ref.watch(engineHibernatedProvider);
+
+    final pill = _hostPillInfo(c, host, runtime, connPhase, isConnected, hibernated);
+    final sessionTitle = (title?.trim().isNotEmpty ?? false) ? title!.trim() : 'DSH Feather';
+
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              sessionTitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: c.ink, height: 1.2),
+            ),
+            const SizedBox(height: 2),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(color: pill.dotColor, shape: BoxShape.circle),
+                ),
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    pill.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: c.inkSecondary, height: 1.15),
+                  ),
+                ),
+                const SizedBox(width: 2),
+                Icon(Icons.keyboard_arrow_down_rounded, size: 14, color: c.inkMuted),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ChatAppBarMenu extends ConsumerWidget {
+  const _ChatAppBarMenu({required this.onSelected});
+
+  final ValueChanged<_ChatMenuAction> onSelected;
+
+  String _formatTokenCount(int count) {
+    if (count >= 1000000) return '${(count / 1000000).toStringAsFixed(1)}M';
+    if (count >= 1000) return '${(count / 1000).toStringAsFixed(1)}k';
+    return '$count';
+  }
+
+  String _formatUsageSummary(TokenUsage usage) {
+    final totalIn = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+    return 'Last turn: ${_formatTokenCount(totalIn)} in · ${_formatTokenCount(usage.outputTokens)} out';
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final menu = ref.watch(
+      chatProvider.select(
+        (s) => (
+          hasItems: s.items.isNotEmpty,
+          sessionId: s.sessionId,
+          running: s.running,
+          lastUsage: s.lastUsage,
+        ),
+      ),
+    );
+    final isConnected = ref.watch(connectionProvider.select((c) => c.isConnected));
+    if (!menu.hasItems && !isConnected) {
+      return const SizedBox.shrink();
+    }
+
+    final c = context.featherColors;
+    return PopupMenuButton<_ChatMenuAction>(
+      tooltip: 'More options',
+      icon: Icon(Icons.more_horiz_rounded, size: 21, color: c.ink),
+      color: c.bg,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: c.border, width: 1),
+      ),
+      onSelected: onSelected,
+      itemBuilder: (_) {
+        final canCompact = menu.sessionId != null && !menu.running;
+        final canCopy = menu.hasItems;
+        return [
+          if (menu.lastUsage != null) ...[
+            PopupMenuItem<_ChatMenuAction>(
+              enabled: false,
+              height: 32,
+              child: Text(
+                _formatUsageSummary(menu.lastUsage!),
+                style: FeatherStyle.mono(fontSize: 11.5, color: c.inkMuted),
+              ),
+            ),
+            const PopupMenuDivider(height: 8),
+          ],
+          PopupMenuItem<_ChatMenuAction>(
+            value: _ChatMenuAction.compact,
+            enabled: canCompact,
+            child: Row(
+              children: [
+                Icon(
+                  Icons.compress_rounded,
+                  size: 17,
+                  color: canCompact ? c.inkSecondary : c.inkMuted,
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  'Compact context (/compact)',
+                  style: TextStyle(fontSize: 13.5, color: canCompact ? c.ink : c.inkMuted),
+                ),
+              ],
+            ),
+          ),
+          PopupMenuItem<_ChatMenuAction>(
+            value: _ChatMenuAction.copyMarkdown,
+            enabled: canCopy,
+            child: Row(
+              children: [
+                Icon(
+                  Icons.copy_all_rounded,
+                  size: 17,
+                  color: canCopy ? c.inkSecondary : c.inkMuted,
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  'Copy chat as Markdown',
+                  style: TextStyle(fontSize: 13.5, color: canCopy ? c.ink : c.inkMuted),
+                ),
+              ],
+            ),
+          ),
+          const PopupMenuDivider(height: 8),
+          PopupMenuItem<_ChatMenuAction>(
+            value: _ChatMenuAction.settings,
+            child: Row(
+              children: [
+                Icon(Icons.settings_outlined, size: 17, color: c.inkSecondary),
+                const SizedBox(width: 10),
+                Text('Settings', style: TextStyle(fontSize: 13.5, color: c.ink)),
+              ],
+            ),
+          ),
+        ];
+      },
+    );
+  }
+}
+
+class _ChatErrorBanner extends ConsumerWidget {
+  const _ChatErrorBanner();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final (chatError, lastFailedPrompt, sending) = ref.watch(
+      chatProvider.select((s) => (s.error, s.lastFailedPrompt, s.sending)),
+    );
+    final connError = ref.watch(connectionProvider.select((c) => c.errorMessage));
+    final bannerError = chatError ?? connError;
+    if (bannerError == null || bannerError.trim().isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    final c = context.featherColors;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: c.danger.withValues(alpha: 0.08),
+        border: Border(bottom: BorderSide(color: c.danger.withValues(alpha: 0.25), width: 1)),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.error_outline_rounded, size: 15, color: c.danger),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              bannerError,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12.5, color: c.danger),
+            ),
+          ),
+          if (lastFailedPrompt != null && (chatError != null || connError == null))
+            TextButton(
+              onPressed: sending ? null : () => unawaited(ref.read(chatProvider.notifier).retryLastFailedPrompt()),
+              style: TextButton.styleFrom(
+                foregroundColor: c.danger,
+                minimumSize: const Size(0, 28),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+              ),
+              child: const Text('Retry'),
+            )
+          else if (connError != null)
+            TextButton(
+              onPressed: () => unawaited(ref.read(connectionProvider.notifier).reconnect()),
+              style: TextButton.styleFrom(
+                foregroundColor: c.danger,
+                minimumSize: const Size(0, 28),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+              ),
+              child: const Text('Retry'),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ChatTasksSection extends ConsumerWidget {
+  const _ChatTasksSection();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final todos = ref.watch(chatProvider.select((s) => s.todos));
+    if (todos.isEmpty) return const SizedBox.shrink();
+    return _TasksStrip(todos: todos);
+  }
+}
+
+class _ChatBodySection extends ConsumerStatefulWidget {
+  const _ChatBodySection({
+    required this.onViewLogs,
+    required this.onConnectRemote,
+    required this.onOpenSettings,
+  });
+
+  final Future<void> Function() onViewLogs;
+  final Future<void> Function() onConnectRemote;
+  final VoidCallback onOpenSettings;
+
+  @override
+  ConsumerState<_ChatBodySection> createState() => _ChatBodySectionState();
+}
+
+class _ChatBodySectionState extends ConsumerState<_ChatBodySection> {
+  final ScrollController _scrollController = ScrollController();
+  final ValueNotifier<bool> _showScrollToBottom = ValueNotifier<bool>(false);
+  int _lastItemCount = 0;
+  bool _scrollScheduled = false;
+  bool _scrollImmediate = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _scrollController.addListener(_onScrollChanged);
+  }
+
+  @override
+  void dispose() {
+    _scrollController.removeListener(_onScrollChanged);
+    _scrollController.dispose();
+    _showScrollToBottom.dispose();
+    super.dispose();
+  }
+
+  void _onScrollChanged() {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    final shouldShow = pos.maxScrollExtent - pos.pixels > 220;
+    if (shouldShow != _showScrollToBottom.value) {
+      _showScrollToBottom.value = shouldShow;
+    }
+  }
+
+  void _scrollToBottom() {
+    if (!_scrollController.hasClients) return;
+    unawaited(
+      _scrollController.animateTo(
+        _scrollController.position.maxScrollExtent,
+        duration: FeatherStyle.animMedium,
+        curve: FeatherStyle.animCurve,
+      ),
+    );
+  }
+
+  void _scrollToBottomIfNear({required bool immediate}) {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    if (pos.maxScrollExtent - pos.pixels >= 180) return;
+    _scrollImmediate = _scrollImmediate || immediate;
+    if (_scrollScheduled) return;
+    _scrollScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final useJump = _scrollImmediate;
+      _scrollScheduled = false;
+      _scrollImmediate = false;
+      if (!mounted || !_scrollController.hasClients) return;
+      final target = _scrollController.position.maxScrollExtent;
+      if (useJump) {
+        if (_scrollController.position.pixels != target) {
+          _scrollController.jumpTo(target);
+        }
+      } else {
+        unawaited(
+          _scrollController.animateTo(
+            target,
+            duration: FeatherStyle.animFast,
+            curve: FeatherStyle.animCurve,
+          ),
+        );
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen<(List<ChatItem>, bool)>(
+      chatProvider.select((s) => (s.items, s.running)),
+      (_, next) {
+        final (nextItems, nextRunning) = next;
+        if (nextItems.isEmpty && _showScrollToBottom.value) {
+          _showScrollToBottom.value = false;
+        }
+        if (nextItems.length != _lastItemCount || nextRunning) {
+          _lastItemCount = nextItems.length;
+          _scrollToBottomIfNear(immediate: nextRunning);
+        }
+      },
+    );
+
+    final (items, hasMoreHistory, loadingHistory, _) = ref.watch(
+      chatProvider.select((s) => (s.items, s.hasMoreHistory, s.loadingHistory, s.running)),
+    );
+
+    if (items.isEmpty) {
+      return _EmptyChatCanvas(
+        onViewLogs: widget.onViewLogs,
+        onConnectRemote: widget.onConnectRemote,
+        onOpenSettings: widget.onOpenSettings,
+      );
+    }
+
+    final c = context.featherColors;
+    return Stack(
+      children: [
+        ListView.builder(
+          controller: _scrollController,
+          padding: const EdgeInsets.only(top: 12, bottom: 16),
+          addAutomaticKeepAlives: false,
+          cacheExtent: 600,
+          itemCount: items.length + (hasMoreHistory ? 1 : 0),
+          itemBuilder: (context, index) {
+            if (hasMoreHistory && index == 0) {
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Center(
+                  child: OutlinedButton(
+                    onPressed: loadingHistory
+                        ? null
+                        : () => unawaited(ref.read(chatProvider.notifier).loadOlderHistory()),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 34),
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      textStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
+                    ),
+                    child: loadingHistory
+                        ? SizedBox.square(
+                            dimension: 14,
+                            child: CircularProgressIndicator(strokeWidth: 1.7, color: c.accent),
+                          )
+                        : const Text('Load earlier messages'),
+                  ),
+                ),
+              );
+            }
+            final item = items[hasMoreHistory ? index - 1 : index];
+            return RepaintBoundary(
+              key: ValueKey(item.key),
+              child: _ChatItemView(item: item),
+            );
+          },
+        ),
+        Positioned(
+          bottom: 12,
+          left: 0,
+          right: 0,
+          child: ValueListenableBuilder<bool>(
+            valueListenable: _showScrollToBottom,
+            builder: (context, show, _) {
+              if (!show) return const SizedBox.shrink();
+              final colors = context.featherColors;
+              return Center(
+                child: Tooltip(
+                  message: 'Scroll to bottom',
+                  child: Material(
+                    color: colors.surface,
+                    shape: CircleBorder(side: BorderSide(color: colors.border, width: 1)),
+                    child: InkWell(
+                      customBorder: const CircleBorder(),
+                      onTap: _scrollToBottom,
+                      child: SizedBox.square(
+                        dimension: 34,
+                        child: Icon(Icons.arrow_downward_rounded, size: 18, color: colors.inkSecondary),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _ChatPendingOverlays extends ConsumerStatefulWidget {
+  const _ChatPendingOverlays();
+
+  @override
+  ConsumerState<_ChatPendingOverlays> createState() => _ChatPendingOverlaysState();
+}
+
+class _ChatPendingOverlaysState extends ConsumerState<_ChatPendingOverlays> {
+  final Set<String> _autoApprovedSessions = {};
+  final Set<String> _autoAnsweredEventIds = {};
+
+  Future<void> _allowAlways(ApprovalRequest request) async {
+    _autoApprovedSessions.add(request.sessionId);
+    _autoAnsweredEventIds.add(request.eventId);
+    await ref.read(chatProvider.notifier).respondApproval(request, ApprovalDecision.allowOnce);
+  }
+
+  String? _argumentsForCall(List<ChatItem> items, String? callId) {
+    if (callId == null || callId.isEmpty) return null;
+    for (final item in items.reversed) {
+      if (item is ToolChatItem && item.callId == callId) {
+        return item.arguments;
+      }
+    }
+    return null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Auto-approve subsequent approvals for sessions where the user tapped "Allow Always".
+    ref.listen<List<ApprovalRequest>>(
+      chatProvider.select((s) => s.pendingApprovals),
+      (_, next) {
+        for (final req in next) {
+          if (_autoApprovedSessions.contains(req.sessionId) && _autoAnsweredEventIds.add(req.eventId)) {
+            unawaited(ref.read(chatProvider.notifier).respondApproval(req, ApprovalDecision.allowOnce));
+          }
+        }
+      },
+    );
+
+    final (pendingApprovals, pendingQuestions) = ref.watch(
+      chatProvider.select((s) => (s.pendingApprovals, s.pendingQuestions)),
+    );
+    if (pendingApprovals.isEmpty && pendingQuestions.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    final items = pendingApprovals.isNotEmpty ? ref.read(chatProvider).items : const <ChatItem>[];
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (pendingApprovals.isNotEmpty)
+          ApprovalBanner(
+            key: ValueKey('approval-${pendingApprovals.first.eventId}'),
+            request: pendingApprovals.first,
+            argumentsPreview: _argumentsForCall(items, pendingApprovals.first.callId),
+            onRespond: (req, decision) => ref.read(chatProvider.notifier).respondApproval(req, decision),
+            onAllowAlways: _allowAlways,
+          ),
+        if (pendingQuestions.isNotEmpty)
+          QuestionBanner(
+            key: ValueKey('question-${pendingQuestions.first.eventId}'),
+            request: pendingQuestions.first,
+            onAnswer: (req, answers) => ref.read(chatProvider.notifier).answerQuestion(req, answers),
+            onReject: (req) => ref.read(chatProvider.notifier).rejectQuestion(req),
+          ),
+      ],
     );
   }
 }
@@ -662,33 +810,34 @@ class _TasksStripState extends State<_TasksStrip> {
               ),
             ),
           ),
-          AnimatedCrossFade(
-            firstChild: const SizedBox.shrink(),
-            secondChild: Container(
-              width: double.infinity,
-              decoration: BoxDecoration(
-                color: c.bg,
-                border: Border(top: BorderSide(color: c.border, width: 1)),
-              ),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 200),
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      for (var i = 0; i < todos.length; i++) ...[
-                        if (i > 0) const SizedBox(height: 6),
-                        _TaskRow(item: todos[i]),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            crossFadeState: _expanded ? CrossFadeState.showSecond : CrossFadeState.showFirst,
+          AnimatedSize(
             duration: FeatherStyle.animMedium,
-            sizeCurve: FeatherStyle.animCurve,
+            curve: FeatherStyle.animCurve,
+            alignment: Alignment.topCenter,
+            child: _expanded
+                ? Container(
+                    width: double.infinity,
+                    decoration: BoxDecoration(
+                      color: c.bg,
+                      border: Border(top: BorderSide(color: c.border, width: 1)),
+                    ),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 200),
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (var i = 0; i < todos.length; i++) ...[
+                              if (i > 0) const SizedBox(height: 6),
+                              _TaskRow(item: todos[i]),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  )
+                : const SizedBox.shrink(),
           ),
         ],
       ),
@@ -756,36 +905,28 @@ class _TaskRow extends StatelessWidget {
   }
 }
 
-class _EmptyChatCanvas extends StatelessWidget {
+class _EmptyChatCanvas extends ConsumerWidget {
   const _EmptyChatCanvas({
-    required this.host,
-    required this.runtime,
-    required this.conn,
-    required this.hibernated,
-    required this.settings,
-    required this.onInstallLocal,
-    required this.onStartLocal,
     required this.onViewLogs,
-    required this.onReconnect,
     required this.onConnectRemote,
     required this.onOpenSettings,
   });
 
-  final HostProfile host;
-  final RuntimeStatus runtime;
-  final FeatherConnectionState conn;
-  final bool hibernated;
-  final FeatherSettingsState settings;
-  final VoidCallback onInstallLocal;
-  final VoidCallback onStartLocal;
-  final VoidCallback onViewLogs;
-  final VoidCallback onReconnect;
+  final Future<void> Function() onViewLogs;
   final Future<void> Function() onConnectRemote;
   final VoidCallback onOpenSettings;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final c = context.featherColors;
+    final host = ref.watch(hostsProvider.select((s) => s.activeHost));
+    final runtime = ref.watch(runtimeStatusProvider);
+    final conn = ref.watch(connectionProvider);
+    final hibernated = ref.watch(engineHibernatedProvider);
+    final (deepseekKeyConfigured, hasCustomProviders) = ref.watch(
+      settingsProvider.select((s) => (s.deepseekKeyConfigured, s.customProviders.isNotEmpty)),
+    );
+
     final hasInstalledFiles = runtime.phase.isInstalled || runtime.runtimeVersion != null;
     final showInstallCard = host.isLocal &&
         !hasInstalledFiles &&
@@ -797,7 +938,17 @@ class _EmptyChatCanvas extends StatelessWidget {
     final showStartButton = host.isLocal && (runtime.phase == RuntimePhase.installed || isInstalledError);
     final showStarting = host.isLocal && runtime.phase == RuntimePhase.starting;
     final showRemoteReconnect = !host.isLocal && !conn.isConnected;
-    final showAddKeyHint = conn.isConnected && !settings.deepseekKeyConfigured && settings.customProviders.isEmpty;
+    final showAddKeyHint = conn.isConnected && !deepseekKeyConfigured && !hasCustomProviders;
+
+    void onInstallLocal() => unawaited(ref.read(runtimeStatusProvider.notifier).installAndStart());
+    void onStartLocal() {
+      if (hibernated && runtime.phase == RuntimePhase.installed) {
+        unawaited(ref.read(engineHibernatedProvider.notifier).wakeIfHibernated());
+      } else {
+        unawaited(ref.read(runtimeStatusProvider.notifier).start());
+      }
+    }
+    void onReconnect() => unawaited(ref.read(connectionProvider.notifier).reconnect());
 
     return LayoutBuilder(
       builder: (context, constraints) => SingleChildScrollView(
@@ -906,7 +1057,7 @@ class _EmptyChatCanvas extends StatelessWidget {
                       ],
                       const SizedBox(height: 4),
                       TextButton(
-                        onPressed: onViewLogs,
+                        onPressed: () => unawaited(onViewLogs()),
                         child: const Text('View Logs'),
                       ),
                     ],
@@ -949,7 +1100,7 @@ class _EmptyChatCanvas extends StatelessWidget {
 }
 
 class _ChatItemView extends StatelessWidget {
-  const _ChatItemView({super.key, required this.item});
+  const _ChatItemView({required this.item});
 
   final ChatItem item;
 
@@ -1094,7 +1245,7 @@ class _AssistantTurn extends StatelessWidget {
               streaming: item.streaming,
               hasAnswerText: hasText,
             ),
-          if (hasText) FeatherMarkdownView(text: item.text),
+          if (hasText) FeatherMarkdownView(text: item.text, streaming: item.streaming),
           if (item.interrupted)
             Padding(
               padding: const EdgeInsets.only(top: 6),

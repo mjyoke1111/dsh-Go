@@ -7,8 +7,12 @@ import '../runtime/runtime_controller.dart';
 import 'connection_state.dart';
 
 /// Immutable snapshot of the active host's session list and search filter.
+///
+/// Lazily memoizes [filteredSessions] and [groupedSessions] (keyed by local
+/// calendar day so midnight boundaries stay accurate) to avoid redundant list
+/// allocations and scans across drawer rebuilds.
 class SessionsState {
-  const SessionsState({
+  SessionsState({
     this.sessions = const [],
     this.loading = false,
     this.error,
@@ -20,21 +24,36 @@ class SessionsState {
   final String? error;
   final String searchQuery;
 
+  List<SessionSummary>? _cachedFiltered;
+  Map<String, List<SessionSummary>>? _cachedGrouped;
+  int? _cachedGroupedDayKey;
+
   List<SessionSummary> get filteredSessions {
+    final existing = _cachedFiltered;
+    if (existing != null) return existing;
+
     final query = searchQuery.trim().toLowerCase();
-    if (query.isEmpty) return sessions;
-    return [
+    if (query.isEmpty) {
+      return _cachedFiltered = sessions;
+    }
+    return _cachedFiltered = List<SessionSummary>.unmodifiable([
       for (final session in sessions)
         if ((session.title?.toLowerCase().contains(query) ?? false) ||
             (session.cwd?.toLowerCase().contains(query) ?? false) ||
             session.sessionId.toLowerCase().contains(query))
           session,
-    ];
+    ]);
   }
 
   /// Sessions grouped into `Today`, `Yesterday`, `Previous 7 days`, and `Older`.
   Map<String, List<SessionSummary>> get groupedSessions {
     final now = DateTime.now();
+    final dayKey = now.year * 10000 + now.month * 100 + now.day;
+    final existing = _cachedGrouped;
+    if (existing != null && _cachedGroupedDayKey == dayKey) {
+      return existing;
+    }
+
     final todayStart = DateTime(now.year, now.month, now.day);
     final yesterdayStart = todayStart.subtract(const Duration(days: 1));
     final weekStart = todayStart.subtract(const Duration(days: 7));
@@ -57,12 +76,13 @@ class SessionsState {
       }
     }
 
-    return {
+    _cachedGroupedDayKey = dayKey;
+    return _cachedGrouped = Map<String, List<SessionSummary>>.unmodifiable({
       if (today.isNotEmpty) 'Today': List<SessionSummary>.unmodifiable(today),
       if (yesterday.isNotEmpty) 'Yesterday': List<SessionSummary>.unmodifiable(yesterday),
       if (previous7Days.isNotEmpty) 'Previous 7 days': List<SessionSummary>.unmodifiable(previous7Days),
       if (older.isNotEmpty) 'Older': List<SessionSummary>.unmodifiable(older),
-    };
+    });
   }
 
   SessionsState copyWith({
@@ -132,10 +152,10 @@ class SessionsController extends Notifier<SessionsState> {
         if (!ref.mounted) return;
         unawaited(refresh());
       });
-      return const SessionsState(loading: true);
+      return SessionsState(loading: true);
     }
 
-    return const SessionsState();
+    return SessionsState();
   }
 
   void _bindClient(DshClient? client, {bool resetSearch = false}) {
@@ -355,15 +375,17 @@ class SessionsController extends Notifier<SessionsState> {
   void _upsertSession(SessionSummary summary) {
     final list = [...state.sessions];
     final index = list.indexWhere((s) => s.sessionId == summary.sessionId);
+    final SessionSummary merged;
     if (index >= 0) {
       final existing = list[index];
-      list[index] = summary.title == null && existing.title != null
+      merged = summary.title == null && existing.title != null
           ? summary.copyWith(projections: existing.projections, projectionsKind: existing.projectionsKind)
           : summary;
+      list.removeAt(index);
     } else {
-      list.add(summary);
+      merged = summary;
     }
-    list.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    _insertDescending(list, merged);
     state = state.copyWith(sessions: List<SessionSummary>.unmodifiable(list));
   }
 
@@ -375,11 +397,34 @@ class SessionsController extends Notifier<SessionsState> {
     final index = state.sessions.indexWhere((s) => s.sessionId == sessionId);
     if (index < 0) return;
     final list = [...state.sessions];
-    list[index] = transform(list[index]);
+    final updated = transform(list[index]);
     if (resort) {
-      list.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+      list.removeAt(index);
+      _insertDescending(list, updated);
+    } else {
+      list[index] = updated;
     }
     state = state.copyWith(sessions: List<SessionSummary>.unmodifiable(list));
+  }
+
+  /// Inserts [item] into an already newest-first list in O(N) without sorting
+  /// the entire list (O(1) fast-path when [item] is the most recently active).
+  static void _insertDescending(List<SessionSummary> list, SessionSummary item) {
+    if (list.isEmpty || !item.updatedAt.isBefore(list.first.updatedAt)) {
+      list.insert(0, item);
+      return;
+    }
+    var lo = 0;
+    var hi = list.length;
+    while (lo < hi) {
+      final mid = (lo + hi) >> 1;
+      if (item.updatedAt.isAfter(list[mid].updatedAt)) {
+        hi = mid;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    list.insert(lo, item);
   }
 
   void _removeLocalSession(String sessionId) {

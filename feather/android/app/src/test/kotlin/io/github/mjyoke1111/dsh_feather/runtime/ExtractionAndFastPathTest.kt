@@ -1,0 +1,391 @@
+package io.github.mjyoke1111.dsh_feather.runtime
+
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.tukaani.xz.LZMA2Options
+import org.tukaani.xz.SeekableInputStream
+import org.tukaani.xz.XZOutputStream
+
+class ExtractionAndFastPathTest {
+
+    private lateinit var tempDir: File
+
+    @Before
+    fun setUp() {
+        tempDir = Files.createTempDirectory("feather-extract-fastpath-").toFile()
+    }
+
+    @After
+    fun tearDown() {
+        tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun parallelXzWorkerCountScalesCorrectly() {
+        assertEquals(2, ParallelXZInputStream.workerCount(1))
+        assertEquals(2, ParallelXZInputStream.workerCount(2))
+        assertEquals(3, ParallelXZInputStream.workerCount(3))
+        assertEquals(4, ParallelXZInputStream.workerCount(4))
+        assertEquals(4, ParallelXZInputStream.workerCount(8))
+        assertEquals(4, ParallelXZInputStream.workerCount(16))
+    }
+
+    @Test
+    fun parallelXzMultiBlockRoundTripWithAndWithoutHeaderProbe() {
+        val blocks = listOf(
+            patternBytes(64 * 1024, seed = 1),
+            patternBytes(64 * 1024, seed = 2),
+            patternBytes(64 * 1024, seed = 3),
+            patternBytes(64 * 1024, seed = 4),
+            patternBytes(64 * 1024, seed = 5),
+            patternBytes(19 * 1024 + 137, seed = 6),
+        )
+        val expected = concat(blocks)
+        val compressed = buildMultiBlockXz(blocks)
+
+        // Multi-worker parallel decode with header probing enabled.
+        val progressProbed = mutableListOf<Long>()
+        val decodedProbed = ParallelXZInputStream.open(
+            factory = { SeekableByteArrayInputStream(compressed) },
+            onProgress = { progressProbed += it },
+            probeHeaders = true,
+            workersCount = 4,
+        ).use { it.readBytes() }
+        assertArrayEquals(expected, decodedProbed)
+        assertTrue(progressProbed.isNotEmpty())
+        assertEquals(compressed.size.toLong(), progressProbed.last())
+
+        // Multi-worker parallel decode with header probing skipped (SHA-256 already verified).
+        val progressFast = mutableListOf<Long>()
+        val decodedFast = ParallelXZInputStream.open(
+            factory = { SeekableByteArrayInputStream(compressed) },
+            onProgress = { progressFast += it },
+            probeHeaders = false,
+            workersCount = 4,
+        ).use { it.readBytes() }
+        assertArrayEquals(expected, decodedFast)
+        assertTrue(progressFast.isNotEmpty())
+        assertEquals(compressed.size.toLong(), progressFast.last())
+
+        // File-backed openFile with probeHeaders = false.
+        val xzFile = File(tempDir, "multi.xz").apply { writeBytes(compressed) }
+        val decodedFile = ParallelXZInputStream.openFile(
+            file = xzFile,
+            probeHeaders = false,
+            workersCount = 4,
+        ).use { it.readBytes() }
+        assertArrayEquals(expected, decodedFile)
+
+        // Single-worker fallback to sequential decoding.
+        val decodedSequential = ParallelXZInputStream.open(
+            factory = { SeekableByteArrayInputStream(compressed) },
+            probeHeaders = false,
+            workersCount = 1,
+        ).use { it.readBytes() }
+        assertArrayEquals(expected, decodedSequential)
+
+        // Fewer blocks than workers clamps worker count cleanly.
+        val twoBlocks = listOf(patternBytes(32 * 1024, seed = 11), patternBytes(12 * 1024, seed = 12))
+        val twoBlockXz = buildMultiBlockXz(twoBlocks)
+        val decodedTwo = ParallelXZInputStream.open(
+            factory = { SeekableByteArrayInputStream(twoBlockXz) },
+            probeHeaders = false,
+            workersCount = 4,
+        ).use { it.readBytes() }
+        assertArrayEquals(concat(twoBlocks), decodedTwo)
+
+        // Single-block archive falls back to sequential cleanly.
+        val singleBlock = patternBytes(20 * 1024, seed = 21)
+        val singleBlockXz = buildMultiBlockXz(listOf(singleBlock))
+        val decodedSingle = ParallelXZInputStream.open(
+            factory = { SeekableByteArrayInputStream(singleBlockXz) },
+            probeHeaders = false,
+            workersCount = 4,
+        ).use { it.readBytes() }
+        assertArrayEquals(singleBlock, decodedSingle)
+    }
+
+    @Test
+    fun tarExtractorHandlesRepeatedDirectoriesAndSparseZeroHoleFiles() {
+        val extractRoot = File(tempDir, "rootfs").apply { mkdirs() }
+        // Build a 20 KiB payload containing two aligned 4 KiB all-zero pages in the middle
+        // and an aligned 4 KiB all-zero page at the end to exercise sparse-hole skipping and tail sizing.
+        val sparseData = ByteArray(20 * 1024)
+        for (i in 0 until 4096) sparseData[i] = ((i * 7 + 3) and 0xFF).toByte()
+        // Pages 1 & 2 (4096..12287) remain zero.
+        for (i in 12288 until 13000) sparseData[i] = ((i * 13 + 5) and 0xFF).toByte()
+        // Page 4 (16384..20479) remains zero.
+
+        val tarBytes = buildTar(
+            listOf(
+                TarSpec.dir("usr"),
+                TarSpec.dir("usr/bin"),
+                TarSpec.file("usr/bin/a.txt", "first-version".toByteArray()),
+                TarSpec.file("usr/bin/b.txt", "second".toByteArray()),
+                TarSpec.file("usr/bin/c.txt", "third".toByteArray()),
+                // Overwrite an already-written file to test writtenPaths hit -> safe delete/rewrite.
+                TarSpec.file("usr/bin/a.txt", "updated-version".toByteArray()),
+                TarSpec.file("usr/lib/sparse.bin", sparseData),
+            ),
+        )
+
+        TarExtractor(extractRoot).extractDecoded(ByteArrayInputStream(tarBytes))
+
+        assertEquals("updated-version", File(extractRoot, "usr/bin/a.txt").readText())
+        assertEquals("second", File(extractRoot, "usr/bin/b.txt").readText())
+        assertEquals("third", File(extractRoot, "usr/bin/c.txt").readText())
+        val extractedSparse = File(extractRoot, "usr/lib/sparse.bin")
+        assertEquals(sparseData.size.toLong(), extractedSparse.length())
+        assertArrayEquals(sparseData, extractedSparse.readBytes())
+    }
+
+    @Test
+    fun tarExtractorRejectsPathTraversalAndSymlinkEscapeAfterCacheWarmup() {
+        val extractRoot = File(tempDir, "rootfs").apply { mkdirs() }
+        val outsideDir = File(tempDir, "outside").apply { mkdirs() }
+        val tmpEscapeName = "feather-escape-${System.nanoTime()}.txt"
+
+        val tarBytes = buildTar(
+            listOf(
+                // Path traversal attempts must be rejected.
+                TarSpec.file("../escape.txt", "nope".toByteArray()),
+                TarSpec.file("deep/../../escape2.txt", "nope".toByteArray()),
+                // Warm verifiedParents & createdDirs caches for `sub`.
+                TarSpec.dir("sub"),
+                TarSpec.file("sub/legit.txt", "inside".toByteArray()),
+                // Replace `sub` with a symlink pointing outside extractRoot; MUST invalidate verifiedParents!
+                TarSpec.symlink("sub", outsideDir.absolutePath),
+                TarSpec.file("sub/pwned.txt", "escaped!".toByteArray()),
+                // Direct symlink to /tmp must also reject child writes.
+                TarSpec.symlink("subtmp", "/tmp"),
+                TarSpec.file("subtmp/$tmpEscapeName", "escaped-tmp!".toByteArray()),
+                // Normal extraction inside root continues working after cache clear.
+                TarSpec.file("safe/ok.txt", "clean".toByteArray()),
+            ),
+        )
+
+        TarExtractor(extractRoot).extractDecoded(ByteArrayInputStream(tarBytes))
+
+        assertFalse(File(tempDir, "escape.txt").exists())
+        assertFalse(File(tempDir, "escape2.txt").exists())
+        assertFalse(File(outsideDir, "pwned.txt").exists())
+        assertFalse(File("/tmp", tmpEscapeName).exists())
+        assertTrue(Files.isSymbolicLink(File(extractRoot, "sub").toPath()))
+        assertEquals("clean", File(extractRoot, "safe/ok.txt").readText())
+    }
+
+    @Test
+    fun logRedactorFastPathRedactsAllSecretsAndPreservesBenignLines() {
+        val redactor = FeatherLogRedactor()
+
+        // Benign lines (no trigger characters and partial non-secret triggers) remain intact.
+        val benignLines = listOf(
+            "DSH Feather engine started cleanly",
+            "listening on http://127.0.0.1:3080/health",
+            "worker-1 completed task_42 in 12ms",
+            "status=ok mode:direct",
+        )
+        for (line in benignLines) {
+            assertEquals(line, redactor.redactLine(line))
+        }
+
+        // Query tokens.
+        assertEquals(
+            "http://127.0.0.1:3080/?token=•••",
+            redactor.redactLine("http://127.0.0.1:3080/?token=abc123XYZ_99"),
+        )
+        assertEquals(
+            "access_token=•••",
+            redactor.redactLine("access_token=superSecretToken"),
+        )
+
+        // Provider API keys (sk-, ghp_, AIza, AKIA, JWT).
+        assertEquals(
+            "key sk-••• loaded",
+            redactor.redactLine("key sk-proj1234567890abcdef loaded"),
+        )
+        assertEquals(
+            "gh ••• ok",
+            redactor.redactLine("gh ghp_1234567890abcdefghijklmnopqrstuvwxyz ok"),
+        )
+        assertEquals(
+            "google •••",
+            redactor.redactLine("google AIzaSyDaGmWKa4JsXZ1HjGw7ISLn23namBGqeQe"),
+        )
+        assertEquals(
+            "aws •••",
+            redactor.redactLine("aws AKIAIOSFODNN7EXAMPLE"),
+        )
+        assertEquals(
+            "aws •••",
+            redactor.redactLine("aws ASIAIOSFODNN7EXAMPLE"),
+        )
+        assertEquals(
+            "jwt •••",
+            redactor.redactLine(
+                "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5NXgL0n3I9PlFUP0THsR8U",
+            ),
+        )
+
+        // Bearer / Basic authorization headers.
+        assertEquals(
+            "Header: Bearer •••",
+            redactor.redactLine("Header: Bearer secret.token-value"),
+        )
+        assertEquals(
+            "Header: Basic •••",
+            redactor.redactLine("Header: Basic dXNlcjpwYXNz"),
+        )
+
+        // URL embedded password.
+        assertEquals(
+            "proxy https://alice:•••@example.com/api",
+            redactor.redactLine("proxy https://alice:s3cr3tPass@example.com/api"),
+        )
+
+        // Secret key=value / key: value assignments.
+        assertEquals(
+            "api_key=•••",
+            redactor.redactLine("api_key=myTopSecretValue"),
+        )
+        assertEquals(
+            "password: \"•••\"",
+            redactor.redactLine("password: \"hunter2\""),
+        )
+
+        // ANSI escape stripping combined with token redaction.
+        assertEquals(
+            "ready http://127.0.0.1:3080/?token=•••",
+            redactor.redactLine("\u001B[32mready\u001B[0m http://127.0.0.1:3080/?token=xyz789"),
+        )
+
+        // Multi-line PEM private key masking.
+        assertEquals(
+            "-----BEGIN RSA PRIVATE KEY-----",
+            redactor.redactLine("-----BEGIN RSA PRIVATE KEY-----"),
+        )
+        assertEquals("•••", redactor.redactLine("MIIEpAIBAAKCAQEAsecretBodyLineOne"))
+        assertEquals("•••", redactor.redactLine("secretBodyLineTwoWithoutMarkers"))
+        assertEquals(
+            "-----END RSA PRIVATE KEY-----",
+            redactor.redactLine("-----END RSA PRIVATE KEY-----"),
+        )
+        assertEquals(
+            "normal line after key",
+            redactor.redactLine("normal line after key"),
+        )
+
+        // Single-line PEM private key masking.
+        assertEquals(
+            "prefix ••• suffix",
+            redactor.redactLine("prefix -----BEGIN PRIVATE KEY-----abc123-----END PRIVATE KEY----- suffix"),
+        )
+    }
+
+    private fun patternBytes(size: Int, seed: Int): ByteArray = ByteArray(size) { i ->
+        ((i * 31 + seed * 97) xor (i ushr 5)).toByte()
+    }
+
+    private fun concat(parts: List<ByteArray>): ByteArray {
+        val out = ByteArrayOutputStream(parts.sumOf { it.size })
+        for (p in parts) out.write(p)
+        return out.toByteArray()
+    }
+
+    private fun buildMultiBlockXz(blocks: List<ByteArray>): ByteArray {
+        val baos = ByteArrayOutputStream()
+        XZOutputStream(baos, LZMA2Options(1)).use { xz ->
+            for (block in blocks) {
+                xz.write(block)
+                xz.endBlock()
+            }
+        }
+        return baos.toByteArray()
+    }
+
+    private class SeekableByteArrayInputStream(private val data: ByteArray) : SeekableInputStream() {
+        private var pos: Long = 0L
+
+        override fun length(): Long = data.size.toLong()
+
+        override fun position(): Long = pos
+
+        override fun seek(p: Long) {
+            if (p < 0L) throw IOException("Negative seek position: $p")
+            pos = p
+        }
+
+        override fun read(): Int =
+            if (pos >= data.size) -1 else data[(pos++).toInt()].toInt() and 0xFF
+
+        override fun read(buf: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            if (pos >= data.size) return -1
+            val count = minOf(len.toLong(), data.size.toLong() - pos).toInt()
+            System.arraycopy(data, pos.toInt(), buf, off, count)
+            pos += count
+            return count
+        }
+    }
+
+    private data class TarSpec(
+        val name: String,
+        val type: Char,
+        val data: ByteArray = ByteArray(0),
+        val linkTarget: String = "",
+        val mode: Int = 0x1A4,
+    ) {
+        companion object {
+            fun file(name: String, data: ByteArray) = TarSpec(name = name, type = '0', data = data, mode = 0x1A4)
+            fun dir(name: String) = TarSpec(name = name, type = '5', mode = 0x1ED)
+            fun symlink(name: String, target: String) = TarSpec(name = name, type = '2', linkTarget = target, mode = 0x1FF)
+        }
+    }
+
+    private fun buildTar(entries: List<TarSpec>): ByteArray {
+        val out = ByteArrayOutputStream()
+        for (entry in entries) {
+            val header = ByteArray(512)
+            writeAscii(header, 0, 100, entry.name)
+            writeAscii(header, 100, 8, "%07o\u0000".format(entry.mode))
+            writeAscii(header, 108, 8, "0000000\u0000")
+            writeAscii(header, 116, 8, "0000000\u0000")
+            writeAscii(header, 124, 12, "%011o\u0000".format(entry.data.size))
+            writeAscii(header, 136, 12, "00000000000\u0000")
+            for (i in 148 until 156) header[i] = ' '.code.toByte()
+            header[156] = entry.type.code.toByte()
+            if (entry.linkTarget.isNotEmpty()) {
+                writeAscii(header, 157, 100, entry.linkTarget)
+            }
+            writeAscii(header, 257, 6, "ustar\u0000")
+            writeAscii(header, 263, 2, "00")
+            var sum = 0
+            for (b in header) sum += b.toInt() and 0xFF
+            writeAscii(header, 148, 8, "%06o\u0000 ".format(sum))
+            out.write(header)
+            if (entry.data.isNotEmpty()) {
+                out.write(entry.data)
+                val rem = entry.data.size % 512
+                if (rem != 0) out.write(ByteArray(512 - rem))
+            }
+        }
+        // Two 512-byte zero blocks mark end-of-archive.
+        out.write(ByteArray(1024))
+        return out.toByteArray()
+    }
+
+    private fun writeAscii(dest: ByteArray, off: Int, maxLen: Int, text: String) {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        System.arraycopy(bytes, 0, dest, off, minOf(bytes.size, maxLen))
+    }
+}

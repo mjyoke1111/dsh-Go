@@ -10,6 +10,11 @@ Future<SSHSocket> connectNativeSocket(
   Duration? timeout,
 }) async {
   final socket = await Socket.connect(host, port, timeout: timeout);
+  try {
+    socket.setOption(SocketOption.tcpNoDelay, true);
+  } on Object {
+    // Best-effort low-latency socket hint; unsupported platforms fall back cleanly.
+  }
   return _SSHNativeSocket._(socket);
 }
 

@@ -159,9 +159,13 @@ abstract final class FeatherStyle {
 }
 
 abstract final class FeatherTheme {
-  static ThemeData light() => _build(Brightness.light, FeatherColors.light);
+  static final ThemeData lightTheme = _build(Brightness.light, FeatherColors.light);
 
-  static ThemeData dark() => _build(Brightness.dark, FeatherColors.dark);
+  static final ThemeData darkTheme = _build(Brightness.dark, FeatherColors.dark);
+
+  static ThemeData light() => lightTheme;
+
+  static ThemeData dark() => darkTheme;
 
   static ThemeData _build(Brightness brightness, FeatherColors c) {
     final isDark = brightness == Brightness.dark;

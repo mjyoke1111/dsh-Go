@@ -1,5 +1,6 @@
 package io.github.mjyoke1111.dsh_feather.runtime
 
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import java.io.File
@@ -9,6 +10,9 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Paths
 import java.util.zip.GZIPInputStream
 import org.tukaani.xz.XZInputStream
 
@@ -49,13 +53,17 @@ class TarExtractor(
     }
 
     private val rootCanonical: String = root.canonicalPath
+    private val freshRoot: Boolean = root.list()?.isEmpty() != false
+    private val verifiedParents = HashSet<String>()
+    private val createdDirs = HashSet<String>()
+    private val writtenPaths = HashSet<String>()
     private val deferredDirModes = ArrayList<Pair<File, Int>>()
-    private val copyBuffer = ByteArray(1 shl 16)
+    private val copyBuffer = ByteArray(IO_BUFFER_SIZE)
 
     fun extract(raw: InputStream, fileName: String) {
-        val counting = CountingStream(raw.buffered(1 shl 16), onProgress)
+        val counting = CountingStream(raw.buffered(IO_BUFFER_SIZE), onProgress)
         val decoded: InputStream = when {
-            fileName.endsWith(".gz") || fileName.endsWith(".tgz") -> GZIPInputStream(counting, 1 shl 16)
+            fileName.endsWith(".gz") || fileName.endsWith(".tgz") -> GZIPInputStream(counting, IO_BUFFER_SIZE)
             fileName.endsWith(".xz") -> XZInputStream(counting)
             else -> counting
         }
@@ -63,7 +71,7 @@ class TarExtractor(
     }
 
     fun extractDecoded(decoded: InputStream) {
-        decoded.buffered(1 shl 16).use {
+        decoded.buffered(IO_BUFFER_SIZE).use {
             readArchive(it)
             // Consume trailing tar padding so the full underlying stream finishes cleanly.
             while (it.read(copyBuffer) >= 0) {}
@@ -125,27 +133,30 @@ class TarExtractor(
             }
             when (type) {
                 '5' -> {
-                    target.mkdirs()
+                    ensureDir(target)
                     deferredDirModes += target to (if (mode == 0) 0x1ED else mode) // 0755
                 }
                 '2' -> {
-                    target.parentFile?.mkdirs()
+                    target.parentFile?.let(::ensureDir)
                     deleteIfExists(target)
-                    Os.symlink(link, target.path)
+                    createSymlink(link, target)
+                    // Invalidate cached directory verifications whenever any symlink is created.
+                    verifiedParents.clear()
+                    createdDirs.clear()
                 }
                 '1' -> {
                     val source = resolve(link)
-                    target.parentFile?.mkdirs()
+                    target.parentFile?.let(::ensureDir)
                     deleteIfExists(target)
                     if (source != null && source.isFile) {
                         FileInputStream(source).use { src ->
-                            FileOutputStream(target).use { src.copyTo(it, 1 shl 16) }
+                            FileOutputStream(target).use { src.copyTo(it, IO_BUFFER_SIZE) }
                         }
                         chmod(target, mode)
                     }
                 }
                 '0', '\u0000', '7' -> {
-                    target.parentFile?.mkdirs()
+                    target.parentFile?.let(::ensureDir)
                     deleteIfExists(target)
                     FileOutputStream(target).use { out -> copyExactly(input, out, size) }
                     skip(input, padded(size) - size)
@@ -165,30 +176,73 @@ class TarExtractor(
         if (clean.isEmpty() || clean == "." || clean == "..") return null
         if (clean.split('/').any { it == ".." }) return null
         val file = File(root, clean)
-        val parentCanonical = file.parentFile?.canonicalPath ?: return null
-        if (parentCanonical != rootCanonical && !parentCanonical.startsWith("$rootCanonical/")) return null
+        val parent = file.parentFile ?: return null
+        val parentPath = parent.path
+        if (parentPath !in verifiedParents) {
+            val parentCanonical = parent.canonicalPath
+            if (parentCanonical != rootCanonical && !parentCanonical.startsWith("$rootCanonical/")) return null
+            verifiedParents.add(parentPath)
+        }
         return file
     }
 
-    private fun deleteIfExists(file: File) {
-        try {
-            Os.lstat(file.path)
-            if (file.isDirectory && !isSymlink(file)) file.deleteRecursively() else file.delete()
-        } catch (_: Exception) {
-            // Entry does not exist yet.
+    private fun ensureDir(dir: File) {
+        val path = dir.path
+        if (!createdDirs.add(path)) return
+        dir.mkdirs()
+        if (path == root.path) return
+        if (freshRoot) writtenPaths.add(path)
+        var cur = dir.parentFile
+        while (cur != null && cur.path != root.path) {
+            val curPath = cur.path
+            val addedDir = createdDirs.add(curPath)
+            val addedWritten = if (freshRoot) writtenPaths.add(curPath) else false
+            if (!addedDir && !addedWritten) break
+            cur = cur.parentFile
         }
     }
 
-    private fun isSymlink(file: File): Boolean = try {
-        OsConstants.S_ISLNK(Os.lstat(file.path).st_mode)
-    } catch (_: Exception) {
-        false
+    private fun createSymlink(link: String, target: File) {
+        try {
+            Os.symlink(link, target.path)
+        } catch (e: RuntimeException) {
+            if (e.message?.contains("not mocked") == true) {
+                Files.createSymbolicLink(target.toPath(), Paths.get(link))
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private fun deleteIfExists(file: File) {
+        if (freshRoot && writtenPaths.add(file.path)) return
+        try {
+            val st = Os.lstat(file.path)
+            if (OsConstants.S_ISDIR(st.st_mode)) {
+                file.deleteRecursively()
+                createdDirs.clear()
+            } else {
+                file.delete()
+            }
+        } catch (_: ErrnoException) {
+            // Entry does not exist yet.
+        } catch (_: Throwable) {
+            val path = file.toPath()
+            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                    file.deleteRecursively()
+                    createdDirs.clear()
+                } else {
+                    file.delete()
+                }
+            }
+        }
     }
 
     private fun chmod(file: File, mode: Int) {
         try {
             Os.chmod(file.path, mode)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
@@ -269,8 +323,23 @@ class TarExtractor(
     }
 
     private fun zeros(buf: ByteArray, from: Int): Boolean {
-        for (i in from until from + PAGE) {
-            if (buf[i].toInt() != 0) return false
+        var i = from
+        val end = from + PAGE
+        while (i < end) {
+            if ((
+                    buf[i].toInt() or
+                        buf[i + 1].toInt() or
+                        buf[i + 2].toInt() or
+                        buf[i + 3].toInt() or
+                        buf[i + 4].toInt() or
+                        buf[i + 5].toInt() or
+                        buf[i + 6].toInt() or
+                        buf[i + 7].toInt()
+                    ) != 0
+            ) {
+                return false
+            }
+            i += 8
         }
         return true
     }
@@ -303,5 +372,6 @@ class TarExtractor(
     companion object {
         private const val BLOCK = 512
         private const val PAGE = 4096
+        private const val IO_BUFFER_SIZE = 1 shl 18
     }
 }

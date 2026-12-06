@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.os.Process as AndroidProcess
 import android.system.Os
 import android.system.OsConstants
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -125,7 +126,7 @@ class FeatherRuntimeDownloader(
                     onExtractProgress(clamped, archiveLength)
                 }
             }
-            ParallelXZInputStream.openFile(archiveFile, reportExtract).use { decoded ->
+            ParallelXZInputStream.openFile(archiveFile, reportExtract, probeHeaders = false).use { decoded ->
                 TarExtractor(staging).extractDecoded(decoded)
             }
             onExtractProgress(archiveLength, archiveLength)
@@ -228,7 +229,7 @@ class FeatherRuntimeDownloader(
                 } else {
                     null
                 }
-                val buffer = ByteArray(1 shl 16)
+                val buffer = ByteArray(IO_BUFFER_SIZE)
                 var downloaded = if (appendMode) existingBytes else 0L
                 var bytesReadThisRequest = 0L
                 var lastReported = downloaded
@@ -237,22 +238,25 @@ class FeatherRuntimeDownloader(
                 }
 
                 connection.inputStream.use { input ->
-                    FileOutputStream(partFile, appendMode).use { output ->
-                        while (true) {
-                            if (isCancelled()) throw IOException("Installation cancelled")
-                            val n = input.read(buffer)
-                            if (n < 0) break
-                            if (n == 0) continue
-                            output.write(buffer, 0, n)
-                            inlineDigest?.update(buffer, 0, n)
-                            downloaded += n
-                            bytesReadThisRequest += n
-                            if (downloaded - lastReported >= PROGRESS_INTERVAL_BYTES) {
-                                lastReported = downloaded
-                                onProgress(downloaded, maxOf(totalBytes, downloaded))
+                    FileOutputStream(partFile, appendMode).use { rawOut ->
+                        BufferedOutputStream(rawOut, IO_BUFFER_SIZE).use { output ->
+                            while (true) {
+                                if (isCancelled()) throw IOException("Installation cancelled")
+                                val n = input.read(buffer)
+                                if (n < 0) break
+                                if (n == 0) continue
+                                output.write(buffer, 0, n)
+                                inlineDigest?.update(buffer, 0, n)
+                                downloaded += n
+                                bytesReadThisRequest += n
+                                if (downloaded - lastReported >= PROGRESS_INTERVAL_BYTES) {
+                                    lastReported = downloaded
+                                    onProgress(downloaded, maxOf(totalBytes, downloaded))
+                                }
                             }
+                            output.flush()
+                            rawOut.fd.sync()
                         }
-                        output.fd.sync()
                     }
                 }
 
@@ -300,7 +304,7 @@ class FeatherRuntimeDownloader(
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 requestMethod = "GET"
-                setRequestProperty("User-Agent", "DSH-Feather/2.0")
+                setRequestProperty("User-Agent", "DSH-Feather/2.2")
                 setRequestProperty("Accept-Encoding", "identity")
                 if (rangeStart > 0L) {
                     setRequestProperty("Range", "bytes=$rangeStart-")
@@ -343,6 +347,7 @@ class FeatherRuntimeDownloader(
             "root",
             "root/workspace",
             "root/.dsh",
+            "root/.cache/node-compile-cache",
             "root/.l2s",
             "data",
             "data/ws",
@@ -506,6 +511,7 @@ class FeatherRuntimeDownloader(
 
         const val WORKSPACE_GUEST_PATH = "/data/ws"
 
+        private const val IO_BUFFER_SIZE = 1 shl 18
         private const val PROGRESS_INTERVAL_BYTES = 256L * 1024L
         private const val EXTRACT_PROGRESS_INTERVAL_BYTES = 512L * 1024L
         private const val DEFAULT_UNCOMPRESSED_BYTES = 600L * 1024L * 1024L
@@ -619,9 +625,11 @@ class FeatherRuntimeDownloader(
             return ContentRange(start = start, end = end, totalLength = total)
         }
 
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
         internal fun sha256Hex(file: File, isCancelled: () -> Boolean = { false }): String {
             val digest = MessageDigest.getInstance("SHA-256")
-            val buffer = ByteArray(1 shl 16)
+            val buffer = ByteArray(IO_BUFFER_SIZE)
             file.inputStream().use { input ->
                 while (true) {
                     if (isCancelled()) throw IOException("Installation cancelled")
@@ -633,8 +641,15 @@ class FeatherRuntimeDownloader(
             return bytesToHex(digest.digest())
         }
 
-        private fun bytesToHex(bytes: ByteArray): String =
-            bytes.joinToString("") { "%02x".format(it) }
+        private fun bytesToHex(bytes: ByteArray): String {
+            val out = CharArray(bytes.size * 2)
+            for (i in bytes.indices) {
+                val v = bytes[i].toInt() and 0xFF
+                out[i * 2] = HEX_CHARS[v ushr 4]
+                out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+            }
+            return String(out)
+        }
 
         fun moveAtomically(from: File, to: File) {
             try {

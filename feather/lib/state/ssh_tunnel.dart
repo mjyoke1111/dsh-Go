@@ -110,6 +110,11 @@ class FeatherSshTunnel {
       localSocket.destroy();
       return;
     }
+    try {
+      localSocket.setOption(SocketOption.tcpNoDelay, true);
+    } on Object {
+      // Best-effort TCP_NODELAY on loopback forwarding socket.
+    }
     unawaited(_bridgeConnection(localSocket));
   }
 

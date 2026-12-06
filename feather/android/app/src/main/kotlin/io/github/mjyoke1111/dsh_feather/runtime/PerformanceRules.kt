@@ -18,7 +18,10 @@ object PerformanceRules {
     const val HEAP_CAP_LOW_MB = 256
     const val HEAP_CAP_MEDIUM_MB = 384
     const val HEAP_CAP_HIGH_MB = 512
+    const val UV_THREADPOOL_SIZE_LOW = 1
     const val UV_THREADPOOL_SIZE = 2
+    const val UV_THREADPOOL_SIZE_HIGH = 4
+    const val DEFAULT_NODE_COMPILE_CACHE = "/root/.cache/node-compile-cache"
 
     private val ENV_NAME = Regex("[A-Za-z_][A-Za-z0-9_]*")
     private val HEAP_LIMIT = Regex(
@@ -34,6 +37,20 @@ object PerformanceRules {
         else -> HEAP_CAP_HIGH_MB
     }
 
+    fun shouldOptimizeForSize(totalMemoryBytes: Long?, lowRam: Boolean = false): Boolean =
+        lowRam || totalMemoryBytes == null || totalMemoryBytes <= 0L || totalMemoryBytes <= MEDIUM_RAM_BYTES
+
+    fun uvThreadpoolSize(
+        totalMemoryBytes: Long?,
+        lowRam: Boolean = false,
+        cpuCount: Int = Runtime.getRuntime().availableProcessors(),
+    ): Int = when {
+        cpuCount <= 1 -> UV_THREADPOOL_SIZE_LOW
+        !lowRam && totalMemoryBytes != null && totalMemoryBytes > MEDIUM_RAM_BYTES && cpuCount >= 4 ->
+            UV_THREADPOOL_SIZE_HIGH
+        else -> UV_THREADPOOL_SIZE
+    }
+
     fun nodeOptions(
         totalMemoryBytes: Long?,
         lowRam: Boolean = false,
@@ -41,10 +58,11 @@ object PerformanceRules {
     ): String {
         val trimmed = existing.orEmpty().trim()
         val capMb = v8HeapCapMb(totalMemoryBytes, lowRam)
+        val optimizeForSize = shouldOptimizeForSize(totalMemoryBytes, lowRam)
         return buildList {
             if (trimmed.isNotEmpty()) add(trimmed)
             if (!HEAP_LIMIT.containsMatchIn(trimmed)) add("--max-old-space-size=$capMb")
-            if (!OPTIMIZE_FOR_SIZE.containsMatchIn(trimmed)) add("--optimize-for-size")
+            if (optimizeForSize && !OPTIMIZE_FOR_SIZE.containsMatchIn(trimmed)) add("--optimize-for-size")
         }.joinToString(" ")
     }
 
@@ -67,20 +85,31 @@ object PerformanceRules {
     }
 
     /**
-     * Composes guest `NODE_OPTIONS` and `UV_THREADPOOL_SIZE` while preserving any
-     * manifest defaults (e.g. `--dns-result-order=ipv4first`) and respecting explicit caller overrides.
+     * Composes guest `NODE_OPTIONS`, `UV_THREADPOOL_SIZE`, and `NODE_COMPILE_CACHE`
+     * while preserving manifest defaults (e.g. `--dns-result-order=ipv4first`)
+     * and respecting explicit caller overrides.
      */
     fun engineEnvironment(
         totalMemoryBytes: Long?,
         lowRam: Boolean = false,
         manifestDefaults: Map<String, String> = emptyMap(),
         explicit: Map<String, String> = emptyMap(),
+        cpuCount: Int = Runtime.getRuntime().availableProcessors(),
     ): Map<String, String> = LinkedHashMap(explicit).apply {
         if (!containsKey("NODE_OPTIONS")) {
             put("NODE_OPTIONS", nodeOptions(totalMemoryBytes, lowRam, manifestDefaults["NODE_OPTIONS"]))
         }
         if (!containsKey("UV_THREADPOOL_SIZE")) {
-            put("UV_THREADPOOL_SIZE", manifestDefaults["UV_THREADPOOL_SIZE"] ?: UV_THREADPOOL_SIZE.toString())
+            put(
+                "UV_THREADPOOL_SIZE",
+                manifestDefaults["UV_THREADPOOL_SIZE"] ?: uvThreadpoolSize(totalMemoryBytes, lowRam, cpuCount).toString(),
+            )
+        }
+        if (!containsKey("NODE_COMPILE_CACHE")) {
+            put(
+                "NODE_COMPILE_CACHE",
+                manifestDefaults["NODE_COMPILE_CACHE"] ?: DEFAULT_NODE_COMPILE_CACHE,
+            )
         }
     }
 }

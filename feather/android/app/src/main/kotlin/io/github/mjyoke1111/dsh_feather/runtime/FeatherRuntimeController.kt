@@ -62,6 +62,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
     private var baseUrl: String? = null
     private var token: String? = null
     private var installedVersion: String? = null
+    private var cachedManifest: FeatherManifest? = null
     private var dshVersion: String? = null
     private var errorMessage: String? = null
     private var launchMethod: FeatherLaunch.LaunchMethod? = null
@@ -84,6 +85,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
         val manifest = if (version != null) FeatherRuntimeDownloader.loadInstalledManifest(app) else null
         if (version != null && manifest != null) {
             installedVersion = version
+            cachedManifest = manifest
             dshVersion = manifest.dshVersion.ifEmpty { FeatherRuntimeDownloader.DSH_VERSION }
             phase = RuntimePhase.INSTALLED
         } else {
@@ -242,6 +244,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                 val proceed = synchronized(stateLock) {
                     if (gen != operationGen) return@synchronized false
                     installedVersion = manifest.runtimeVersion
+                    cachedManifest = manifest
                     dshVersion = manifest.dshVersion.ifEmpty { FeatherRuntimeDownloader.DSH_VERSION }
                     phase = RuntimePhase.INSTALLED
                     progress = 1.0
@@ -400,6 +403,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                 val snapshot = synchronized(stateLock) {
                     activeProcess = null
                     installedVersion = null
+                    cachedManifest = null
                     dshVersion = null
                     launchMethod = null
                     downloadedBytes = 0L
@@ -420,7 +424,26 @@ class FeatherRuntimeController private constructor(private val app: Context) {
 
     private fun startInternal(callerEnv: Map<String, String>, expectedGen: Int) {
         val rootfs = FeatherRuntimeDownloader.rootfsDir(app)
-        val manifest = FeatherRuntimeDownloader.loadInstalledManifest(app)
+        val currentVer = FeatherRuntimeDownloader.installedVersion(app)
+        val manifest = if (currentVer == null) {
+            synchronized(stateLock) {
+                installedVersion = null
+                cachedManifest = null
+                dshVersion = null
+            }
+            null
+        } else {
+            val cached = synchronized(stateLock) {
+                cachedManifest?.takeIf { it.runtimeVersion == currentVer }
+            }
+            cached ?: FeatherRuntimeDownloader.loadInstalledManifest(app)?.also { loaded ->
+                synchronized(stateLock) {
+                    installedVersion = currentVer
+                    cachedManifest = loaded
+                    dshVersion = loaded.dshVersion.ifEmpty { FeatherRuntimeDownloader.DSH_VERSION }
+                }
+            }
+        }
         if (!rootfs.isDirectory || manifest == null) {
             FeatherDshService.stopForegroundEngine(app)
             synchronized(stateLock) {
@@ -577,12 +600,18 @@ class FeatherRuntimeController private constructor(private val app: Context) {
         val ver = FeatherRuntimeDownloader.installedVersion(app)
         if (ver == null) {
             installedVersion = null
+            cachedManifest = null
+            dshVersion = null
             return false
         }
+        val versionChanged = installedVersion != ver
         installedVersion = ver
-        if (dshVersion == null) {
-            dshVersion = FeatherRuntimeDownloader.loadInstalledManifest(app)
-                ?.dshVersion?.ifEmpty { FeatherRuntimeDownloader.DSH_VERSION }
+        if (versionChanged || cachedManifest == null || cachedManifest?.runtimeVersion != ver) {
+            cachedManifest = FeatherRuntimeDownloader.loadInstalledManifest(app)
+            dshVersion = cachedManifest?.dshVersion?.ifEmpty { FeatherRuntimeDownloader.DSH_VERSION }
+                ?: FeatherRuntimeDownloader.DSH_VERSION
+        } else if (dshVersion == null) {
+            dshVersion = cachedManifest?.dshVersion?.ifEmpty { FeatherRuntimeDownloader.DSH_VERSION }
                 ?: FeatherRuntimeDownloader.DSH_VERSION
         }
         return true

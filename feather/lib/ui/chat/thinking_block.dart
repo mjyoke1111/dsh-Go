@@ -25,6 +25,7 @@ class ThinkingBlock extends StatefulWidget {
 class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProviderStateMixin {
   bool? _userExpanded;
   late final AnimationController _pulse;
+  late final Animation<double> _pulseOpacity;
 
   bool get _isActivelyThinking => widget.streaming && !widget.hasAnswerText;
   bool get _expanded => _userExpanded ?? _isActivelyThinking;
@@ -33,6 +34,7 @@ class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProvider
   void initState() {
     super.initState();
     _pulse = AnimationController(vsync: this, duration: const Duration(milliseconds: 950));
+    _pulseOpacity = Tween<double>(begin: 0.35, end: 1.0).animate(_pulse);
     if (_isActivelyThinking) _pulse.repeat(reverse: true);
   }
 
@@ -74,7 +76,7 @@ class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProvider
                 children: [
                   if (active) ...[
                     FadeTransition(
-                      opacity: Tween<double>(begin: 0.35, end: 1.0).animate(_pulse),
+                      opacity: _pulseOpacity,
                       child: Container(
                         width: 7,
                         height: 7,
@@ -105,34 +107,35 @@ class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProvider
               ),
             ),
           ),
-          AnimatedCrossFade(
-            firstChild: const SizedBox.shrink(),
-            secondChild: Padding(
-              padding: const EdgeInsets.only(top: 6, left: 4),
-              child: Container(
-                width: double.infinity,
-                padding: const EdgeInsets.only(left: 12, top: 2, bottom: 2),
-                decoration: BoxDecoration(
-                  border: Border(
-                    left: BorderSide(
-                      color: active ? c.accent : c.border,
-                      width: 2,
-                    ),
-                  ),
-                ),
-                child: SelectableText(
-                  widget.reasoning.trim(),
-                  style: TextStyle(
-                    fontSize: 13,
-                    height: 1.5,
-                    color: c.inkSecondary,
-                  ),
-                ),
-              ),
-            ),
-            crossFadeState: expanded ? CrossFadeState.showSecond : CrossFadeState.showFirst,
+          AnimatedSize(
             duration: FeatherStyle.animMedium,
-            sizeCurve: FeatherStyle.animCurve,
+            curve: FeatherStyle.animCurve,
+            alignment: Alignment.topCenter,
+            child: expanded
+                ? Padding(
+                    padding: const EdgeInsets.only(top: 6, left: 4),
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.only(left: 12, top: 2, bottom: 2),
+                      decoration: BoxDecoration(
+                        border: Border(
+                          left: BorderSide(
+                            color: active ? c.accent : c.border,
+                            width: 2,
+                          ),
+                        ),
+                      ),
+                      child: SelectableText(
+                        widget.reasoning.trim(),
+                        style: TextStyle(
+                          fontSize: 13,
+                          height: 1.5,
+                          color: c.inkSecondary,
+                        ),
+                      ),
+                    ),
+                  )
+                : const SizedBox.shrink(),
           ),
         ],
       ),

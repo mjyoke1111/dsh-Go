@@ -17,9 +17,10 @@ import org.tukaani.xz.SeekableXZInputStream
 import org.tukaani.xz.XZInputStream
 
 /**
- * Dual-thread XZ block decoder for streaming tar extraction, keeping at most
- * two decoded blocks in memory at once. Automatically falls back to sequential
- * decoding for single-block archives or tight dictionary memory limits.
+ * Adaptive multi-core XZ block decoder for streaming tar extraction, keeping at
+ * most [decoders.size] decoded blocks in memory at once. Automatically falls
+ * back to sequential decoding for single-block archives, single-worker requests,
+ * or tight dictionary memory limits.
  */
 internal class ParallelXZInputStream private constructor(
     private val decoders: Array<SeekableXZInputStream>,
@@ -27,36 +28,59 @@ internal class ParallelXZInputStream private constructor(
     private val progress: LongArray,
     private val onProgress: (Long) -> Unit,
 ) : InputStream() {
-    private val workers = Array(2) { i ->
+    private val workers = Array(decoders.size) { i ->
         Executors.newSingleThreadExecutor { Thread(it, "feather-xz-$i") }
     }
-    private val pending = ArrayDeque<Future<ByteArray>>()
+    private val pending = ArrayDeque<Future<ByteArray>>(decoders.size)
+    private val recycled = ArrayDeque<ByteArray>(decoders.size)
     private var nextBlock = 0
     private var consumed = 0
     private var current: ByteArray? = null
-    private var recycled: ByteArray? = null
     private var offset = 0
     @Volatile private var closed = false
 
     init {
-        submit()
-        submit()
+        fillPending()
+    }
+
+    private fun fillPending() {
+        while (pending.size < workers.size && nextBlock < sizes.size) {
+            submit()
+        }
+    }
+
+    private fun acquireBuffer(size: Int): ByteArray? {
+        for (i in recycled.indices) {
+            if (recycled[i].size == size) {
+                return recycled.removeAt(i)
+            }
+        }
+        return null
+    }
+
+    private fun hasUpcomingSize(size: Int): Boolean {
+        val limit = minOf(nextBlock + workers.size, sizes.size)
+        for (i in nextBlock until limit) {
+            if (sizes[i] == size) return true
+        }
+        return false
     }
 
     private fun submit() {
         if (nextBlock == sizes.size) return
         val block = nextBlock++
-        val buffer = recycled
-        recycled = null
+        val blockSize = sizes[block]
+        val buffer = acquireBuffer(blockSize)
+        val workerIndex = block % workers.size
         pending.addLast(
-            workers[block % 2].submit<ByteArray> {
-                val decoder = decoders[block % 2]
+            workers[workerIndex].submit<ByteArray> {
+                val decoder = decoders[workerIndex]
                 decoder.seekToBlock(block)
-                val bytes = buffer ?: ByteArray(sizes[block])
+                val bytes = buffer ?: ByteArray(blockSize)
                 var at = 0
                 while (at < bytes.size) {
                     if (closed) throw InterruptedIOException("xz decoding cancelled")
-                    val read = decoder.read(bytes, at, minOf(64 * 1024, bytes.size - at))
+                    val read = decoder.read(bytes, at, minOf(READ_CHUNK_BYTES, bytes.size - at))
                     if (read < 0) throw IOException("truncated xz block")
                     at += read
                 }
@@ -75,7 +99,7 @@ internal class ParallelXZInputStream private constructor(
         if (len == 0) return 0
         try {
             if (current == null) {
-                if (pending.size < 2) submit()
+                fillPending()
                 if (pending.isEmpty()) return -1
                 current = pending.removeFirst().get()
                 offset = 0
@@ -86,15 +110,18 @@ internal class ParallelXZInputStream private constructor(
             offset += count
             if (offset == block.size) {
                 current = null
-                if (nextBlock < sizes.size && sizes[nextBlock] == block.size) recycled = block
+                if (recycled.size < workers.size && hasUpcomingSize(block.size)) {
+                    recycled.addLast(block)
+                }
                 onProgress(progress[consumed++])
+                fillPending()
             }
             return count
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             val cause = (e as? ExecutionException)?.cause ?: e
             try {
                 close()
-            } catch (cleanup: Exception) {
+            } catch (cleanup: Throwable) {
                 cause.addSuppressed(cleanup)
             }
             throw cause
@@ -104,32 +131,70 @@ internal class ParallelXZInputStream private constructor(
     override fun close() {
         if (closed) return
         closed = true
-        recycled = null
+        current = null
+        recycled.clear()
+        pending.clear()
         workers.forEach { it.shutdownNow() }
-        workers.forEach { it.awaitTermination(1, TimeUnit.MINUTES) }
-        try {
-            decoders[0].close()
-        } finally {
-            decoders[1].close()
+        var interrupted = false
+        for (worker in workers) {
+            try {
+                worker.awaitTermination(1, TimeUnit.MINUTES)
+            } catch (_: InterruptedException) {
+                interrupted = true
+            }
         }
+        if (interrupted) Thread.currentThread().interrupt()
+        var firstError: Throwable? = null
+        for (decoder in decoders) {
+            try {
+                decoder.close()
+            } catch (t: Throwable) {
+                if (firstError == null) firstError = t else firstError.addSuppressed(t)
+            }
+        }
+        if (firstError != null) throw firstError
     }
 
     companion object {
+        const val MAX_WORKERS = 4
+        private const val MIN_WORKERS = 2
+        private const val READ_CHUNK_BYTES = 128 * 1024
         private const val MAX_BLOCK_BYTES = 24L * 1024 * 1024
         private const val DECODER_MEMORY_KIB = 32 * 1024
 
-        fun openFile(file: File, onProgress: (Long) -> Unit = {}): InputStream =
-            open({ SeekableFileInputStream(file) }, onProgress)
+        fun workerCount(availableProcessors: Int = Runtime.getRuntime().availableProcessors()): Int =
+            availableProcessors.coerceIn(MIN_WORKERS, MAX_WORKERS)
 
-        fun open(factory: () -> SeekableInputStream, onProgress: (Long) -> Unit = {}): InputStream {
-            var first: SeekableXZInputStream? = null
-            var second: SeekableXZInputStream? = null
+        fun openFile(
+            file: File,
+            onProgress: (Long) -> Unit = {},
+            probeHeaders: Boolean = true,
+            workersCount: Int = workerCount(),
+        ): InputStream = open(
+            factory = { SeekableFileInputStream(file) },
+            onProgress = onProgress,
+            probeHeaders = probeHeaders,
+            workersCount = workersCount,
+        )
+
+        fun open(
+            factory: () -> SeekableInputStream,
+            onProgress: (Long) -> Unit = {},
+            probeHeaders: Boolean = true,
+            workersCount: Int = workerCount(),
+        ): InputStream {
+            val requestedWorkers = workersCount.coerceAtMost(MAX_WORKERS)
+            if (requestedWorkers < MIN_WORKERS) {
+                return sequential(factory, onProgress)
+            }
+            val opened = ArrayList<SeekableXZInputStream>(requestedWorkers)
             val cache = BasicArrayCache()
             try {
-                first = decoder(factory, cache)
+                val first = decoder(factory, cache)
+                opened += first
                 val count = first.blockCount
                 if (count < 2 || (0 until count).any { first.getBlockSize(it) !in 1..MAX_BLOCK_BYTES }) {
-                    first.close()
+                    closeAllQuietly(opened)
                     return sequential(factory, onProgress)
                 }
                 val sizes = IntArray(count) { first.getBlockSize(it).toInt() }
@@ -137,29 +202,36 @@ internal class ParallelXZInputStream private constructor(
                 val progress = LongArray(count) { block ->
                     if (block + 1 < count) first.getBlockCompPos(block + 1) else totalLen
                 }
-                // Probe every block header before tar writes anything to disk.
-                repeat(count) { block ->
-                    first.seekToBlock(block)
-                    first.read()
+                if (probeHeaders) {
+                    // Probe every block header before tar writes anything to disk.
+                    repeat(count) { block ->
+                        first.seekToBlock(block)
+                        first.read()
+                    }
                 }
-                second = decoder(factory, cache)
-                return ParallelXZInputStream(arrayOf(first, second), sizes, progress, onProgress)
+                val actualWorkers = minOf(requestedWorkers, count)
+                repeat(actualWorkers - 1) {
+                    opened += decoder(factory, cache)
+                }
+                return ParallelXZInputStream(opened.toTypedArray(), sizes, progress, onProgress)
             } catch (_: MemoryLimitException) {
-                first?.close()
-                second?.close()
+                closeAllQuietly(opened)
                 return sequential(factory, onProgress)
             } catch (e: Throwable) {
-                try {
-                    first?.close()
-                } catch (cleanup: Exception) {
-                    e.addSuppressed(cleanup)
-                }
-                try {
-                    second?.close()
-                } catch (cleanup: Exception) {
-                    e.addSuppressed(cleanup)
+                for (d in opened) {
+                    try {
+                        d.close()
+                    } catch (cleanup: Throwable) {
+                        e.addSuppressed(cleanup)
+                    }
                 }
                 throw e
+            }
+        }
+
+        private fun closeAllQuietly(decoders: List<SeekableXZInputStream>) {
+            for (d in decoders) {
+                runCatching { d.close() }
             }
         }
 

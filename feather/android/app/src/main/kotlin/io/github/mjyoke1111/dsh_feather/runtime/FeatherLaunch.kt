@@ -510,8 +510,21 @@ object FeatherLaunch {
             val mount = mounts.firstOrNull { path == it.guest || path.startsWith("${it.guest}/") }
             return if (mount == null) rootPath + path else mount.host + path.removePrefix(mount.guest)
         }
-        for (key in listOf("HOME", "DSH_HOME", "DSH_AGENTS_HOME", "TMPDIR", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE")) {
-            directEnv[key]?.let { directEnv[key] = hostPath(it) }
+        for (key in listOf(
+            "HOME",
+            "DSH_HOME",
+            "DSH_AGENTS_HOME",
+            "TMPDIR",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+            "NODE_COMPILE_CACHE",
+        )) {
+            directEnv[key]?.let { value ->
+                if (value.isNotEmpty()) directEnv[key] = hostPath(value)
+            }
+        }
+        directEnv["NODE_COMPILE_CACHE"]?.takeIf { it.isNotBlank() }?.let { cachePath ->
+            runCatching { File(cachePath).mkdirs() }
         }
         directEnv["SSL_CERT_DIR"]?.let { directEnv["SSL_CERT_DIR"] = it.split(':').joinToString(":", transform = ::hostPath) }
         directEnv["HOME"] = directEnv["HOME"] ?: "$rootPath/root"
@@ -888,8 +901,12 @@ object FeatherLaunch {
 
     private fun writeAtomic(file: File, text: String, executable: Boolean = false) {
         val bytes = text.toByteArray(Charsets.UTF_8)
-        if (Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) && file.readBytes().contentEquals(bytes)) {
-            if (executable) check(file.setExecutable(true, true))
+        if (Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+            runCatching { file.readBytes().contentEquals(bytes) }.getOrDefault(false)
+        ) {
+            if (executable && !file.canExecute()) {
+                check(file.setExecutable(true, true))
+            }
             return
         }
         val temp = File.createTempFile(".feather-direct-", ".tmp", file.parentFile)

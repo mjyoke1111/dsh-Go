@@ -1,0 +1,171 @@
+# Fast cached CI & SemVer 2.0.0 release workflow for DSH Feather v2 (`feather/`).
+name: DSH Feather CI & Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'feather/**'
+      - 'packages/dsh_client/**'
+      - 'packages/dartssh2/**'
+      - 'tooling/build-feather.sh'
+      - '.github/workflows/feather-ci.yml'
+    tags:
+      - 'v2.*'
+  pull_request:
+    paths:
+      - 'feather/**'
+      - 'packages/dsh_client/**'
+      - 'packages/dartssh2/**'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish signed arm64 APK + SHA256SUMS.txt to GitHub Releases'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: feather-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  FLUTTER_VERSION: 3.47.7
+  GRADLE_VERSION: 9.3.1
+  DSH_MAVEN_MIRRORS: 0
+  TZ: Asia/Shanghai
+
+jobs:
+  verify-and-build:
+    if: github.repository != 'ccch1mneyyy/dsh-Go'
+    name: Analyze, Test & Build arm64 APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-read-only: false
+
+      - name: Restore cached arm64 PRoot/Tawcroot native helpers
+        id: helpers-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            runtime/out/arm64-v8a/jniLibs/arm64-v8a
+            runtime/out-tawcroot/jniLibs/arm64-v8a
+          key: feather-native-helpers-arm64-v1-${{ hashFiles('runtime/tawcroot/source.json') }}
+
+      - name: Fetch 5 tiny arm64 native helpers (~0.25 MB)
+        if: steps.helpers-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, urllib.request, zipfile
+          url = "https://github.com/mjyoke1111/dsh-Go/releases/download/v1.7.0-dev.de1d9fe/dsh-go-dev-1.7.0-dev.de1d9fe-arm64.apk"
+          tmp = pathlib.Path("/tmp/helpers-src.apk")
+          urllib.request.urlretrieve(url, tmp)
+          rt_jni = pathlib.Path("runtime/out/arm64-v8a/jniLibs/arm64-v8a")
+          tc_jni = pathlib.Path("runtime/out-tawcroot/jniLibs/arm64-v8a")
+          rt_jni.mkdir(parents=True, exist_ok=True)
+          tc_jni.mkdir(parents=True, exist_ok=True)
+          want = {"libproot.so", "libproot-loader.so", "libtalloc.so", "libandroid-shmem.so"}
+          found = 0
+          with zipfile.ZipFile(tmp) as z:
+              for name in z.namelist():
+                  base = pathlib.Path(name).name
+                  if name.startswith("lib/arm64-v8a/") and base in want:
+                      (rt_jni / base).write_bytes(z.read(name))
+                      found += 1
+                  elif name == "lib/arm64-v8a/libtawcroot.so":
+                      (tc_jni / base).write_bytes(z.read(name))
+                      found += 1
+          tmp.unlink()
+          assert found == 5, f"Expected 5 native helpers, extracted {found}"
+          PY
+
+      - name: Flutter pub get, analyze & unit/widget tests
+        working-directory: feather
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter analyze
+          flutter test
+
+      - name: Kotlin JUnit 4 unit tests
+        working-directory: feather/android
+        run: |
+          set -euo pipefail
+          gradle wrapper --gradle-version "${GRADLE_VERSION}" --no-daemon
+          ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Configure persistent signing key (when secrets are present)
+        if: env.HAS_SIGNING == 'true'
+        env:
+          HAS_SIGNING: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/feather-release.jks"
+          chmod 600 "$RUNNER_TEMP/feather-release.jks"
+          cat > feather/android/key.properties <<EOF
+          storeFile=$RUNNER_TEMP/feather-release.jks
+          storePassword=$ANDROID_KEYSTORE_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          keyPassword=$ANDROID_KEY_PASSWORD
+          EOF
+          chmod 600 feather/android/key.properties
+
+      - name: Build, audit & package release arm64 APK
+        run: bash tooling/build-feather.sh --skip-analyze --skip-tests --out dist
+
+      - name: Shred temporary signing files
+        if: always()
+        run: rm -f feather/android/key.properties "$RUNNER_TEMP/feather-release.jks"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: dsh-feather-android-arm64
+          path: dist/*
+          retention-days: 14
+
+      - name: Publish SemVer GitHub Release
+        if: github.ref_type == 'tag' || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          pub_ver=$(sed -n 's/^version:[[:space:]]*\([^+[:space:]]*\).*/\1/p' feather/pubspec.yaml | head -n1)
+          tag="v${pub_ver}"
+          apk="dist/dsh-feather-${tag}-android-arm64.apk"
+          pre_flag=()
+          if [[ "$pub_ver" == *-* ]]; then
+            pre_flag+=(--prerelease)
+          fi
+          gh release create "$tag" "$apk" dist/SHA256SUMS.txt \
+            --title "DSH Feather ${tag}" \
+            --generate-notes \
+            "${pre_flag[@]}" \
+            || gh release upload "$tag" "$apk" dist/SHA256SUMS.txt --clobber

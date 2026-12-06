@@ -143,6 +143,8 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
           newClient = await DshClient.connect(
             baseUri: Uri.parse(baseUrl),
             token: token,
+            backgroundSessionLists: true,
+            backgroundLists: true,
           );
 
         case HostKind.directHttp:
@@ -150,6 +152,8 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
           newClient = await DshClient.connect(
             baseUri: resolved.baseUri,
             token: resolved.token,
+            backgroundSessionLists: true,
+            backgroundLists: true,
           );
 
         case HostKind.sshTunnel:
@@ -183,6 +187,8 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
             baseUri: newTunnel.localBaseUri,
             token: remoteToken,
             hostHeader: '127.0.0.1:${host.remotePort}',
+            backgroundSessionLists: true,
+            backgroundLists: true,
           );
       }
 
