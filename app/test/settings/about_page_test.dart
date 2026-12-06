@@ -245,7 +245,10 @@ void main() {
       ];
       for (final (key, _) in links) {
         final row = find.byKey(ValueKey(key));
-        await tester.scrollUntilVisible(row, 200, scrollable: scrollable);
+        if (row.evaluate().isEmpty) {
+          await tester.scrollUntilVisible(row, 200, scrollable: scrollable);
+        }
+        await tester.ensureVisible(row);
         await tester.pumpAndSettle();
         await tester.tap(row);
         await tester.pumpAndSettle();

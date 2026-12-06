@@ -5,7 +5,6 @@
 
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:archive/archive.dart' show getCrc32;
 import 'package:dsh_app/pets/pet_mood.dart';
