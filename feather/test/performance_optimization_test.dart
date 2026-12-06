@@ -31,15 +31,16 @@ void main() {
       final splitter = FeatherMarkdownSplitter(minBlockLength: 400);
       final buf = StringBuffer();
       for (var i = 0; i < 6; i++) {
-        buf.writeln('Paragraph $i: ${'DSH Feather streams smoothly at 120fps. ' * 6}');
-        buf.writeln();
+        if (i > 0) buf.write('\n\n');
+        buf.write('Paragraph $i: ${'DSH Feather streams smoothly at 120fps. ' * 6}');
       }
       final firstSnapshot = buf.toString();
       final firstBlocks = splitter.update(firstSnapshot);
       expect(firstBlocks.length, greaterThanOrEqualTo(2));
 
-      // Simulate streaming tokens appended to the tail.
-      final secondSnapshot = '${firstSnapshot}Streaming tail token chunk 1 and more words.';
+      // 1. Streaming tokens appended inside the live tail paragraph keep block count
+      //    and preserve exact String identity for every settled prefix block.
+      final secondSnapshot = '$firstSnapshot Streaming tail token chunk 1 and more words.';
       final secondBlocks = splitter.update(secondSnapshot);
       expect(secondBlocks.length, firstBlocks.length);
       for (var i = 0; i < firstBlocks.length - 1; i++) {
@@ -49,11 +50,25 @@ void main() {
           reason: 'Settled prefix block $i must keep exact String identity',
         );
       }
-      expect(secondBlocks.join(), secondSnapshot.replaceAll('\n\n', '\n\n'));
+      expect(secondBlocks.join(), secondSnapshot);
       expect(secondBlocks.last, contains('Streaming tail token chunk 1'));
 
-      // Identical source returns cached result list in O(1).
-      expect(identical(splitter.update(secondSnapshot), secondBlocks), isTrue);
+      // 2. Starting a new paragraph past minBlockLength opens a new tail block
+      //    while keeping earlier settled prefix blocks identical.
+      final thirdSnapshot = '$secondSnapshot\n\nNext paragraph opening a fresh tail block.';
+      final thirdBlocks = splitter.update(thirdSnapshot);
+      expect(thirdBlocks.length, greaterThanOrEqualTo(secondBlocks.length));
+      for (var i = 0; i < secondBlocks.length - 1; i++) {
+        expect(
+          identical(thirdBlocks[i], secondBlocks[i]),
+          isTrue,
+          reason: 'Settled prefix block $i must stay identical across new block cuts',
+        );
+      }
+      expect(thirdBlocks.join(), thirdSnapshot);
+
+      // 3. Identical source returns cached result list in O(1).
+      expect(identical(splitter.update(thirdSnapshot), thirdBlocks), isTrue);
     });
 
     test('never splits inside unclosed code fence, display math, or reference-definition documents', () {
