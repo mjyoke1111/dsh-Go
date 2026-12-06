@@ -1,4 +1,5 @@
 import '../l10n/l10n.dart';
+import 'feather_ui_flags.dart';
 
 /// Build-time app metadata.
 ///
@@ -14,9 +15,29 @@ abstract final class AppInfo {
     return parts.length == 2 ? '${parts[0]} (${parts[1]})' : version;
   }
 
+  /// DSH Feather display name (used when [FeatherUiFlags.minimalShell] is enabled at app startup).
+  static const featherName = 'DSH Feather';
+
+  /// Upstream DSH Go display name (retained when [FeatherUiFlags.minimalShell] is false so
+  /// upstream golden baselines stay byte-identical).
+  static const upstreamName = 'DSH Go';
+
   /// The app's name as the phone shows it: launcher, Recents, notifications, system
   /// settings, the licence page. Matches `android:label` in AndroidManifest.xml.
-  static const name = 'DSH Go';
+  static String get name => FeatherUiFlags.minimalShell ? featherName : upstreamName;
+
+  /// Tagline displayed in DSH Feather branding & attribution surfaces.
+  static const tagline = 'Inspired by DeepSeek Harness';
+
+  /// Fork repository (DSH Feather) and upstream attribution links.
+  static const forkRepo = 'mjyoke1111/dsh-Go';
+  static const forkRepoUrl = 'https://github.com/$forkRepo';
+  static const upstreamRepo = 'ccch1mneyyy/dsh-Go';
+  static const upstreamRepoUrl = 'https://github.com/$upstreamRepo';
+  static const deepseekHarnessRepo = 'deepseek-ai/deepseek-harness';
+  static const deepseekHarnessUrl = 'https://github.com/$deepseekHarnessRepo';
+  static const licenseName = 'AGPL-3.0';
+  static const licenseUrl = 'https://github.com/$forkRepo/blob/main/LICENSE';
 
   /// The in-app wordmark: the drawer's lockup, the welcome page and the brand mark's
   /// spoken label.

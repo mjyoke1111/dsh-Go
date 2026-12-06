@@ -10,12 +10,13 @@ import '../../l10n/l10n.dart';
 import '../../share_code/conversation_redact.dart' show redactText;
 import '../../state/app_notes.dart';
 import '../../state/chat_state.dart';
-import '../../update/update_config.dart' show updateRepo;
 import '../chat/dsh_ui/dsh_ui.dart';
 import '../chat/run_info.dart' show formatSpan;
 
-/// The project page every card's QR code and footer point at.
-const dshGoProjectUrl = 'https://github.com/$updateRepo';
+/// The project page every card's QR code and footer point at by default
+/// (retained for upstream share-card golden baselines; [ShareCard] resolves
+/// this to [AppInfo.forkRepoUrl] when `FeatherUiFlags.minimalShell` is on).
+const dshGoProjectUrl = 'https://github.com/ccch1mneyyy/dsh-go';
 
 /// One piece of a share card's body.
 @immutable

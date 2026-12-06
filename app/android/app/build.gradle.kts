@@ -20,9 +20,9 @@ val hasWholeReleaseKey = listOf("storeFile", "keyAlias").all { !keyProps.getProp
     file(keyProps.getProperty("storeFile")).exists()
 
 // Side-by-side builds:
-// - `--side` (DSH_SIDE_BUILD=1): local dev/test build (.test, "DSH Go 测试").
-// - `--run`  (DSH_RUN_BUILD=1): public preview track (.run, "DSH Run", own icon tint & update feed).
-// - `--dev`  (DSH_DEV_BUILD=1): fork side-by-side dev build (.dev, "DSH Go Dev", teal icon tint).
+// - `--side` (DSH_SIDE_BUILD=1): local dev/test build (.test, "DSH Feather 测试").
+// - `--run`  (DSH_RUN_BUILD=1): public preview track (.run, "DSH Feather Run", own icon tint & update feed).
+// - `--dev`  (DSH_DEV_BUILD=1): fork side-by-side dev build (.dev, "DSH Feather Dev", teal icon tint).
 // All install next to the released app with their own data directory.
 val sideBuild = providers.environmentVariable("DSH_SIDE_BUILD").orNull == "1"
 val runBuild = providers.environmentVariable("DSH_RUN_BUILD").orNull == "1"
@@ -47,14 +47,14 @@ abstract class VariantResources : DefaultTask() {
 
     @TaskAction
     fun write() {
-        val main = "android:targetPackage=\"io.github.ccch1mneyyy.dsh_app\""
+        val main = "android:targetPackage=\"io.github.mjyoke1111.dsh_feather\""
         val text = sourceShortcuts.get().asFile.readText()
         check(main in text) { "shortcuts.xml no longer names the package as $main" }
         val root = outputDir.get().asFile
         val xmlDir = root.resolve("xml")
         xmlDir.mkdirs()
         xmlDir.resolve("shortcuts.xml").writeText(
-            text.replace(main, "android:targetPackage=\"io.github.ccch1mneyyy.dsh_app${suffix.get()}\""))
+            text.replace(main, "android:targetPackage=\"io.github.mjyoke1111.dsh_feather${suffix.get()}\""))
         when (iconBackgroundKind.get()) {
             "run" -> {
                 val drawableDir = root.resolve("drawable")
@@ -62,7 +62,7 @@ abstract class VariantResources : DefaultTask() {
                 drawableDir.resolve("ic_launcher_background.xml").writeText(
                     """
                     <?xml version="1.0" encoding="utf-8"?>
-                    <!-- DSH Run adaptive launcher background: warm amber-coral gradient to distinguish from DSH Go's blue. -->
+                    <!-- DSH Feather Run adaptive launcher background: warm amber-coral gradient to distinguish from DSH Feather's blue. -->
                     <vector xmlns:android="http://schemas.android.com/apk/res/android"
                         xmlns:aapt="http://schemas.android.com/aapt"
                         android:width="108dp"
@@ -92,7 +92,7 @@ abstract class VariantResources : DefaultTask() {
                 drawableDir.resolve("ic_launcher_background.xml").writeText(
                     """
                     <?xml version="1.0" encoding="utf-8"?>
-                    <!-- DSH Go Dev adaptive launcher background: teal-emerald gradient to distinguish from DSH Go's blue and DSH Run's amber. -->
+                    <!-- DSH Feather Dev adaptive launcher background: teal-emerald gradient to distinguish from DSH Feather's blue and DSH Feather Run's amber. -->
                     <vector xmlns:android="http://schemas.android.com/apk/res/android"
                         xmlns:aapt="http://schemas.android.com/aapt"
                         android:width="108dp"
@@ -154,13 +154,13 @@ android {
     }
 
     defaultConfig {
-        applicationId = "io.github.ccch1mneyyy.dsh_app"
+        applicationId = "io.github.mjyoke1111.dsh_feather"
         if (variantSuffix.isNotEmpty()) applicationIdSuffix = variantSuffix
         manifestPlaceholders["appLabel"] = when {
-            devBuild -> "DSH Go Dev"
-            runBuild -> "DSH Run"
-            sideBuild -> "DSH Go 测试"
-            else -> "DSH Go"
+            devBuild -> "DSH Feather Dev"
+            runBuild -> "DSH Feather Run"
+            sideBuild -> "DSH Feather 测试"
+            else -> "DSH Feather"
         }
         // java.nio.file (symlinks while unpacking the rootfs) needs API 26.
         minSdk = 26
@@ -202,11 +202,13 @@ android {
         // nativeLibraryDir so they can be executed.
         jniLibs {
             useLegacyPackaging = true
-            // sherpa_onnx_android_* 1.13.4 and ORT Android 1.27.0 each ship an ORT 1.27.0
-            // (sherpa's own build): either serves both, with the same exports.
-            pickFirsts += "**/libonnxruntime.so"
-            // Dart uses the Sherpa C API; the C++ wrapper has no app consumer.
-            excludes += "lib/*/libsherpa-onnx-cxx-api.so"
+            // DSH Feather strips on-device ONNX Runtime and Sherpa-ONNX native libs;
+            // pubspec.yaml/lock stay intact for lockfile CI while callers use energy gate / OS SpeechRecognizer.
+            excludes += listOf(
+                "**/libonnxruntime.so",
+                "**/libsherpa-onnx-c-api.so",
+                "**/libsherpa-onnx-cxx-api.so",
+            )
             // Keep the Termux binaries byte-identical to runtime/out (their hashes are in the manifest).
             keepDebugSymbols += listOf("**/libproot.so", "**/libproot-loader.so", "**/libtalloc.so", "**/libandroid-shmem.so", "**/libtawcroot.so")
         }
@@ -269,18 +271,7 @@ flutter {
     source = "../.."
 }
 
-// Local JVM tests need the desktop JNI library, not Android's classes.jar.
-configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.configureEach {
-    exclude(group = "com.microsoft.onnxruntime", module = "onnxruntime-android")
-}
-
 dependencies {
-    // MIT. 1.27.0 exactly: sherpa-onnx 1.13.4 (pubspec.yaml) links ORT 1.27.0's symbols.
-    // 1.23.2 crashed on Snapdragon 8 Elite with Android 16 (SME, onnxruntime#27884).
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.27.0")
-    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.27.0")
-    // Bundled Chinese OCR. SDK statistics disclosed separately; initialization is opt-in per use.
-    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     testImplementation("junit:junit:4.13.2")
     // Android stubs do not implement JSONObject in local JVM upgrade tests.
     testImplementation("org.json:json:20240303")

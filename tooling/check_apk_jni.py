@@ -9,11 +9,20 @@ import zipfile
 
 
 REQUIRED_CLASSES = {
-    "Lai/onnxruntime/OrtException;",
-    "Lai/onnxruntime/OrtSession;",
-    "Lai/onnxruntime/OnnxTensor;",
-    "Lai/onnxruntime/TensorInfo;",
+    "Lcom/google/mlkit/common/MlKit;",
+    "Lio/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedDisplayMain;",
+    "Lorg/conscrypt/Conscrypt;",
 }
+
+FORBIDDEN_NATIVE_LIBS = {
+    "libonnxruntime.so",
+    "libsherpa-onnx-c-api.so",
+    "libsherpa-onnx-cxx-api.so",
+}
+
+FORBIDDEN_ASSET_PREFIXES = (
+    "assets/speech/",
+)
 
 
 class ApkJniError(ValueError):
@@ -67,7 +76,15 @@ def check_apk_jni(path: Path) -> None:
     defined = set()
     try:
         with zipfile.ZipFile(path) as apk:
-            dex_files = [name for name in apk.namelist() if re.fullmatch(r"classes(?:[2-9]|[1-9][0-9]+)?\.dex", name)]
+            names = apk.namelist()
+            forbidden = sorted(
+                name for name in names
+                if (name.startswith("lib/") and Path(name).name in FORBIDDEN_NATIVE_LIBS)
+                or any(name.startswith(prefix) for prefix in FORBIDDEN_ASSET_PREFIXES)
+            )
+            if forbidden:
+                raise ApkJniError("APK contains stripped native/speech bloat: " + ", ".join(forbidden))
+            dex_files = [name for name in names if re.fullmatch(r"classes(?:[2-9]|[1-9][0-9]+)?\.dex", name)]
             if not dex_files:
                 raise ApkJniError("APK contains no classes*.dex")
             for name in dex_files:

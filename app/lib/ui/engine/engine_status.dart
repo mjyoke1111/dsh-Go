@@ -15,6 +15,10 @@ bool isLocalStartupFailure(RuntimeStatus status) =>
     (status.phase == RuntimePhase.stopping || status.phase == RuntimePhase.error) &&
     (status.error?.trim().startsWith('start failed:') ?? false);
 
+/// Calm neutral status label when the local engine is stopped due to
+/// auto-hibernation.
+String hibernatedStatusLabel([L10n? l10n]) => (l10n ?? appL10n).localeName == 'en' ? 'Hibernated' : '休眠中';
+
 /// How the local engine's state reads in the UI. Colour is never the
 /// only signal: every dot comes with one of these labels.
 class EngineStatusView {
@@ -23,7 +27,7 @@ class EngineStatusView {
   final StatusTone tone;
   final String label;
 
-  factory EngineStatusView.of(LocalRuntimeState state) {
+  factory EngineStatusView.of(LocalRuntimeState state, {bool hibernated = false}) {
     final status = state.status;
     if (!state.available) return EngineStatusView(StatusTone.idle, appL10n.localEnvUnsupported);
     final startupFailure = isLocalStartupFailure(status);
@@ -37,7 +41,11 @@ class EngineStatusView {
       ),
       RuntimePhase.installed => EngineStatusView(
         StatusTone.idle,
-        status.inSafeMode ? appL10n.phoneEngineStoppedSafe : appL10n.commonStopped,
+        status.inSafeMode
+            ? appL10n.phoneEngineStoppedSafe
+            : hibernated
+            ? hibernatedStatusLabel()
+            : appL10n.commonStopped,
       ),
       RuntimePhase.starting => EngineStatusView(
         StatusTone.busy,
@@ -120,9 +128,10 @@ String? humanizeRuntimeError(String? raw) {
 
 /// Compact status chip: `● 本机 · 运行中`.
 class EngineStatusChip extends StatelessWidget {
-  const EngineStatusChip({super.key, required this.state, this.onTap, this.prefix});
+  const EngineStatusChip({super.key, required this.state, this.hibernated = false, this.onTap, this.prefix});
 
   final LocalRuntimeState state;
+  final bool hibernated;
   final VoidCallback? onTap;
   final String? prefix;
 
@@ -130,7 +139,7 @@ class EngineStatusChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final prefix = this.prefix ?? l10n.commonThisPhone;
-    final view = EngineStatusView.of(state);
+    final view = EngineStatusView.of(state, hibernated: hibernated);
     final theme = Theme.of(context);
     return Semantics(
       button: onTap != null,

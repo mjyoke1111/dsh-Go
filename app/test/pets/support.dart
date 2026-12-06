@@ -1,11 +1,13 @@
-// Shared setup for the pet tests: the shipped packs read straight from disk,
-// sheets decoded ahead (decoding needs real async), and a chat-bottom
-// harness: a page with a list stand-in, the run strip, the composer and the
-// pet stage over them, as on the chat page.
+// Shared setup for the pet tests: synthetic in-memory pack fixtures (no bundled
+// mascot art required on disk), sheets decoded ahead, and a chat-bottom harness:
+// a page with a list stand-in, the run strip, the composer and the pet stage
+// over them, as on the chat page.
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:archive/archive.dart' show getCrc32;
 import 'package:dsh_app/pets/pet_mood.dart';
 import 'package:dsh_app/pets/pet_pack.dart';
 import 'package:dsh_app/pets/pet_prefs.dart';
@@ -28,14 +30,409 @@ import 'package:flutter_test/flutter_test.dart';
 
 export '../chat/support/harness.dart' show testApp, usePhoneView, testTheme;
 
-/// A shipped pack, from `assets/pets/<id>/pack.json`.
-PetPack diskPack(String id) =>
-    PetPack.parse(jsonDecode(File('assets/pets/$id/pack.json').readAsStringSync()) as Map<String, Object?>);
+Map<String, Object?> _animJson(
+  String name, {
+  required int x,
+  required int y,
+  required int w,
+  required int h,
+  required int scale,
+  int cols = 4,
+  int count = 4,
+  int ms = 400,
+  bool loop = true,
+}) {
+  final step = ms ~/ count;
+  return {
+    'sheet': '$name.png',
+    'frameW': w * scale,
+    'frameH': h * scale,
+    'cols': cols,
+    'box': {'x': x, 'y': y, 'w': w, 'h': h},
+    'loop': loop,
+    'ms': step * count,
+    'frames': [
+      for (var i = 0; i < count; i++) {'i': i, 'ms': step},
+    ],
+  };
+}
+
+/// Synthetic in-memory manifest matching the runtime pet-pack schema for test
+/// pack [id] (`deepy-whale`, `whale-girl`, or `pink-fish`).
+Map<String, Object?> diskPackJson(String id) => switch (id) {
+  'deepy-whale' => {
+    'schema': 1,
+    'id': 'deepy-whale',
+    'name': 'Deepy 小鲸鱼',
+    'author': 'DSH-TUI',
+    'license': 'Synthetic test fixture',
+    'pixelArt': true,
+    'scale': 5,
+    'canvas': {'w': 52, 'h': 52},
+    'anchor': {'x': 28, 'baseline': 48},
+    'contentBox': {'x': 12, 'y': 26, 'w': 36, 'h': 22},
+    'hitBoxes': {
+      'default': {'x': 12, 'y': 26, 'w': 33, 'h': 22},
+      'wide': {'x': 8, 'y': 18, 'w': 44, 'h': 31},
+      'sleeping': {'x': 7, 'y': 23, 'w': 39, 'h': 25},
+      'byAnim': {
+        'typing': {'x': 0, 'y': 26, 'w': 52, 'h': 23},
+        'conducting': {'x': 3, 'y': 27, 'w': 39, 'h': 22},
+        'react-drag': {'x': 12, 'y': 6, 'w': 37, 'h': 26},
+      },
+      'wideAnims': [
+        'idle-spout',
+        'building',
+        'music',
+        'error',
+        'happy',
+        'notification',
+        'carrying',
+        'waking',
+        'roam-hop',
+        'react-double',
+      ],
+      'sleepingAnims': ['sleeping'],
+    },
+    'animations': {
+      'idle': _animJson('idle', x: 12, y: 26, w: 36, h: 24, scale: 5, ms: 2400),
+      'idle-look': _animJson('idle-look', x: 11, y: 11, w: 37, h: 39, scale: 5, ms: 3400),
+      'idle-spout': _animJson('idle-spout', x: 8, y: 17, w: 39, h: 33, scale: 5, ms: 3200),
+      'thinking': _animJson('thinking', x: 0, y: 6, w: 47, h: 44, scale: 5, ms: 2400),
+      'typing': _animJson('typing', x: 0, y: 17, w: 52, h: 33, scale: 5, ms: 2400),
+      'building': _animJson('building', x: 2, y: 0, w: 50, h: 50, scale: 5, ms: 2400),
+      'music': _animJson('music', x: 2, y: 10, w: 48, h: 40, scale: 5, ms: 1600),
+      'conducting': _animJson('conducting', x: 1, y: 0, w: 51, h: 50, scale: 5, ms: 2400),
+      'error': _animJson('error', x: 4, y: 17, w: 45, h: 33, scale: 5, ms: 2400),
+      'happy': _animJson('happy', x: 0, y: 5, w: 52, h: 45, scale: 5, ms: 2600),
+      'notification': _animJson('notification', x: 3, y: 7, w: 47, h: 43, scale: 5, ms: 1600),
+      'compacting': _animJson('compacting', x: 2, y: 14, w: 46, h: 36, scale: 5, ms: 2800),
+      'carrying': _animJson('carrying', x: 9, y: 18, w: 40, h: 32, scale: 5, ms: 1600),
+      'sleeping': _animJson('sleeping', x: 2, y: 2, w: 44, h: 48, scale: 5, ms: 3200),
+      'waking': _animJson('waking', x: 8, y: 4, w: 44, h: 46, scale: 5, ms: 1500, loop: false),
+      'roam-hop': _animJson('roam-hop', x: 10, y: 20, w: 37, h: 30, scale: 5, ms: 1200),
+      'react-left': _animJson('react-left', x: 1, y: 16, w: 50, h: 34, scale: 5, ms: 2000, loop: false),
+      'react-right': _animJson('react-right', x: 8, y: 16, w: 44, h: 34, scale: 5, ms: 2000, loop: false),
+      'react-double': _animJson('react-double', x: 9, y: 17, w: 43, h: 33, scale: 5, ms: 2400, loop: false),
+      'react-drag': _animJson('react-drag', x: 10, y: 4, w: 41, h: 46, scale: 5, ms: 1200),
+    },
+    'idlePool': {
+      'everyMs': {'mean': 120000, 'min': 45000, 'max': 300000},
+      'anims': [
+        {'anim': 'idle-look', 'ms': 6800, 'weight': 1},
+        {'anim': 'idle-spout', 'ms': 6400, 'weight': 1},
+      ],
+    },
+    'states': {
+      'idle': ['idle'],
+      'thinking': ['thinking'],
+      'working': ['typing'],
+      'juggling': ['music'],
+      'error': ['error'],
+      'attention': ['happy'],
+      'notification': ['notification'],
+      'sweeping': ['compacting'],
+      'carrying': ['carrying'],
+      'sleeping': ['sleeping'],
+      'waking': ['waking'],
+      'roam': ['roam-hop'],
+    },
+    'bonus': <String, Object?>{},
+    'tiers': {
+      'working': [
+        {'min': 3, 'anim': 'building'},
+        {'min': 2, 'anim': 'music'},
+        {'min': 1, 'anim': 'typing'},
+      ],
+      'juggling': [
+        {'min': 2, 'anim': 'conducting'},
+        {'min': 1, 'anim': 'music'},
+      ],
+    },
+    'timings': {
+      'minDisplay': {
+        'attention': 5200,
+        'error': 4800,
+        'sweeping': 5600,
+        'notification': 3200,
+        'carrying': 3200,
+        'working': 1000,
+        'thinking': 1000,
+      },
+      'autoReturn': {'attention': 5200, 'error': 4800, 'sweeping': 300000, 'carrying': 3200},
+      'wakeMs': 1500,
+    },
+    'reactions': {
+      'tapLeft': 'react-left',
+      'tapRight': 'react-right',
+      'tickle': 'react-double',
+      'drag': 'react-drag',
+    },
+    'roam': {'anim': 'roam-hop', 'faces': 'left'},
+    'sleep': {'afterMs': 60000},
+  },
+  'whale-girl' => {
+    'schema': 1,
+    'id': 'whale-girl',
+    'name': '鲸娘',
+    'author': 'DSH-TUI',
+    'license': 'Synthetic test fixture',
+    'pixelArt': true,
+    'scale': 1,
+    'canvas': {'w': 69, 'h': 66},
+    'anchor': {'x': 35.5, 'baseline': 60},
+    'contentBox': {'x': 12, 'y': 12, 'w': 52, 'h': 49},
+    'hitBoxes': {
+      'default': {'x': 13, 'y': 12, 'w': 50, 'h': 48},
+      'wide': {'x': 10, 'y': 12, 'w': 53, 'h': 48},
+      'sleeping': {'x': 12, 'y': 12, 'w': 51, 'h': 49},
+      'byAnim': {
+        'swim': {'x': 2, 'y': 12, 'w': 66, 'h': 54},
+      },
+      'wideAnims': ['typing'],
+      'sleepingAnims': ['sleeping'],
+    },
+    'animations': {
+      'idle': _animJson('idle', x: 12, y: 12, w: 52, h: 49, scale: 1, ms: 2000),
+      'idle-look': _animJson('idle-look', x: 13, y: 10, w: 51, h: 51, scale: 1, ms: 2000),
+      'idle-spout': _animJson('idle-spout', x: 12, y: 4, w: 52, h: 57, scale: 1, ms: 2000),
+      'thinking': _animJson('thinking', x: 12, y: 1, w: 55, h: 60, scale: 1, ms: 2000),
+      'typing': _animJson('typing', x: 10, y: 4, w: 53, h: 57, scale: 1, ms: 2000),
+      'building': _animJson('building', x: 0, y: 2, w: 63, h: 59, scale: 1, ms: 2000),
+      'music': _animJson('music', x: 8, y: 11, w: 55, h: 50, scale: 1, ms: 1200),
+      'conducting': _animJson('conducting', x: 0, y: 1, w: 68, h: 60, scale: 1, ms: 1800),
+      'error': _animJson('error', x: 7, y: 3, w: 57, h: 57, scale: 1, ms: 1480),
+      'happy': _animJson('happy', x: 5, y: 6, w: 59, h: 55, scale: 1, ms: 1520),
+      'smile-hearts': _animJson('smile-hearts', x: 7, y: 11, w: 57, h: 50, scale: 1, ms: 1600),
+      'thumbs-up': _animJson('thumbs-up', x: 9, y: 11, w: 55, h: 50, scale: 1, ms: 1960),
+      'notification': _animJson('notification', x: 12, y: 8, w: 52, h: 52, scale: 1, ms: 880),
+      'compacting': _animJson('compacting', x: 1, y: 2, w: 66, h: 59, scale: 1, ms: 1720),
+      'carrying': _animJson('carrying', x: 0, y: 12, w: 64, h: 49, scale: 1, ms: 1120),
+      'sleeping': _animJson('sleeping', x: 12, y: 4, w: 51, h: 57, scale: 1, ms: 1960),
+      'waking': _animJson('waking', x: 9, y: 11, w: 55, h: 50, scale: 1, ms: 1880, loop: false),
+      'swim': _animJson('swim', x: 2, y: 11, w: 66, h: 55, scale: 1, ms: 1200),
+      'poke-left': _animJson('poke-left', x: 12, y: 8, w: 51, h: 52, scale: 1, ms: 2120, loop: false),
+      'poke-right': _animJson('poke-right', x: 12, y: 8, w: 51, h: 52, scale: 1, ms: 2120, loop: false),
+      'tickle': _animJson('tickle', x: 2, y: 4, w: 62, h: 57, scale: 1, ms: 1680, loop: false),
+      'drag': _animJson('drag', x: 5, y: 10, w: 59, h: 51, scale: 1, ms: 900),
+    },
+    'idlePool': {
+      'everyMs': {'mean': 120000, 'min': 45000, 'max': 300000},
+      'anims': [
+        {'anim': 'idle-look', 'ms': 6580, 'weight': 1},
+        {'anim': 'idle-spout', 'ms': 4940, 'weight': 1},
+      ],
+    },
+    'states': {
+      'idle': ['idle'],
+      'thinking': ['thinking'],
+      'working': ['typing'],
+      'juggling': ['music'],
+      'error': ['error'],
+      'attention': ['happy'],
+      'notification': ['notification'],
+      'sweeping': ['compacting'],
+      'carrying': ['carrying'],
+      'sleeping': ['sleeping'],
+      'waking': ['waking'],
+      'roam': ['swim'],
+    },
+    'bonus': {
+      'attention': {
+        'anims': ['smile-hearts', 'thumbs-up'],
+        'chance': 0.2,
+      },
+    },
+    'tiers': {
+      'working': [
+        {'min': 3, 'anim': 'building'},
+        {'min': 2, 'anim': 'music'},
+        {'min': 1, 'anim': 'typing'},
+      ],
+      'juggling': [
+        {'min': 2, 'anim': 'conducting'},
+        {'min': 1, 'anim': 'music'},
+      ],
+    },
+    'timings': {
+      'minDisplay': {
+        'attention': 3040,
+        'error': 1480,
+        'sweeping': 1740,
+        'notification': 2640,
+        'carrying': 2240,
+        'working': 1000,
+        'thinking': 1000,
+      },
+      'autoReturn': {'attention': 3040, 'error': 1480, 'sweeping': 300000, 'carrying': 2240},
+      'wakeMs': 1880,
+    },
+    'reactions': {'tapLeft': 'poke-left', 'tapRight': 'poke-right', 'tickle': 'tickle', 'drag': 'drag'},
+    'roam': {'anim': 'swim', 'faces': 'front'},
+    'sleep': {'afterMs': 60000},
+  },
+  'pink-fish' => {
+    'schema': 1,
+    'id': 'pink-fish',
+    'name': '小粉鱼',
+    'author': 'DSH Feather Test',
+    'license': 'Synthetic test fixture',
+    'pixelArt': false,
+    'scale': 2,
+    'canvas': {'w': 160, 'h': 160},
+    'anchor': {'x': 86.5, 'baseline': 156.5},
+    'contentBox': {'x': 9, 'y': 6, 'w': 143, 'h': 151},
+    'hitBoxes': {
+      'default': {'x': 9, 'y': 6, 'w': 143, 'h': 151},
+      'wide': {'x': 4, 'y': 2, 'w': 153, 'h': 155},
+      'sleeping': {'x': 4, 'y': 7, 'w': 154, 'h': 150},
+      'byAnim': <String, Object?>{},
+      'wideAnims': ['happy', 'swim', 'dangle'],
+      'sleepingAnims': ['sleep'],
+    },
+    'animations': {
+      'idle': _animJson('idle', x: 8, y: 5, w: 146, h: 153, scale: 2, ms: 2000),
+      'think': _animJson('think', x: 8, y: 5, w: 144, h: 153, scale: 2, ms: 2000),
+      'type': _animJson('type', x: 8, y: 5, w: 144, h: 153, scale: 2, ms: 1680),
+      'conduct': _animJson('conduct', x: 2, y: 5, w: 150, h: 153, scale: 2, ms: 1900),
+      'cry': _animJson('cry', x: 8, y: 5, w: 144, h: 153, scale: 2, ms: 1960),
+      'happy': _animJson('happy', x: 8, y: 0, w: 144, h: 158, scale: 2, ms: 1500, loop: false),
+      'wave': _animJson('wave', x: 8, y: 5, w: 147, h: 153, scale: 2, ms: 1660),
+      'sweep': _animJson('sweep', x: 8, y: 5, w: 144, h: 153, scale: 2, ms: 2080),
+      'carry': _animJson('carry', x: 8, y: 5, w: 144, h: 153, scale: 2, ms: 1880),
+      'sleep': _animJson('sleep', x: 3, y: 6, w: 156, h: 152, scale: 2, ms: 2800),
+      'stretch': _animJson('stretch', x: 8, y: 5, w: 144, h: 153, scale: 2, ms: 1760, loop: false),
+      'swim': _animJson('swim', x: 1, y: 1, w: 156, h: 155, scale: 2, ms: 2080),
+      'poke': _animJson('poke', x: 7, y: 5, w: 146, h: 153, scale: 2, ms: 800, loop: false),
+      'tickle': _animJson('tickle', x: 8, y: 5, w: 145, h: 153, scale: 2, ms: 1500, loop: false),
+      'annoyed': _animJson('annoyed', x: 8, y: 5, w: 144, h: 153, scale: 2, ms: 1400, loop: false),
+      'dangle': _animJson('dangle', x: 6, y: 1, w: 150, h: 153, scale: 2, ms: 1920),
+    },
+    'states': {
+      'idle': ['idle'],
+      'thinking': ['think'],
+      'working': ['type'],
+      'juggling': ['conduct'],
+      'error': ['cry'],
+      'attention': ['happy'],
+      'notification': ['wave'],
+      'sweeping': ['sweep'],
+      'carrying': ['carry'],
+      'sleeping': ['sleep'],
+      'waking': ['stretch'],
+      'roam': ['swim'],
+    },
+    'reactions': {'tapLeft': 'poke', 'tapRight': 'poke', 'tickle': 'tickle', 'annoyed': 'annoyed', 'drag': 'dangle'},
+    'roam': {'anim': 'swim', 'faces': 'front'},
+    'sleep': {'afterMs': 60000},
+  },
+  _ => throw ArgumentError('Unknown test pet pack id: $id'),
+};
+
+/// A synthetic test pack matching the historical schema/dimensions of [id].
+PetPack diskPack(String id) => PetPack.parse(diskPackJson(id));
 
 final deepy = diskPack('deepy-whale');
 final girl = diskPack('whale-girl');
 
-/// Decodes [anims] of [pack] (default: every animation it may play in a test).
+final _sheetPngCache = <String, Uint8List>{};
+
+/// Builds a valid intact RGBA PNG for [anim] with opaque pixel-art blocks in
+/// cell 0 aligned to [scale] × [scale] sheet pixels (so pixel-art sharp-block
+/// and nearest-neighbour tests pass with zero on-disk mascot sprites).
+Uint8List syntheticSheetPng(PetAnimation anim, {int scale = 1}) {
+  final cells = anim.frames.map((f) => f.i).reduce((a, b) => a > b ? a : b) + 1;
+  final usedCols = cells < anim.cols ? cells : anim.cols;
+  final rows = (cells + anim.cols - 1) ~/ anim.cols;
+  final w = usedCols * anim.frameWidth;
+  final h = rows * anim.frameHeight;
+  final cacheKey = '${w}x${h}_${anim.frameWidth}x${anim.frameHeight}_$scale';
+  return _sheetPngCache.putIfAbsent(cacheKey, () {
+    List<int> chunk(String type, List<int> data) {
+      final body = [...ascii.encode(type), ...data];
+      final length = ByteData(4)..setUint32(0, data.length);
+      final crc = ByteData(4)..setUint32(0, getCrc32(body));
+      return [...length.buffer.asUint8List(), ...body, ...crc.buffer.asUint8List()];
+    }
+
+    final header = ByteData(13)
+      ..setUint32(0, w)
+      ..setUint32(4, h)
+      ..setUint8(8, 8) // 8-bit depth
+      ..setUint8(9, 6) // RGBA
+      ..setUint8(12, 0);
+
+    final stride = w * 4 + 1;
+    final raw = Uint8List(h * stride);
+    final mx = ((anim.frameWidth ~/ 8) ~/ scale) * scale;
+    final my = ((anim.frameHeight ~/ 8) ~/ scale) * scale;
+    final x0 = mx;
+    final x1 = anim.frameWidth - mx;
+    final y0 = my;
+    final y1 = anim.frameHeight - my;
+    final ix0 = ((anim.frameWidth ~/ 3) ~/ scale) * scale;
+    final ix1 = anim.frameWidth - ix0;
+    final iy0 = ((anim.frameHeight ~/ 3) ~/ scale) * scale;
+    final iy1 = anim.frameHeight - iy0;
+
+    for (var y = y0; y < y1; y++) {
+      final rowStart = y * stride + 1;
+      final innerY = y >= iy0 && y < iy1;
+      for (var x = x0; x < x1; x++) {
+        final p = rowStart + x * 4;
+        if (innerY && x >= ix0 && x < ix1) {
+          raw[p] = 0xFF;
+          raw[p + 1] = 0xFF;
+          raw[p + 2] = 0xFF;
+          raw[p + 3] = 0xFF;
+        } else {
+          raw[p] = 0x4D;
+          raw[p + 1] = 0x6B;
+          raw[p + 2] = 0xFE;
+          raw[p + 3] = 0xFF;
+        }
+      }
+    }
+
+    return Uint8List.fromList([
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, //
+      ...chunk('IHDR', header.buffer.asUint8List()),
+      ...chunk('IDAT', ZLibCodec(level: 1).encode(raw)),
+      ...chunk('IEND', const []),
+    ]);
+  });
+}
+
+class _SyntheticPetBundle extends CachingAssetBundle {
+  @override
+  Future<ByteData> load(String key) async {
+    const prefix = 'assets/pets/';
+    if (key.startsWith(prefix)) {
+      final rest = key.substring(prefix.length);
+      final slash = rest.indexOf('/');
+      if (slash > 0) {
+        final id = rest.substring(0, slash);
+        final file = rest.substring(slash + 1);
+        if (file == 'pack.json') {
+          return ByteData.sublistView(Uint8List.fromList(utf8.encode(jsonEncode(diskPackJson(id)))));
+        }
+        final pack = diskPack(id);
+        for (final anim in pack.animations.values) {
+          if (anim.sheet == file) {
+            return ByteData.sublistView(syntheticSheetPng(anim, scale: pack.scale));
+          }
+        }
+      }
+    }
+    return rootBundle.load(key);
+  }
+}
+
+/// Asset bundle that serves synthetic in-memory manifests & PNG sheets for
+/// `assets/pets/*` without reading bundled mascots from disk.
+final AssetBundle syntheticPetBundle = _SyntheticPetBundle();
+
+/// Decodes [anims] of [pack] from synthetic in-memory PNG sheets.
 Future<void> warmSheets(WidgetTester tester, PetPack pack, [Iterable<PetAnimation>? anims]) async {
   final all = anims ?? pack.animations.values;
   // Off for every other test (flutter_test_config.dart); the pet's own draw.
@@ -43,7 +440,7 @@ Future<void> warmSheets(WidgetTester tester, PetPack pack, [Iterable<PetAnimatio
   PetSheets.instance.pin(pack, pack.animFor(PetStateName.idle));
   await tester.runAsync(() async {
     for (final anim in all) {
-      final image = await PetSheets.instance.load(pack, anim, rootBundle);
+      final image = await PetSheets.instance.load(pack, anim, syntheticPetBundle);
       image.dispose();
     }
   });
@@ -71,6 +468,7 @@ List<Override> petOverrides({
   bool quiet = false,
 }) => [
   petClockProvider.overrideWithValue(clock.call),
+  petAssetBundleProvider.overrideWithValue(syntheticPetBundle),
   petPackProvider.overrideWith((ref, id) async => id == pack.id ? pack : diskPack(id)),
   petPrefsProvider.overrideWith(
     () => FixedPetPrefs(PetPrefs(packId: pack.id, size: size, position: position, quiet: quiet, loaded: true)),

@@ -3,8 +3,6 @@
 // tier, hit boxes by the documented lookup order, and broken packs are refused
 // whole.
 
-import 'dart:convert';
-import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:dsh_app/pets/pet_pack.dart';
@@ -14,8 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'support.dart';
 
-Map<String, Object?> _json(String id) =>
-    jsonDecode(File('assets/pets/$id/pack.json').readAsStringSync()) as Map<String, Object?>;
+Map<String, Object?> _json(String id) => diskPackJson(id);
 
 /// A [math.Random] whose draw is fixed, so a pick can be checked.
 class _Pick implements math.Random {

@@ -22,6 +22,7 @@ import '../../launch/whale_motion.dart';
 import '../../runtime/runtime_bridge.dart';
 import '../../runtime/runtime_state.dart';
 import '../../state/app_info.dart';
+import '../../state/feather_ui_flags.dart';
 import '../theme/theme.dart';
 import 'whale_painter.dart';
 
@@ -169,6 +170,9 @@ class _LaunchOverlayState extends State<LaunchOverlay> with TickerProviderStateM
     _c.addListener(_sync);
     SchedulerBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      if (FeatherUiFlags.minimalShell && !_c.showsCustom) {
+        _c.reduced = true;
+      }
       _c.firstFrame();
       // A layer remounted under a controller already past the cover won't hear of the phase it
       // missed, and the motion's first frame is a blank page.
@@ -195,7 +199,7 @@ class _LaunchOverlayState extends State<LaunchOverlay> with TickerProviderStateM
     super.dispose();
   }
 
-  bool get _reduced => widget.reduceMotion ?? AppMotion.reduced(context);
+  bool get _reduced => FeatherUiFlags.minimalShell || (widget.reduceMotion ?? AppMotion.reduced(context));
 
   /// The system's own 减少动画, without a light phone's (which [_reduced] has too): the user's
   /// launch screen is their own choice, and only this keeps it to its first frame.
@@ -226,7 +230,8 @@ class _LaunchOverlayState extends State<LaunchOverlay> with TickerProviderStateM
         if (_leave.isAnimating || _leave.isCompleted) break;
         _play.stop();
         _hush();
-        if (_reduced) {
+        final leaveInstant = _c.showsCustom ? _systemReduced : _reduced;
+        if (leaveInstant) {
           _c.gone();
         } else {
           unawaited(_leave.forward().then((_) => _c.gone()));

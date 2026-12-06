@@ -1,5 +1,5 @@
-# Builds a side-by-side installable Android arm64-v8a dev APK (`DSH Go Dev`,
-# package `io.github.ccch1mneyyy.dsh_app.dev`) on standard GitHub-hosted
+# Builds a side-by-side installable Android arm64-v8a dev APK (`DSH Feather Dev`,
+# package `io.github.mjyoke1111.dsh_feather.dev`) on standard GitHub-hosted
 # `ubuntu-24.04` runners and optionally publishes it to a GitHub Pre-release.
 name: Fork Android Dev APK
 
@@ -77,7 +77,7 @@ jobs:
           {
             echo "version=$version"
             echo "tag=$tag"
-            echo "apk_name=dsh-go-dev-${version}-arm64.apk"
+            echo "apk_name=dsh-feather-dev-${version}-arm64.apk"
           } >> "$GITHUB_OUTPUT"
           echo "Resolved version=$version tag=$tag"
 
@@ -218,14 +218,14 @@ jobs:
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
-              -alias dsh-go-dev \
+              -alias dsh-feather-dev \
               -storepass android \
               -keypass android \
-              -dname "CN=DSH Go Dev, OU=Fork, O=mjyoke1111, L=Dev, S=Dev, C=US"
+              -dname "CN=DSH Feather Dev, OU=Fork, O=mjyoke1111, L=Dev, S=Dev, C=US"
             cat > app/android/key.properties <<EOF
           storeFile=$store
           storePassword=android
-          keyAlias=dsh-go-dev
+          keyAlias=dsh-feather-dev
           keyPassword=android
           EOF
             umask 022
@@ -272,8 +272,8 @@ jobs:
           if [ -n "$aapt2" ]; then
             badging=$("$aapt2" dump badging "$out/$APK_NAME")
             echo "$badging" | grep -E "^(package:|application-label:|native-code:)"
-            echo "$badging" | grep -Fq "package: name='io.github.ccch1mneyyy.dsh_app.dev'"
-            echo "$badging" | grep -Fq "application-label:'DSH Go Dev'"
+            echo "$badging" | grep -Fq "package: name='io.github.mjyoke1111.dsh_feather.dev'"
+            echo "$badging" | grep -Fq "application-label:'DSH Feather Dev'"
             echo "$badging" | grep -Fq "versionName='$VERSION_NAME'"
           else
             echo "aapt2 not found; skipping badging assertions" >&2
@@ -396,7 +396,7 @@ jobs:
       - name: Upload APK and checksums as workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dsh-go-dev-${{ steps.meta.outputs.version }}-arm64
+          name: dsh-feather-dev-${{ steps.meta.outputs.version }}-arm64
           path: |
             ${{ steps.assets.outputs.apk_path }}
             ${{ steps.assets.outputs.sums_path }}
@@ -420,12 +420,12 @@ jobs:
           set -euo pipefail
           {
             cat <<EOF
-          ## DSH Go Dev \`$VERSION_NAME\` (Side-by-Side Android \`arm64-v8a\`)
+          ## DSH Feather Dev \`$VERSION_NAME\` — Inspired by DeepSeek Harness
 
-          Development fork build from \`$GITHUB_REPOSITORY\` at commit \`${GITHUB_SHA:0:7}\`.
+          Side-by-side Android \`arm64-v8a\` dev build from \`$GITHUB_REPOSITORY\` at commit \`${GITHUB_SHA:0:7}\`.
 
-          - **Package ID**: \`io.github.ccch1mneyyy.dsh_app.dev\` (installs side-by-side alongside official \`io.github.ccch1mneyyy.dsh_app\` without overwriting chats or data)
-          - **App Label**: \`DSH Go Dev\` (teal launcher icon)
+          - **Package ID**: \`io.github.mjyoke1111.dsh_feather.dev\` (installs side-by-side alongside \`io.github.mjyoke1111.dsh_feather\` and upstream \`io.github.ccch1mneyyy.dsh_app\` without overwriting chats or data)
+          - **App Label**: \`DSH Feather Dev\` (teal launcher icon)
           - **ABI**: \`arm64-v8a\` (\`${APK_SIZE_MB} MB\`)
           - **Signing**: \`$SIGNING_MODE\`
           - **SHA-256**: \`$APK_SHA256\`
@@ -436,7 +436,7 @@ jobs:
             fi
             cat <<EOF
 
-          > Built under **AGPL-3.0** with full upstream attribution to [ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go). See [CREDITS.md](https://github.com/$GITHUB_REPOSITORY/blob/main/CREDITS.md) and [CHANGELOG.fork.md](https://github.com/$GITHUB_REPOSITORY/blob/main/CHANGELOG.fork.md).
+          > Built under **AGPL-3.0** — *Inspired by DeepSeek Harness* — with full upstream attribution to [ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go) and [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). See [CREDITS.md](https://github.com/$GITHUB_REPOSITORY/blob/main/CREDITS.md), [ASSETS.md](https://github.com/$GITHUB_REPOSITORY/blob/main/ASSETS.md), [LICENSE](https://github.com/$GITHUB_REPOSITORY/blob/main/LICENSE), and [CHANGELOG.fork.md](https://github.com/$GITHUB_REPOSITORY/blob/main/CHANGELOG.fork.md).
           EOF
           } > "$RUNNER_TEMP/release-notes.md"
 
@@ -444,7 +444,7 @@ jobs:
             gh release upload "$TAG" "$APK_PATH" "$SUMS_PATH" \
               --clobber --repo "$GITHUB_REPOSITORY"
             gh release edit "$TAG" \
-              --title "DSH Go Dev $VERSION_NAME" \
+              --title "DSH Feather Dev $VERSION_NAME" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
               --prerelease \
               --repo "$GITHUB_REPOSITORY"
@@ -452,7 +452,7 @@ jobs:
             gh release create "$TAG" "$APK_PATH" "$SUMS_PATH" \
               --prerelease \
               --target "$GITHUB_SHA" \
-              --title "DSH Go Dev $VERSION_NAME" \
+              --title "DSH Feather Dev $VERSION_NAME" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
               --repo "$GITHUB_REPOSITORY"
           fi
@@ -469,13 +469,13 @@ jobs:
           BREAKDOWN_PATH: ${{ steps.size_breakdown.outputs.breakdown_path }}
         run: |
           {
-            echo "### DSH Go Dev Build Summary"
+            echo "### DSH Feather Dev Build Summary"
             echo ""
             echo "| Field | Value |"
             echo "|---|---|"
             echo "| Version | \`$VERSION_NAME\` |"
-            echo "| Package ID | \`io.github.ccch1mneyyy.dsh_app.dev\` |"
-            echo "| App Label | \`DSH Go Dev\` |"
+            echo "| Package ID | \`io.github.mjyoke1111.dsh_feather.dev\` |"
+            echo "| App Label | \`DSH Feather Dev\` |"
             echo "| Artifact | \`$APK_NAME\` (${APK_SIZE_MB} MB) |"
             echo "| Signing | \`$SIGNING_MODE\` |"
             echo "| SHA-256 | \`$APK_SHA256\` |"

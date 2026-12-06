@@ -5,8 +5,6 @@
 // fall through everywhere but the body, panels that send it away, reactions,
 // sleep, the menu and the bubble.
 
-import 'dart:convert';
-import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:dsh_app/pets/pet_mood.dart';
@@ -98,9 +96,9 @@ Rect hitBox(WidgetTester tester, PetPack pack, [String anim = 'idle']) {
   );
 }
 
-/// The shipped Deepy pack with parts of its pack.json replaced (reactions, bonus).
+/// The synthetic Deepy pack with parts of its pack.json replaced (reactions, bonus).
 PetPack deepyWith(Map<String, Object?> changes) => PetPack.parse({
-  ...jsonDecode(File('assets/pets/deepy-whale/pack.json').readAsStringSync()) as Map<String, Object?>,
+  ...diskPackJson('deepy-whale'),
   ...changes,
 });
 

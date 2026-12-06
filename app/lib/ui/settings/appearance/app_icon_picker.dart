@@ -215,12 +215,11 @@ class AppIconArt {
   static const end = Offset(100.43, 113.87);
 
   static AppIconArt of(AppIcon icon) => switch (icon) {
-    // The default icon; on the phone its glyph is the original art, here the
-    // brand master's glass (the same fit).
-    AppIcon.mist => const AppIconArt._(Color(0xFF9AB0E8), Color(0xFF405AAD), AppIconGlyph.glassDark),
-    AppIcon.night => const AppIconArt._(Color(0xFF2C3D6C), Color(0xFF0C122D), AppIconGlyph.glassDark),
-    AppIcon.frost => const AppIconArt._(Color(0xFFFCFDFF), Color(0xFFDDE5F8), AppIconGlyph.glassLight),
-    AppIcon.ink => const AppIconArt._(Color(0xFF292B30), Color(0xFF0D0E11), AppIconGlyph.mono, Color(0xFFF5F7FB)),
+    // Original DSH Feather palettes matching drawable/ic_launcher*_background.xml.
+    AppIcon.mist => const AppIconArt._(Color(0xFF4D6BFE), Color(0xFF2B46D9), AppIconGlyph.glassDark),
+    AppIcon.night => const AppIconArt._(Color(0xFF161B26), Color(0xFF0D1017), AppIconGlyph.glassDark),
+    AppIcon.frost => const AppIconArt._(Color(0xFFF1F5F9), Color(0xFFE2E8F0), AppIconGlyph.glassLight),
+    AppIcon.ink => const AppIconArt._(Color(0xFF1E2430), Color(0xFF111317), AppIconGlyph.mono, Color(0xFFF8FAFC)),
   };
 }
 

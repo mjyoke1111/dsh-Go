@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
+import '../../runtime/engine_hibernate.dart' show localEngineHibernatedProvider;
 import '../../runtime/runtime_bridge.dart';
 import '../../runtime/runtime_state.dart';
 import '../../runtime/local_footprint.dart';
@@ -42,7 +43,7 @@ String shortRuntimeVersion(String? v) {
 }
 
 /// One line under the engine's name: what it is doing right now.
-String engineDetail(RuntimeStatus status) => switch (status.phase) {
+String engineDetail(RuntimeStatus status, {bool hibernated = false}) => switch (status.phase) {
   RuntimePhase.running =>
     status.inSafeMode
         ? appL10n.phoneEngineSafeAt(Uri.tryParse(status.baseUrl ?? '')?.authority ?? appL10n.commonThisPhone)
@@ -59,7 +60,12 @@ String engineDetail(RuntimeStatus status) => switch (status.phase) {
             humanizeRuntimeError(status.error) ?? appL10n.phoneEngineErrorSeeLogs,
           )
         : appL10n.phoneEngineStoppingEllipsis,
-  RuntimePhase.installed => status.inSafeMode ? appL10n.phoneEngineStoppedNextSafe : appL10n.commonStopped,
+  RuntimePhase.installed =>
+    status.inSafeMode
+        ? appL10n.phoneEngineStoppedNextSafe
+        : hibernated
+        ? hibernatedStatusLabel()
+        : appL10n.commonStopped,
   RuntimePhase.installing => appL10n.phoneEngineInstallingRuntime,
   RuntimePhase.notInstalled => appL10n.phoneEngineRuntimeNotInstalled,
   RuntimePhase.error =>
@@ -85,7 +91,9 @@ class EngineScreen extends ConsumerWidget {
     final state = ref.watch(localRuntimeProvider);
     final status = state.status;
     final guest = ref.watch(androidSystemFeaturesProvider);
-    final view = EngineStatusView.of(state);
+    final hibernated = ref.watch(localEngineHibernatedProvider);
+    final view = EngineStatusView.of(state, hibernated: hibernated);
+    final detail = engineDetail(status, hibernated: hibernated);
     final settings = ref.watch(settingsProvider);
     final colors = DshColors.of(context);
     final logHeight = (MediaQuery.sizeOf(context).height * 0.42).clamp(260.0, 520.0);
@@ -111,8 +119,8 @@ class EngineScreen extends ConsumerWidget {
           layoutBuilder: (current, previous) =>
               Stack(alignment: Alignment.centerLeft, children: [...previous, ?current]),
           child: Text(
-            engineDetail(status),
-            key: ValueKey(engineDetail(status)),
+            detail,
+            key: ValueKey(detail),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: error ? TextStyle(color: colors.danger) : null,

@@ -17,6 +17,7 @@ import '../agents/header_agents.dart' show HeaderBack;
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../notify/chat_alerts.dart' show AlertKind, approvalText, questionText;
+import '../../runtime/engine_hibernate.dart' show localEngineHibernatedProvider;
 import '../../runtime/local_footprint.dart' show RuntimeMissing;
 import '../../runtime/runtime_bridge.dart' show RuntimePhase;
 import '../../runtime/runtime_state.dart' show localRuntimeProvider;
@@ -72,6 +73,7 @@ import '../common/ui_trace.dart';
 import '../common/sheet_title_bar.dart';
 import '../common/smooth_size.dart';
 import '../common/status_dot.dart';
+import '../engine/engine_status.dart' show hibernatedStatusLabel;
 import '../features/all_features_page.dart';
 import '../features/session_export_page.dart';
 import '../onboarding/local_install.dart';
@@ -1729,6 +1731,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     final local = host.isLocal;
     final starting = local && ref.watch(localRuntimeProvider.select((s) => s.status.phase == RuntimePhase.starting));
     final tidying = starting && ref.watch(localRuntimeProvider.select((s) => s.status.tidyingFiles));
+    final localHibernated = local && ref.watch(localEngineHibernatedProvider);
     // The engine stopped on its own: the failure card above the empty state
     // carries the recovery, so the empty state offers no second one.
     final failureCard = local && ref.watch(localRuntimeProvider.select((s) => EngineFailureCard.visibleFor(s.status)));
@@ -1927,9 +1930,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
       _ => _localOfflineStatus(
         starting: starting,
         connecting: connAsync.isLoading,
+        hibernated: localIdle == RuntimePhase.installed && localHibernated,
         idleLabel: switch (localIdle) {
           RuntimePhase.notInstalled => l10n.phoneEngineNotInstalled,
-          RuntimePhase.installed => l10n.commonStopped,
+          RuntimePhase.installed => localHibernated ? hibernatedStatusLabel(l10n) : l10n.commonStopped,
           _ => null,
         },
       ),
@@ -2161,9 +2165,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                 ref.read(currentSessionProvider.notifier).select(null);
                               },
                         onCall: isChild ? null : _callFromHeader,
-                        // The title pill opens the whole session's details (on a
-                        // wide window it folds and unfolds the panel beside us).
-                        onTitleTap: sessionId == null
+                        // Tapping a hibernated status pill wakes the local engine;
+                        // otherwise the title pill opens the whole session's details
+                        // (on a wide window it folds and unfolds the panel beside us).
+                        onTitleTap:
+                            local && !connected && !starting && localIdle == RuntimePhase.installed && localHibernated
+                            ? () => unawaited(
+                                EngineControl.ensureStarted(ProviderScope.containerOf(context, listen: false)),
+                              )
+                            : sessionId == null
                             ? null
                             : () => SessionDetailPage.open(context, sessionId, toggle: true),
                         // A phone's conversation has no room for it beside its title: the
@@ -2606,11 +2616,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     showTrajectorySheet(context, sessionId: sessionId, turn: turn);
   }
 
-  static HeaderStatus _localOfflineStatus({required bool starting, required bool connecting, String? idleLabel}) {
+  static HeaderStatus _localOfflineStatus({
+    required bool starting,
+    required bool connecting,
+    bool hibernated = false,
+    String? idleLabel,
+  }) {
     if (starting) return HeaderStatus(StatusTone.busy, appL10n.chatStarting);
-    return connecting
-        ? HeaderStatus(StatusTone.busy, appL10n.chatConnecting)
-        : HeaderStatus(StatusTone.idle, idleLabel ?? appL10n.commonNotConnected);
+    if (connecting) return HeaderStatus(StatusTone.busy, appL10n.chatConnecting);
+    if (hibernated) return HeaderStatus(StatusTone.idle, idleLabel ?? hibernatedStatusLabel());
+    return HeaderStatus(StatusTone.idle, idleLabel ?? appL10n.commonNotConnected);
   }
 
   static HeaderStatus? _sessionStatus({

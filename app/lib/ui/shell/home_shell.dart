@@ -17,6 +17,7 @@ import '../../pets/pet_overlay_bridge.dart';
 import '../../state/adaptive_layout_state.dart';
 import '../../state/android_features.dart';
 import '../../state/drawer_view_state.dart' show drawerSelectionProvider;
+import '../../state/feather_ui_flags.dart';
 import '../../state/quick_panel_state.dart';
 import '../../state/sessions_state.dart' show currentSessionProvider;
 import '../bots/bot_alerts.dart';
@@ -118,9 +119,11 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
       final open = _quickPanel.value > 0;
       if (open != _quickPanelOpen) setState(() => _quickPanelOpen = open);
     });
-    _petSettings = ref.read(petOverlayChannelProvider).settingsRequests.listen((_) {
-      if (mounted) unawaited(PetSettingsPage.open(context));
-    });
+    if (!FeatherUiFlags.minimalShell) {
+      _petSettings = ref.read(petOverlayChannelProvider).settingsRequests.listen((_) {
+        if (mounted) unawaited(PetSettingsPage.open(context));
+      });
+    }
   }
 
   @override
@@ -318,7 +321,9 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
     }
     final chat = widget.chatBuilder?.call(_onMenu) ?? ChatScreen(onOpenDrawer: _onMenu, backdrop: false);
     // The floating pet outside the app hears every pet state.
-    ref.listen<void>(petOverlayBridgeProvider, (_, _) {});
+    if (!FeatherUiFlags.minimalShell) {
+      ref.listen<void>(petOverlayBridgeProvider, (_, _) {});
+    }
     return SafeModeNoticeListener(
       child: PhoneStopWatcher(
         child: PopScope(
@@ -375,11 +380,11 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
                       // Share codes (分享码): registers its links and files with the router.
                       const ShareCodeHost(),
                       // Character cards opened with the app: into 酒馆.
-                      const TavernIntakeHost(),
+                      if (!FeatherUiFlags.minimalShell) const TavernIntakeHost(),
                       // Share sheet, launcher shortcuts, the tile: into the chat (draws nothing).
                       SystemEntryHost(onReveal: _revealChat),
                       // Forum links (sign-in return, topics): registers them with the router.
-                      const ForumLinkHost(),
+                      if (!FeatherUiFlags.minimalShell) const ForumLinkHost(),
                       // DS Bot: keeps its feed and notifications alive with the shell.
                       const BotAlertsHost(),
                       ExcludeSemantics(

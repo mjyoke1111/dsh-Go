@@ -12,6 +12,7 @@ import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/app_info.dart';
 import '../../state/community_state.dart';
+import '../../state/feather_ui_flags.dart';
 import '../../state/plugins_state.dart';
 import '../../state/safe_mode_state.dart' show repairDraftProvider;
 import '../common/empty_view.dart';
@@ -101,9 +102,11 @@ class _Overview extends StatelessWidget {
           ),
         ),
       ),
-      title: const Text(AppInfo.name),
+      title: Text(AppInfo.name),
       subtitle: Text(tagline ?? l10n.botsOpenSource),
-      onTap: () => unawaited(openCommunityLink(context, dshGoProjectUrl)),
+      onTap: () => unawaited(
+        openCommunityLink(context, FeatherUiFlags.minimalShell ? AppInfo.forkRepoUrl : dshGoProjectUrl),
+      ),
     );
   }
 }

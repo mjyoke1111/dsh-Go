@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
 import '../../state/app_info.dart';
+import '../../state/feather_ui_flags.dart';
 import '../../state/star_prompt.dart' show starLinkOpenerProvider;
 import '../../state/update_state.dart';
 import '../shell/brand_mark.dart';
@@ -35,9 +36,30 @@ class AboutPage extends ConsumerWidget {
     final theme = Theme.of(context);
     final colors = DshColors.of(context);
     final version = installedVersionLabel(ref);
+    final minimal = FeatherUiFlags.minimalShell;
+    final pageTitle = minimal ? l10n.hubAbout.replaceFirst(AppInfo.upstreamName, AppInfo.featherName) : l10n.hubAbout;
     return AppPage.list(
-      title: l10n.hubAbout,
+      title: pageTitle,
       children: [
+        if (minimal)
+          SettingsSection(
+            children: [
+              const SettingsTile(
+                key: ValueKey('about-feather-identity'),
+                title: AppInfo.featherName,
+                subtitle: AppInfo.tagline,
+              ),
+              _authorLink(context, ref, 'about-feather-repo', 'GitHub', AppInfo.forkRepo, AppInfo.forkRepoUrl),
+              _authorLink(
+                context,
+                ref,
+                'about-feather-license',
+                AppInfo.licenseName,
+                'GNU Affero General Public License v3.0',
+                AppInfo.licenseUrl,
+              ),
+            ],
+          ),
         SettingsSection(
           children: [
             SettingsTile(
@@ -68,6 +90,24 @@ class AboutPage extends ConsumerWidget {
           title: l10n.hubAboutAuthor,
           children: [
             const SettingsTile(title: AppInfo.author),
+            if (minimal) ...[
+              _authorLink(
+                context,
+                ref,
+                'about-upstream-repo',
+                AppInfo.upstreamRepo,
+                'Upstream DSH Go (${AppInfo.licenseName})',
+                AppInfo.upstreamRepoUrl,
+              ),
+              _authorLink(
+                context,
+                ref,
+                'about-deepseek-harness',
+                'DeepSeek Harness',
+                AppInfo.deepseekHarnessRepo,
+                AppInfo.deepseekHarnessUrl,
+              ),
+            ],
             _authorLink(
               context,
               ref,
@@ -94,7 +134,7 @@ class AboutPage extends ConsumerWidget {
               BrandMark(size: 18, color: colors.textDisabled),
               const SizedBox(height: 10),
               Text(
-                AppInfo.slogan,
+                minimal ? '${AppInfo.featherName} · ${AppInfo.tagline}' : AppInfo.slogan,
                 textAlign: TextAlign.center,
                 style: theme.textTheme.labelSmall?.copyWith(color: colors.textTertiary),
               ),

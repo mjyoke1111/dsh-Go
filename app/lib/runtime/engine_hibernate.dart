@@ -102,6 +102,7 @@ class EngineHibernateController {
     bool Function()? isHostLocal,
     bool Function()? isAppForeground,
     bool Function()? hasActiveWork,
+    void Function(bool hibernated)? onHibernatedChanged,
   }) : _stop = stopEngine,
        _start = startEngine,
        _timerFactory = createTimer,
@@ -109,7 +110,8 @@ class EngineHibernateController {
        _readEngineStopped = isEngineStopped,
        _readHostIsLocal = isHostLocal,
        _readAppForeground = isAppForeground,
-       _readHasActiveWork = hasActiveWork;
+       _readHasActiveWork = hasActiveWork,
+       _notifyHibernated = onHibernatedChanged;
 
   final EngineHibernateConfig config;
   final Future<void> Function() _stop;
@@ -120,6 +122,7 @@ class EngineHibernateController {
   final bool Function()? _readHostIsLocal;
   final bool Function()? _readAppForeground;
   final bool Function()? _readHasActiveWork;
+  final void Function(bool hibernated)? _notifyHibernated;
 
   bool _hibernated = false;
   bool _sawStopAfterHibernate = false;
@@ -191,8 +194,7 @@ class EngineHibernateController {
       _sawStopAfterHibernate = true;
     } else if (_hibernated && !_stopping && (_sawStopAfterHibernate || (hostIsLocal && appForeground))) {
       // Engine started again on its own (or stop did not take effect before return).
-      _hibernated = false;
-      _lastHibernateReason = null;
+      _setHibernated(false);
     }
 
     final decision = evaluateHibernate(
@@ -230,9 +232,8 @@ class EngineHibernateController {
     final stopped = engineStopped ?? _currentEngineStopped();
     if (!stopped) return false;
 
-    _hibernated = false;
-    _lastHibernateReason = null;
     _sawStopAfterHibernate = false;
+    _setHibernated(false);
     _starting = true;
     try {
       await _start();
@@ -249,9 +250,17 @@ class EngineHibernateController {
   /// Clears [hibernated] (for example after an explicit user stop or runtime
   /// reset/uninstall) so returning to foreground does not restart the engine.
   void clearHibernated() {
-    _hibernated = false;
-    _lastHibernateReason = null;
     _sawStopAfterHibernate = false;
+    _setHibernated(false);
+  }
+
+  void _setHibernated(bool value, {HibernateReason? reason}) {
+    final changed = _hibernated != value;
+    _hibernated = value;
+    _lastHibernateReason = value ? reason : null;
+    if (changed) {
+      _notifyHibernated?.call(value);
+    }
   }
 
   /// Cancels any pending countdown timer and ignores future updates/callbacks.
@@ -300,9 +309,8 @@ class EngineHibernateController {
 
   Future<void> _performHibernate(HibernateReason reason) async {
     _stopping = true;
-    _hibernated = true;
     _sawStopAfterHibernate = false;
-    _lastHibernateReason = reason;
+    _setHibernated(true, reason: reason);
     try {
       await _stop();
       if (!_disposed && !_currentEngineRunning()) {
@@ -311,8 +319,7 @@ class EngineHibernateController {
     } catch (_) {
       // Stop failed or native runtime unavailable: roll back hibernated state.
       if (!_disposed) {
-        _hibernated = false;
-        _lastHibernateReason = null;
+        _setHibernated(false);
       }
     } finally {
       _stopping = false;
@@ -410,6 +417,22 @@ final _localMuxActiveWorkProvider = NotifierProvider.autoDispose<_LocalMuxActive
   _LocalMuxActiveWorkNotifier.new,
 );
 
+/// Publishes whether the on-device local engine is currently stopped due to
+/// auto-hibernation (as opposed to an explicit user stop or failure).
+class LocalEngineHibernatedNotifier extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  void set(bool value) {
+    if (state != value) state = value;
+  }
+}
+
+/// Whether the on-device local engine is currently hibernated.
+final localEngineHibernatedProvider = NotifierProvider<LocalEngineHibernatedNotifier, bool>(
+  LocalEngineHibernatedNotifier.new,
+);
+
 /// Configuration for local engine auto-hibernation.
 final engineHibernateConfigProvider = Provider<EngineHibernateConfig>(
   (ref) => const EngineHibernateConfig(),
@@ -470,6 +493,10 @@ final engineHibernateProvider = Provider<void>((ref) {
     isHostLocal: () => ref.mounted && ref.read(activeHostProvider).isLocal,
     isAppForeground: () => ref.mounted && ref.read(appForegroundProvider),
     hasActiveWork: () => ref.mounted && ref.read(localEngineHasActiveWorkProvider),
+    onHibernatedChanged: (hibernated) {
+      if (!ref.mounted) return;
+      ref.read(localEngineHibernatedProvider.notifier).set(hibernated);
+    },
   );
 
   void sync() {

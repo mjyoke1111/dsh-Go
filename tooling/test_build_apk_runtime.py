@@ -328,6 +328,16 @@ apk.write_bytes(b'fake APK: shell flow only')
             with self.subTest(arg=arg):
                 self.assert_blocked(self.run_script("--debug", "--", arg), "set by this script")
 
+    def test_dev_build_emits_dsh_feather_dev_apk_and_disables_star(self):
+        self.make_bundle("arm64", 2)
+        result = self.run_script("--dev", "--no-companion", "-f", "arm64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("dsh_feather.dev", result.stdout)
+        self.assertIn("dsh-feather-dev-1.0.0-arm64.apk", result.stdout)
+        dev_apk = self.root / "app/build/app/outputs/flutter-apk/dsh-feather-dev-1.0.0-arm64.apk"
+        self.assertTrue(dev_apk.is_file())
+        self.assertNotIn("--dart-define-from-file=../tooling/star-prompt-on.json", self.calls()[0])
+
 
 if __name__ == "__main__":
     unittest.main()

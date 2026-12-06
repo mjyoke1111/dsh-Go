@@ -11,7 +11,6 @@ import 'package:flutter_test/flutter_test.dart';
 
 /// Package name → a line its entry must carry, also found in THIRD_PARTY_NOTICES.md.
 const _expected = <String, String>{
-  'Google ML Kit Text Recognition (Chinese)': 'com.google.mlkit:text-recognition-chinese:16.0.1',
   'PiPilot': 'Copyright (c) 2026 CikeSeven',
   'Unicode Character Database (15.0.0)': 'Copyright © 1991-2026 Unicode, Inc.',
   'DeepSeek Harness': 'Copyright (c) 2026 DeepSeek',
@@ -30,9 +29,6 @@ const _expected = <String, String>{
   'XZ for Java': 'Copyright (C) The XZ for Java authors and contributors',
   'AndroidX WebKit': 'The Android Open Source Project',
   'AndroidX Media3': 'The Android Open Source Project',
-  'ONNX Runtime': 'Copyright (c) Microsoft Corporation',
-  'Silero VAD': 'Copyright (c) 2020-present Silero Team',
-  'smart-turn': 'Copyright (c) 2024–2025, Daily',
   'flutter_webrtc': 'Copyright (c) 2015 Howard Yang',
   'WebRTC': 'Copyright (c) 2011, The WebRTC project authors',
   'AudioSwitch': 'Copyright 2020 Twilio, inc.',
@@ -44,7 +40,6 @@ const _expected = <String, String>{
   'Lodash': 'Copyright OpenJS Foundation and other contributors <https://openjsf.org/>',
   'Zod': 'Copyright (c) 2025 Colin McDonnell',
   'YAML (eemeli/yaml)': 'Copyright Eemeli Aro <eemeli@gmail.com>',
-  'Streaming Zipformer zh-en (sherpa-onnx)': 'csukuangfj/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20',
 };
 
 const _mit = 'Permission is hereby granted, free of charge';
@@ -69,7 +64,6 @@ void main() {
   group('on HarmonyOS', () {
     late List<LicenseEntryWithLineBreaks> harmony;
     const gradle = [
-      'Google ML Kit Text Recognition (Chinese)',
       'Shizuku-API',
       'libadb-android',
       'spake2-android',
@@ -78,14 +72,10 @@ void main() {
       'XZ for Java',
       'AndroidX WebKit',
       'AndroidX Media3',
-      'ONNX Runtime',
-      'Silero VAD',
-      'smart-turn',
       'tawcroot (tawc)',
       'flutter_webrtc',
       'AudioSwitch',
       'WebRTC',
-      'Streaming Zipformer zh-en (sherpa-onnx)',
     ];
 
     setUp(() async {
@@ -136,14 +126,6 @@ void main() {
     expect(RegExp(r'^# ', multiLine: true).allMatches(bundle).length, 30);
     expect(bundle, contains('# boringssl'));
     expect(bundle, contains('# zlib'));
-  });
-
-  test('ML Kit carries its SDK terms rather than sample-code Apache terms', () {
-    final notice = textOf('Google ML Kit Text Recognition (Chinese)');
-    expect(notice, contains('https://developers.google.com/ml-kit/terms'));
-    expect(notice, contains('https://developers.google.com/ml-kit/android-data-disclosure'));
-    expect(notice, contains('previously accumulated SDK statistics'));
-    expect(notice, isNot(contains(_apache)));
   });
 
   test('each package is registered exactly once', () {

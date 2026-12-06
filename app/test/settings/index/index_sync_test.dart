@@ -6,6 +6,7 @@
 // or drop one and leave it in the index, and this fails.
 
 import 'package:dsh_app/l10n/l10n.dart';
+import 'package:dsh_app/pets/pet_prefs.dart';
 import 'package:dsh_app/runtime/runtime_state.dart';
 import 'package:dsh_app/state/account_state.dart';
 import 'package:dsh_app/state/balance_state.dart';
@@ -63,6 +64,11 @@ final Map<SettingsPageId, List<String Function(L10n)>> _unlisted = {
   SettingsPageId.pets: [(l) => l.botsPetShowNow, (l) => l.botsPetSwitchDisabled, (l) => l.botsPetHiddenToday],
   SettingsPageId.remote: [(l) => l.remoteWebConsole],
 };
+
+class _EnabledPetPrefs extends PetPrefsController {
+  @override
+  PetPrefs build() => const PetPrefs(packId: 'user-cat', loaded: true);
+}
 
 /// Entries whose row shows the thing itself rather than the page's name
 /// (the overview card shows who is signed in).
@@ -245,7 +251,10 @@ void main() {
     await _check(
       tester,
       SettingsPageId.pets,
-      () => _app(tester, const PetSettingsPage(), _running()),
+      () => _app(tester, const PetSettingsPage(), [
+        ..._running(),
+        petPrefsProvider.overrideWith(_EnabledPetPrefs.new),
+      ]),
       // Once 「App 外显示」 is on.
       absent: {'pet-display-when', 'pet-overlay-shows', 'pet-overlay-framing'},
     );

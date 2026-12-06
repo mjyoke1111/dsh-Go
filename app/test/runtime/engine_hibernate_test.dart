@@ -626,6 +626,86 @@ void main() {
       expect(controller.hibernated, isFalse);
     });
 
+    test('onHibernatedChanged reports hibernate, rollback, wake, external restart, and clear', () async {
+      final changes = <bool>[];
+      var shouldFailStop = false;
+      final controller = EngineHibernateController(
+        createTimer: scheduler.createTimer,
+        stopEngine: () async {
+          stopCalls++;
+          if (shouldFailStop) throw StateError('stop failed');
+        },
+        startEngine: () async => startCalls++,
+        onHibernatedChanged: changes.add,
+      );
+      addTearDown(controller.dispose);
+
+      // Hibernate -> true, wake -> false.
+      controller.update(
+        engineRunning: true,
+        hostIsLocal: true,
+        appForeground: false,
+        hasActiveWork: false,
+      );
+      scheduler.advance(const Duration(minutes: 3));
+      await Future<void>.delayed(Duration.zero);
+      expect(changes, [true]);
+
+      controller.update(
+        engineRunning: false,
+        engineStopped: true,
+        hostIsLocal: true,
+        appForeground: true,
+        hasActiveWork: false,
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(changes, [true, false]);
+
+      // Stop failure rolls back: true -> false.
+      shouldFailStop = true;
+      controller.update(
+        engineRunning: true,
+        hostIsLocal: false,
+        appForeground: true,
+        hasActiveWork: false,
+      );
+      scheduler.advance(const Duration(seconds: 15));
+      await Future<void>.delayed(Duration.zero);
+      expect(changes, [true, false, true, false]);
+
+      // External restart clears hibernated -> false.
+      shouldFailStop = false;
+      controller.update(
+        engineRunning: true,
+        hostIsLocal: false,
+        appForeground: true,
+        hasActiveWork: false,
+      );
+      scheduler.advance(const Duration(seconds: 15));
+      await Future<void>.delayed(Duration.zero);
+      controller.update(
+        engineRunning: false,
+        engineStopped: true,
+        hostIsLocal: false,
+        appForeground: true,
+        hasActiveWork: false,
+      );
+      controller.update(
+        engineRunning: true,
+        hostIsLocal: false,
+        appForeground: true,
+        hasActiveWork: false,
+      );
+      expect(changes, [true, false, true, false, true, false]);
+
+      // clearHibernated() clears hibernated -> false (and is idempotent).
+      scheduler.advance(const Duration(seconds: 15));
+      await Future<void>.delayed(Duration.zero);
+      controller.clearHibernated();
+      controller.clearHibernated();
+      expect(changes, [true, false, true, false, true, false, true, false]);
+    });
+
     testWidgets('default Timer integrates cleanly with FakeAsync widget clock', (tester) async {
       final controller = EngineHibernateController(
         stopEngine: () async => stopCalls++,
@@ -727,6 +807,37 @@ void main() {
       await _flush(container);
       expect(bridge.stopCalls, 0);
       expect(container.read(localRuntimeProvider).status.phase, RuntimePhase.running);
+    });
+
+    test('localEngineHibernatedProvider tracks false -> true -> false across hibernate and wake', () async {
+      container.listen(engineHibernateProvider, (_, _) {});
+      await _flush(container);
+      expect(container.read(localEngineHibernatedProvider), isFalse);
+
+      // Background idle hibernate -> true.
+      container.read(appForegroundProvider.notifier).set(false);
+      await _flush(container);
+      scheduler.advance(const Duration(minutes: 3));
+      await _flush(container);
+      expect(container.read(localRuntimeProvider).status.phase, RuntimePhase.installed);
+      expect(container.read(localEngineHibernatedProvider), isTrue);
+
+      // Foreground return wakes engine -> false.
+      container.read(appForegroundProvider.notifier).set(true);
+      await _flush(container);
+      expect(container.read(localRuntimeProvider).status.phase, RuntimePhase.running);
+      expect(container.read(localEngineHibernatedProvider), isFalse);
+
+      // Remote host switch hibernate -> true, then error/uninstall clears -> false.
+      container.read(activeHostProvider.notifier).select(const HostRef.ssh('mac-studio'));
+      await _flush(container);
+      scheduler.advance(const Duration(seconds: 15));
+      await _flush(container);
+      expect(container.read(localEngineHibernatedProvider), isTrue);
+
+      bridge.emitPhase(RuntimePhase.error);
+      await _flush(container);
+      expect(container.read(localEngineHibernatedProvider), isFalse);
     });
 
     test('HarmonyOS skips auto-hibernation so the in-process engine does not trigger app reopen', () async {

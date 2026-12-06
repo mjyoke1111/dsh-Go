@@ -185,6 +185,7 @@ def pillow_frames(path):
 HAVE_FFMPEG = shutil.which('ffmpeg') is not None
 
 
+@unittest.skipUnless(os.path.isdir(PETS), 'bundled mascot pet packs removed in Feather build')
 class PackFormat(unittest.TestCase):
     def test_fields(self):
         for pid in IDS:
@@ -411,6 +412,10 @@ class PackFormat(unittest.TestCase):
                     self.assertLessEqual(max(edges) - p['anchor']['baseline'], MAX_DIP)
 
 
+@unittest.skipUnless(
+    os.path.isdir(PETS) and os.path.isdir(SRC),
+    'bundled mascot pet packs and source art removed in Feather build',
+)
 class AgainstSource(unittest.TestCase):
     def test_sources_present(self):
         for pid in IDS:

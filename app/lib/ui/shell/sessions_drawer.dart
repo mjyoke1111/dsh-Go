@@ -18,6 +18,7 @@ import '../../runtime/local_footprint.dart';
 import '../../state/bots_state.dart';
 import '../../state/connection_state.dart';
 import '../../state/engine_control.dart';
+import '../../state/feather_ui_flags.dart';
 import '../../state/hosts_state.dart';
 import '../../state/drawer_view_state.dart';
 import '../../state/session_attention_state.dart';
@@ -175,15 +176,19 @@ class SessionsDrawer extends ConsumerWidget {
                         ),
                       ),
                       // 模式 and 网页模式, quietly: the one solid element stays 新对话.
-                      const ModeKey(),
-                      const SizedBox(width: 8),
+                      if (!FeatherUiFlags.minimalShell) ...[
+                        const ModeKey(),
+                        const SizedBox(width: 8),
+                      ],
                       const WebModeKey(tier: GlassTier.pill),
                       const SizedBox(width: 8),
                       // When even the lockup's room is not enough, 新对话
                       // keeps its glyph and lets its words go.
                       NewChatButton(
                         onTap: newChat,
-                        compact: NewChatButton.widthOf(context) > box.maxWidth - (36 + 8 + 36 + 8),
+                        compact:
+                            NewChatButton.widthOf(context) >
+                            box.maxWidth - (FeatherUiFlags.minimalShell ? (36 + 8) : (36 + 8 + 36 + 8)),
                       ),
                     ],
                   ),
@@ -199,13 +204,14 @@ class SessionsDrawer extends ConsumerWidget {
         trailing: switcher ? null : _ViewOptionsKey(onClose: onClose, besideSearch: true),
       ),
       // 伙伴小屋 has a fixed place here, whatever list or host is showing.
-      CompanionDrawerRow(
-        onTap: () {
-          Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const CompanionPage(sections: true)));
-          // Close once the page covers us, so "back" lands on the chat.
-          Future<void>.delayed(AppMotion.slow, onClose);
-        },
-      ),
+      if (!FeatherUiFlags.minimalShell)
+        CompanionDrawerRow(
+          onTap: () {
+            Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const CompanionPage(sections: true)));
+            // Close once the page covers us, so "back" lands on the chat.
+            Future<void>.delayed(AppMotion.slow, onClose);
+          },
+        ),
       // The workspace switcher (once the host's workspace list has
       // arrived) and the list's options, then the status filters. With no
       // switcher the options sit beside the search bar instead of alone on an

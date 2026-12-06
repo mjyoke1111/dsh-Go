@@ -11,6 +11,8 @@ import 'package:dsh_app/ui/pets/pet_picker.dart' show codexImportWarnings, codex
 import 'package:flutter/widgets.dart' show Locale;
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support.dart' show diskPack, diskPackJson, syntheticSheetPng;
+
 /// A real (transparent) PNG of [w] × [h]; [data] replaces its image data
 /// (filter bytes included), [interlace] sets IHDR's interlace method,
 /// [chunks] are empty chunks of those types after IHDR.
@@ -143,12 +145,11 @@ void main() {
 
   test('the shipped packs pass every check an import makes', () {
     for (final id in ['deepy-whale', 'whale-girl']) {
-      final dir = 'assets/pets/$id';
-      final json = jsonDecode(File('$dir/pack.json').readAsStringSync()) as Map<String, Object?>;
+      final json = diskPackJson(id);
       expect(overlayPackProblem(json), isNull, reason: id);
-      final sheets = {for (final a in (json['animations']! as Map).values) (a as Map)['sheet'] as String};
-      for (final sheet in sheets) {
-        expect(pngIntact(File('$dir/$sheet').readAsBytesSync()), isTrue, reason: '$id/$sheet');
+      final pack = diskPack(id);
+      for (final anim in pack.animations.values) {
+        expect(pngIntact(syntheticSheetPng(anim, scale: pack.scale)), isTrue, reason: '$id/${anim.sheet}');
       }
     }
   });

@@ -1,9 +1,6 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
-
-import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
 
 import 'streaming_asr_model.dart';
 
@@ -36,7 +33,7 @@ typedef StreamingAsrDecoderFactory = StreamingAsrDecoder Function(StreamingAsrMo
 
 /// 16 kHz mono PCM16LE in; ordered hypotheses out. This does not start the microphone.
 class StreamingAsr {
-  StreamingAsr({StreamingAsrDecoderFactory createDecoder = _SherpaDecoder.new})
+  StreamingAsr({StreamingAsrDecoderFactory createDecoder = _unsupportedDecoder})
     : _createDecoder = createDecoder; // ignore: prefer_initializing_formals
 
   final StreamingAsrDecoderFactory _createDecoder;
@@ -59,6 +56,9 @@ class StreamingAsr {
   /// Replaces any previous recognition. Subscribe to [events] before feeding PCM.
   Future<void> start(StreamingAsrModel model) {
     if (_disposed) return Future.error(StateError('StreamingAsr is disposed'));
+    if (identical(_createDecoder, _unsupportedDecoder)) {
+      return Future.error(UnsupportedError('On-device Sherpa-ONNX streaming ASR is unavailable in DSH Feather'));
+    }
     final run = ++_run;
     return _enqueue(() async {
       if (run != _run) return;
@@ -300,83 +300,5 @@ Future<void> _recognize((SendPort, StreamingAsrDecoderFactory) arguments) async 
   }
 }
 
-class _SherpaDecoder implements StreamingAsrDecoder {
-  factory _SherpaDecoder(StreamingAsrModel model) {
-    for (final path in [model.encoder, model.decoder, model.joiner, model.tokens]) {
-      final stat = File(path).statSync();
-      if (stat.type != FileSystemEntityType.file || stat.size == 0) {
-        throw FileSystemException('ASR model file is missing or empty', path);
-      }
-    }
-    sherpa.initBindings();
-    final recognizer = sherpa.OnlineRecognizer(
-      sherpa.OnlineRecognizerConfig(
-        model: sherpa.OnlineModelConfig(
-          transducer: sherpa.OnlineTransducerModelConfig(
-            encoder: model.encoder,
-            decoder: model.decoder,
-            joiner: model.joiner,
-          ),
-          tokens: model.tokens,
-          modelType: 'zipformer',
-          numThreads: 2,
-          debug: false,
-        ),
-        rule2MinTrailingSilence: 1.0,
-        rule3MinUtteranceLength: 110.0,
-      ),
-    );
-    try {
-      return _SherpaDecoder._(recognizer, recognizer.createStream());
-    } catch (_) {
-      recognizer.free();
-      rethrow;
-    }
-  }
-
-  _SherpaDecoder._(this._recognizer, this._stream);
-  final sherpa.OnlineRecognizer _recognizer;
-  final sherpa.OnlineStream _stream;
-  var _text = '';
-
-  @override
-  void feed(Float32List samples) {
-    _stream.acceptWaveform(samples: samples, sampleRate: 16000);
-    _decode();
-  }
-
-  void _decode() {
-    var decoded = false;
-    while (_recognizer.isReady(_stream)) {
-      _recognizer.decode(_stream);
-      decoded = true;
-    }
-    if (decoded) _text = _recognizer.getResult(_stream).text.trim();
-  }
-
-  @override
-  String get text => _text;
-  @override
-  bool get isEndpoint => _recognizer.isEndpoint(_stream);
-  @override
-  void reset() {
-    _recognizer.reset(_stream);
-    _text = '';
-  }
-
-  @override
-  void finish() {
-    _stream.acceptWaveform(samples: Float32List(4800), sampleRate: 16000);
-    _stream.inputFinished();
-    _decode();
-  }
-
-  @override
-  void close() {
-    try {
-      _stream.free();
-    } finally {
-      _recognizer.free();
-    }
-  }
-}
+StreamingAsrDecoder _unsupportedDecoder(StreamingAsrModel model) =>
+    throw UnsupportedError('On-device Sherpa-ONNX streaming ASR is unavailable in DSH Feather');

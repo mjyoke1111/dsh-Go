@@ -8,6 +8,7 @@ import 'dart:ui' as ui;
 import 'package:dsh_app/feel/feel.dart';
 import 'package:dsh_app/launch/launch_state.dart';
 import 'package:dsh_app/launch/whale_motion.dart';
+import 'package:dsh_app/state/feather_ui_flags.dart';
 import 'package:dsh_app/ui/launch/launch_overlay.dart';
 import 'package:dsh_app/ui/launch/whale_painter.dart';
 import 'package:flutter/material.dart';
@@ -394,5 +395,20 @@ void main() {
     await tester.pump(Duration(milliseconds: _total + 400));
     await tester.pump();
     expect(find.text('home'), findsOneWidget);
+  });
+
+  testWidgets('DSH Feather minimalShell skips the 4.3s whale splash and leaves as soon as ready', (tester) async {
+    final previous = FeatherUiFlags.minimalShell;
+    FeatherUiFlags.minimalShell = true;
+    addTearDown(() => FeatherUiFlags.minimalShell = previous);
+    final c = await start(tester, sdk: 30, systemSplash: false, reduceMotion: false);
+    await tester.pump();
+    expect(c.phase, LaunchPhase.playing);
+    expect(whaleCanvas, findsNothing);
+    expect(c.holds, isFalse);
+    c.ready();
+    await tester.pump();
+    expect(c.phase, LaunchPhase.gone);
+    expect(channel.calls, contains('done'));
   });
 }

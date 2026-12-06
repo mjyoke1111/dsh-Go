@@ -69,7 +69,9 @@ class PetSettingsPage extends ConsumerWidget {
       title: l10n.botsPets,
       children: [
         SettingsSection(
-          footer: Text(_source(l10n, prefs.packId, ref.watch(petPackProvider(prefs.packId)).value)),
+          footer: Text(
+            _source(l10n, prefs.packId, prefs.packId == noPetId ? null : ref.watch(petPackProvider(prefs.packId)).value),
+          ),
           children: const [PetPicker(importable: true)],
         ),
         // 自己带来的素材：交给新对话里的 AI，用 pet-theme 技能转成宠物包.

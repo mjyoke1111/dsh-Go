@@ -46,6 +46,15 @@ enum Cue {
 
   const Cue(this.file);
   final String file;
+
+  /// Large WAV cues intentionally omitted from the slim Feather bundle.
+  static const trimmed = <Cue>{launch, modeWork, modeCompanion, modeTavern};
+
+  /// Cues shipped under `assets/sounds/`.
+  static List<Cue> get bundled => [
+    for (final cue in values)
+      if (!trimmed.contains(cue)) cue,
+  ];
 }
 
 /// What a reply adds as it streams in.
@@ -466,8 +475,16 @@ abstract final class Feel {
       final order = [Cue.launch, ...Cue.values.where((c) => c != Cue.launch)];
       for (final batch in [order.take(1), order.skip(1)]) {
         final files = <String, String>{};
+        var isLaunchBatch = false;
         for (final cue in batch) {
-          final data = await rootBundle.load('assets/sounds/${cue.file}.wav');
+          if (cue == Cue.launch) isLaunchBatch = true;
+          final ByteData data;
+          try {
+            data = await rootBundle.load('assets/sounds/${cue.file}.wav');
+          } catch (_) {
+            // Trimmed or absent cue WAV: skip gracefully so remaining cues still load.
+            continue;
+          }
           final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
           final file = File('${dir.path}/${cue.file}-${_digest(bytes)}.wav');
           if (!file.existsSync()) {
@@ -477,10 +494,12 @@ abstract final class Feel {
           }
           files[cue.file] = file.path;
         }
-        await _channel.invokeMethod<void>('load', files);
-        // The first batch is the launch sound alone.
-        if (files.containsKey(Cue.launch.file)) {
-          _launchLoaded = true;
+        if (files.isNotEmpty) {
+          await _channel.invokeMethod<void>('load', files);
+        }
+        // The first batch is the launch sound alone: settle whether loaded or trimmed.
+        if (isLaunchBatch) {
+          _launchLoaded = files.containsKey(Cue.launch.file);
           _launchSettled();
         }
       }

@@ -12,6 +12,8 @@ import 'launch/launch_state.dart';
 import 'links/page_links.dart' show registerPageLink, tavernPageLink;
 import 'performance/performance_policy.dart';
 import 'runtime/local_paths.dart';
+import 'state/appearance_state.dart';
+import 'state/feather_ui_flags.dart';
 import 'state/locale_state.dart';
 import 'ui/common/third_party_licenses.dart';
 import 'ui/settings/font_licenses.dart';
@@ -21,9 +23,11 @@ import 'ui/theme/theme.dart';
 Future<void> main() => runWithFrameProbe(_startApp);
 
 Future<void> _startApp() async {
-  // Enable DSH Feather mobile efficiency defaults before startup work or widget builds.
+  // Enable DSH Feather mobile efficiency & clean desktop-style UI defaults before startup work or widget builds.
   PerformanceDefaults.featherDefaults = true;
   Feel.lazyLoad = true;
+  AppearanceSettings.featherDesktopDefault = true;
+  FeatherUiFlags.minimalShell = true;
   if (!frameProbeEnabled) SteadyFrameBinding();
   WidgetsFlutterBinding.ensureInitialized();
   appErrorCapture.install();

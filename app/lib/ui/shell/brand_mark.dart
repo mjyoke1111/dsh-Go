@@ -5,16 +5,15 @@ import '../../state/app_info.dart';
 import '../theme/theme.dart';
 import 'brand_glyph.g.dart';
 
-/// The dsh-go mark: a fish tail with its bubble.
+/// The DSH Feather mark: a stylized geometric feather with its spark accent.
 ///
-/// Vector paths generated from the brand masters in `assets/brand/`
-/// (`brand_glyph.g.dart`, by `tool/make_brand_mark.py`), in the launcher icon's
-/// 108 grid, so the mark and the themed launcher layer
-/// (`android/app/src/main/res/drawable/ic_launcher_monochrome.xml`) never drift
-/// apart.
+/// Original AGPL vector paths from `assets/brand/dsh_feather.svg`
+/// (`brand_glyph.g.dart`), in the launcher icon's 108 grid, so the mark and the
+/// themed launcher layer (`android/app/src/main/res/drawable/ic_launcher_monochrome.xml`)
+/// never drift apart.
 ///
-/// - By default the colour glyph: soft blue and lilac glass, one tuning for light
-///   pages and one for dark, picked by the theme.
+/// - By default the colour glyph: crisp indigo/slate facets for light pages and
+///   luminous white/ice facets for dark pages, picked by the theme.
 /// - [color]: one flat tint (a quiet footer, white on the poster card).
 /// - [tile]: the launcher tile, the glyph on the icon's gradient rounded square.
 class BrandMark extends StatelessWidget {
@@ -98,8 +97,8 @@ class _BrandPainter extends CustomPainter {
     canvas.restore();
   }
 
-  /// The colour glyph: the tail's gradient over the whole silhouette, the fin (behind
-  /// the stem) and the belly (in front of it) over that, then the bubble.
+  /// The colour glyph: the feather silhouette, its upper vane and lower plume
+  /// facets over that, then the spark accent.
   static void _glass(Canvas canvas, {required bool dark}) {
     canvas
       ..drawPath(BrandGlyph.body, Paint()..shader = dark ? BrandGlyph.tailDark : BrandGlyph.tailLight)

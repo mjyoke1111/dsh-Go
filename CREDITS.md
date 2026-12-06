@@ -1,22 +1,23 @@
 # Credits & Attribution
 
-This repository (`mjyoke1111/dsh-Go`) is an independent, public **AGPL-3.0** development fork of **[ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)**, maintained as a personal playground for experimenting with side-by-side Android builds (`DSH Go Dev`, package `io.github.ccch1mneyyy.dsh_app.dev`).
+**DSH Feather** (`mjyoke1111/dsh-Go`) — *Inspired by DeepSeek Harness* — is an independent, public **AGPL-3.0** derivative of **[ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)** focused on lightweight mobile efficiency, a calm UI, and clean side-by-side Android installs (`DSH Feather` / `io.github.mjyoke1111.dsh_feather` and `DSH Feather Dev` / `io.github.mjyoke1111.dsh_feather.dev`).
 
-## Upstream Project
+## Upstream Projects
 
-- **Upstream Repository**: [https://github.com/ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)
-- **Upstream Maintainer**: [ccch1mneyyy](https://github.com/ccch1mneyyy) (DSH-TUI / DSH Go)
-- **Underlying Engine**: [DeepSeek Harness (`deepseek-ai/deepseek-harness`)](https://github.com/deepseek-ai/deepseek-harness)
+- **Upstream Mobile Client**: [https://github.com/ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)
+- **Original Upstream Author**: [ccch1mneyyy](https://github.com/ccch1mneyyy) (DSH-TUI / DSH Go)
+- **Underlying Agent Engine**: [DeepSeek Harness (`deepseek-ai/deepseek-harness`)](https://github.com/deepseek-ai/deepseek-harness)
+- **Remote Connection Protocol**: [DSHarness Remote (`liguobao/ds-harness-remote`)](https://github.com/liguobao/ds-harness-remote) (MIT)
 - **License**: GNU Affero General Public License v3.0 — see [LICENSE](LICENSE) (kept verbatim and unmodified).
 
-## Third-Party Components & Brand Assets
+## Artwork & Third-Party Components
 
-- All third-party code, libraries, fonts, and runtime components remain credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-- Brand marks, mascot artwork, and showcase imagery remain subject to the non-AGPL rights reserved by `ccch1mneyyy` as documented in [ASSETS.md](ASSETS.md). Per `ASSETS.md`, these assets are retained here solely for building, testing, and running this development repository; any public redistribution as a branded derivative product must replace them with original branding and artwork.
-- The licensed companion pack (`whale-girl.zip`) is not included in this repository or its CI builds (`--no-companion`).
+- **Original AGPL-3.0 Branding & Artwork**: All non-AGPL upstream brand marks, mascot packs (Deepy, Pink Fish, Whale Girl), star stickers, whale glyphs, and `docs/assets/` showcase artwork from `ccch1mneyyy/dsh-Go` have been removed and replaced with original AGPL-3.0 **DSH Feather** artwork as documented in [ASSETS.md](ASSETS.md).
+- **Third-Party Code, Fonts & Models**: All third-party libraries, fonts, runtime binaries, and on-device speech models retain their original licenses and attributions in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [ASSETS.md](ASSETS.md).
+- **Proprietary Companion Pack Excluded**: The licensed Live2D companion pack (`whale-girl.zip`) is not included in this repository or its CI builds (`--no-companion`).
 
 ## Fork Policy
 
-- **No External PRs Upstream**: Upstream (`ccch1mneyyy/dsh-Go`) does not accept external pull requests (see `CONTRIBUTING.md` and `.github/workflows/pr-gate.yml`). All experiments in this fork stay strictly inside `mjyoke1111/dsh-Go`.
-- **Side-by-Side Isolation**: Dev APKs built from this fork use `applicationIdSuffix = ".dev"` (`io.github.ccch1mneyyy.dsh_app.dev`), label `DSH Go Dev`, a distinct teal adaptive launcher background, and disabled upstream update mirrors so they coexist cleanly alongside official DSH Go installs.
-- **Change Log**: Fork-specific modifications are tracked in [CHANGELOG.fork.md](CHANGELOG.fork.md).
+- **Independent Repository**: Upstream (`ccch1mneyyy/dsh-Go`) does not accept external pull requests (see `CONTRIBUTING.md` and `.github/workflows/pr-gate.yml`). All DSH Feather development stays strictly inside `mjyoke1111/dsh-Go`.
+- **Package Isolation**: Release builds use `io.github.mjyoke1111.dsh_feather` (`DSH Feather`) and `--dev` builds use `io.github.mjyoke1111.dsh_feather.dev` (`DSH Feather Dev`, teal launcher background) with upstream update mirrors disabled, so they coexist cleanly alongside official `io.github.ccch1mneyyy.dsh_app` installs.
+- **Change Log**: Fork-specific changes relative to upstream are recorded in [CHANGELOG.fork.md](CHANGELOG.fork.md).

@@ -12,11 +12,12 @@ import '../performance/performance_state.dart';
 import 'pet_library.dart';
 import 'pet_state.dart';
 
-/// The pets that ship with the app, in picker order.
-const builtInPets = ['deepy-whale', 'whale-girl', 'pink-fish'];
+/// Built-in pets shipped with the app (none in the slim AGPL Feather build;
+/// users may still import custom pet packs).
+const builtInPets = <String>[];
 
-/// The default pet.
-const defaultPetId = 'deepy-whale';
+/// The default pet (none by default when no built-in mascots are bundled).
+const defaultPetId = noPetId;
 
 /// Explicit choice for the existing Android overlay. Pixel remains the default.
 enum PetOverlayRenderer {

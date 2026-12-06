@@ -3,6 +3,7 @@
 // (the pet's bubble replaces the glass banner while it is on screen), the
 // empty state's whale, and 宠物设置.
 
+import 'package:dsh_app/pets/pet_pack.dart';
 import 'package:dsh_app/pets/pet_prefs.dart';
 import 'package:dsh_app/pets/pet_signals.dart';
 import 'package:dsh_app/pets/pet_state.dart';
@@ -25,6 +26,15 @@ import 'support.dart';
 
 ChatAlert alert(AlertKind kind, String id) =>
     ChatAlert(host: HostRef.local, sessionId: id, kind: kind, key: turnKey, title: '标题', text: '这一轮已完成');
+
+class _FixedUserPets extends UserPetsController {
+  _FixedUserPets(this.packs);
+
+  final List<PetPack> packs;
+
+  @override
+  Future<List<PetPack>> build() async => packs;
+}
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
@@ -181,7 +191,7 @@ void main() {
 
     test('quiet, hidden or off the chat page: not on screen (the banner comes back)', () {
       final c = ProviderContainer(
-        overrides: [petPrefsProvider.overrideWith(() => FixedPetPrefs(const PetPrefs(loaded: true)))],
+        overrides: [petPrefsProvider.overrideWith(() => FixedPetPrefs(const PetPrefs(packId: 'deepy-whale', loaded: true)))],
       );
       addTearDown(c.dispose);
       c.read(petLayerShownProvider.notifier).set(true);
@@ -218,8 +228,10 @@ void main() {
           const PetSettingsPage(),
           overrides: [
             petClockProvider.overrideWithValue(clock.call),
+            petAssetBundleProvider.overrideWithValue(syntheticPetBundle),
+            userPetsProvider.overrideWith(() => _FixedUserPets([deepy, girl])),
             petPackProvider.overrideWith((ref, id) async => diskPack(id)),
-            petPrefsProvider.overrideWith(() => FixedPetPrefs(const PetPrefs(loaded: true))),
+            petPrefsProvider.overrideWith(() => FixedPetPrefs(const PetPrefs(packId: 'deepy-whale', loaded: true))),
           ],
         ),
       );
@@ -239,8 +251,10 @@ void main() {
             brightness: brightness,
             overrides: [
               petClockProvider.overrideWithValue(TestClock().call),
+              petAssetBundleProvider.overrideWithValue(syntheticPetBundle),
+              userPetsProvider.overrideWith(() => _FixedUserPets([deepy, girl])),
               petPackProvider.overrideWith((ref, id) async => diskPack(id)),
-              petPrefsProvider.overrideWith(() => FixedPetPrefs(const PetPrefs(loaded: true))),
+              petPrefsProvider.overrideWith(() => FixedPetPrefs(const PetPrefs(packId: 'deepy-whale', loaded: true))),
             ],
           ),
         );
@@ -266,8 +280,10 @@ void main() {
           inEnglish(const PetSettingsPage()),
           overrides: [
             petClockProvider.overrideWithValue(TestClock().call),
+            petAssetBundleProvider.overrideWithValue(syntheticPetBundle),
+            userPetsProvider.overrideWith(() => _FixedUserPets([deepy, girl])),
             petPackProvider.overrideWith((ref, id) async => diskPack(id)),
-            petPrefsProvider.overrideWith(() => FixedPetPrefs(const PetPrefs(loaded: true))),
+            petPrefsProvider.overrideWith(() => FixedPetPrefs(const PetPrefs(packId: 'deepy-whale', loaded: true))),
           ],
         ),
       );
@@ -314,7 +330,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 500));
       expect(c.read(petPrefsProvider).packId, noPetId);
       expect(find.text('安静模式'), findsNothing);
-      expect(find.byType(PetPreview), findsNWidgets(builtInPets.length + 1));
+      expect(find.byType(PetPreview), findsNWidgets(builtInPets.length + 3));
     });
 
     testWidgets('自定义: a slider under the sizes, saved on release, the pet at that height', (tester) async {

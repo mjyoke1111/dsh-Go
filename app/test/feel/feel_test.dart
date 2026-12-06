@@ -101,9 +101,29 @@ void main() {
     ]);
   });
 
-  test('every sound has its file, and every file is a sound', () {
+  test('every bundled sound has its file, and every file is a bundled sound', () {
     final files = Directory('assets/sounds').listSync().map((f) => f.uri.pathSegments.last).toSet();
-    expect(files, {for (final cue in Cue.values) '${cue.file}.wav'});
+    expect(files, {for (final cue in Cue.bundled) '${cue.file}.wav'});
+    for (final cue in Cue.trimmed) {
+      expect(files, isNot(contains('${cue.file}.wav')));
+    }
+  });
+
+  test('trimmed or absent cue WAVs are skipped while remaining sounds still load', () async {
+    SharedPreferences.setMockInitialValues({});
+    Feel.debugReset();
+    final loaded = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'probe') return {'haptics': false, 'sounds': true};
+      if (call.method == 'load') loaded.addAll((call.arguments as Map).keys.cast<String>());
+      return null;
+    });
+    await expectLater(Feel.load(), completes);
+    expect(loaded, isNot(contains(Cue.launch.file)));
+    for (final cue in Cue.trimmed) {
+      expect(loaded, isNot(contains(cue.file)));
+    }
+    await expectLater(Feel.launch(), completes);
   });
 
   test('the launch: its haptic, and its sound unless that is turned off', () async {

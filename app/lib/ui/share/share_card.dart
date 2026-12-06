@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 
 import '../../l10n/l10n.dart';
 import '../../state/app_info.dart';
+import '../../state/feather_ui_flags.dart';
 import '../chat/render/code_block.dart' show highlightCode;
 import '../chat/render/markdown_body.dart';
 import '../chat/render/markdown_image.dart' show MarkdownImageScope;
@@ -314,8 +315,12 @@ class _PageLayout extends StatelessWidget {
             ),
             // With no code, the brand block alone sits as far below the rule as
             // above the card's edge.
-            SizedBox(height: ShareCard.qrFor(card.content.link) == null ? ShareCard.inset : 20),
-            _Footer(link: card.content.link, template: card.template, qrBackground: paper ? _PaperLook.bottom : null),
+            SizedBox(height: ShareCard.qrFor(_resolvedShareLink(card.content.link)) == null ? ShareCard.inset : 20),
+            _Footer(
+              link: _resolvedShareLink(card.content.link),
+              template: card.template,
+              qrBackground: paper ? _PaperLook.bottom : null,
+            ),
           ],
         ),
       ),
@@ -375,13 +380,16 @@ class _FieldLayout extends StatelessWidget {
           children: [
             KeyedSubtree(key: const ValueKey('share-panel'), child: panel),
             const SizedBox(height: ShareCard.fieldInset),
-            _Footer(link: card.content.link, template: card.template),
+            _Footer(link: _resolvedShareLink(card.content.link), template: card.template),
           ],
         ),
       ),
     );
   }
 }
+
+String _resolvedShareLink(String link) =>
+    FeatherUiFlags.minimalShell && link == dshGoProjectUrl ? AppInfo.forkRepoUrl : link;
 
 /// Frosted glass: what is behind it blurred and brightened, a white wash
 /// that thins towards the bottom right, a rim of light on the top-left edge.

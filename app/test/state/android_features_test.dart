@@ -443,7 +443,7 @@ void main() {
   group('宠物设置', () {
     List<Override> pets() => [
       petPackProvider.overrideWith((ref, id) async => diskPack(id)),
-      petPrefsProvider.overrideWith(() => FixedPetPrefs(const PetPrefs(loaded: true))),
+      petPrefsProvider.overrideWith(() => FixedPetPrefs(const PetPrefs(packId: 'deepy-whale', loaded: true))),
     ];
 
     testWidgets('on Android: App 外显示', (tester) async {

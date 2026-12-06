@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Launcher background: the blue diagonal gradient of the app icon art, light top-left to
-     deep bottom-right (sampled from the source art; #8BA1DE / #4F68B7 at the visible corners). -->
+<!-- Original DSH Feather launcher background (DSH Blue (mist)). -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
@@ -15,8 +14,8 @@
                 android:startY="-5.87"
                 android:endX="100.43"
                 android:endY="113.87">
-                <item android:offset="0" android:color="#FF9AB0E8" />
-                <item android:offset="1" android:color="#FF405AAD" />
+                <item android:offset="0" android:color="#FF4D6BFE" />
+                <item android:offset="1" android:color="#FF2B46D9" />
             </gradient>
         </aapt:attr>
     </path>

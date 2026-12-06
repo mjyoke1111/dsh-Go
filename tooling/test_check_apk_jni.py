@@ -44,13 +44,23 @@ class ApkJniTest(unittest.TestCase):
         self.check({"classes.dex": dex_fixture(REQUIRED_CLASSES)})
 
     def test_descriptor_strings_and_type_references_do_not_count_as_definitions(self):
-        with self.assertRaisesRegex(ApkJniError, "OrtException"):
+        with self.assertRaisesRegex(ApkJniError, "MlKit"):
             self.check({"classes.dex": dex_fixture(set(), REQUIRED_CLASSES)})
 
-    def test_renamed_exception_class_fails(self):
-        defined = REQUIRED_CLASSES - {"Lai/onnxruntime/OrtException;"} | {"La/b;"}
-        with self.assertRaisesRegex(ApkJniError, "OrtException"):
+    def test_renamed_required_class_fails(self):
+        defined = REQUIRED_CLASSES - {"Lcom/google/mlkit/common/MlKit;"} | {"La/b;"}
+        with self.assertRaisesRegex(ApkJniError, "MlKit"):
             self.check({"classes.dex": dex_fixture(defined)})
+
+    def test_stripped_onnx_sherpa_and_speech_assets_fail(self):
+        for entry in (
+            "lib/arm64-v8a/libonnxruntime.so",
+            "lib/arm64-v8a/libsherpa-onnx-c-api.so",
+            "lib/arm64-v8a/libsherpa-onnx-cxx-api.so",
+            "assets/speech/silero_vad.onnx",
+        ):
+            with self.subTest(entry=entry), self.assertRaisesRegex(ApkJniError, "stripped native/speech bloat"):
+                self.check({"classes.dex": dex_fixture(REQUIRED_CLASSES), entry: b"stub"})
 
     def test_class_definitions_across_secondary_dex_files_pass(self):
         for name in ("classes2.dex", "classes10.dex"):

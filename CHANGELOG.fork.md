@@ -2,7 +2,30 @@
 
 This file records modifications made in the `mjyoke1111/dsh-Go` development fork relative to upstream [`ccch1mneyyy/dsh-Go`](https://github.com/ccch1mneyyy/dsh-Go).
 
-## Unreleased — DSH Feather Milestone 1: Efficiency & Low-RAM Core
+## Unreleased — DSH Feather Milestones 2 & 3: Desktop-Style Minimal UI, Native Shrink & Rebrand
+
+### Added
+- **DSH Desktop-Inspired `ThemePack.featherDesktop`** (`app/lib/themes/theme_pack.dart`, `app/lib/ui/theme/theme_style.dart`, `app/lib/state/appearance_state.dart`):
+  - Pure flat neutral light (`#FFFFFF` / `#F8FAFC`) and deep charcoal dark (`#111317` / `#16191F`) surfaces, crisp 1px hairlines (`#E2E8F0` / `#262B34`), WCAG AA verified DeepSeek blue accents (`#415FF2` light / `#6B85FF` dark), zero glow/blur/shadow, and expanded `applyThemePackScheme` flat `surfaceContainer*` derivation.
+  - Enabled as default at runtime in `app/lib/main.dart` (`AppearanceSettings.featherDesktopDefault = true`) while respecting explicit user choices and keeping headless test defaults untouched.
+- **Hibernated Local Engine UI Status Pill** (`app/lib/runtime/engine_hibernate.dart`, `app/lib/ui/engine/engine_status.dart`, `app/lib/ui/chat/chat_screen.dart`, `app/lib/ui/remote/host_status.dart`, `app/lib/ui/engine/engine_screen.dart`, `app/lib/ui/settings/settings_screen.dart`):
+  - Exposed `localEngineHibernatedProvider` and surfaced `"Hibernated"` / `"休眠中"` in `ChatHeader`, `IdentityBar`, `EngineScreen`, and `SettingsScreen`, with tap-to-wake in `ChatHeader`.
+- **Clean Minimal Mobile Shell & Fast Launch** (`app/lib/state/feather_ui_flags.dart`, `app/lib/app.dart`, `app/lib/ui/shell/{sessions_drawer,home_shell}.dart`, `app/lib/ui/settings/settings_screen.dart`, `app/lib/ui/features/feature_catalog.dart`, `app/lib/ui/launch/launch_overlay.dart`):
+  - Under `FeatherUiFlags.minimalShell = true` (set in `main.dart`), hides `CompanionDrawerRow`, `ModeKey`, `PetEntryTile`, forum entry, and skips mounting companion always-on/phone-session bridges, `TavernIntakeHost`, `ForumLinkHost`, `petOverlayBridgeProvider`, and the 4.3s whale leap splash delay.
+- **100% Original AGPL-3.0 DSH Feather Artwork & Icons** (`app/assets/brand/dsh_feather.svg`, `app/lib/ui/shell/brand_glyph.g.dart`, `app/lib/ui/chat/widgets/whale_tail.dart`, `app/android/app/src/main/res/{drawable,mipmap-*}/`, iOS/OHOS/site icons):
+  - Replaced all non-AGPL fish-tail/whale/star/pet artwork with original geometric DSH Feather vector curves and adaptive icons across all densities.
+
+### Changed / Removed
+- **Native APK Bloat Strip (~23–25 MB APK shrink)**:
+  - Deleted `app/android/app/src/main/assets/speech/` (`silero_vad.onnx`, `smart-turn-v3.2-cpu.onnx`, `-11.0 MB` raw).
+  - Removed `onnxruntime-android` and `com.google.mlkit:text-recognition-chinese` from `app/android/app/build.gradle.kts`, excluded `**/libonnxruntime.so` and `**/libsherpa-onnx-*.so` via `packaging.jniLibs.excludes`, and added clean fallback stubs in `OrtSpeechModels.kt`, `SpeechGates.kt`, `CompanionEmbeddingPlugin.kt`, `MlKitRuntime.kt`, `MlKitSession.kt`, `MlKitLocalOcr.kt`, and `app/lib/voice/streaming_asr.dart` (preserving WebRTC P2P, QR pairing via `mobile_scanner`, accessibility phone control, and Android OS `SpeechRecognizer`).
+  - Updated `third_party_licenses.dart`, `THIRD_PARTY_NOTICES.md`, `third_party_licenses_test.dart`, and `tooling/check_apk_jni.py` in lockstep.
+- **Non-AGPL Asset Purge & Sound Trim (~26.3 MiB repo / ~4.8 MiB APK asset savings)**:
+  - Removed `app/assets/pets/`, `app/assets/star/`, `app/assets/whale/`, `app/tool/{pet_src,whale_src}/`, `docs/assets/`, and 4 heavy WAVs (`launch.wav`, `mode_*.wav`, `-1.56 MB`), keeping 13 compact UI cues with missing-cue resilience in `Feel`.
+- **DSH Feather Rebrand (`io.github.mjyoke1111.dsh_feather`)**:
+  - Updated Android `applicationId` to `io.github.mjyoke1111.dsh_feather` (`.dev` -> `io.github.mjyoke1111.dsh_feather.dev`, label `DSH Feather` / `DSH Feather Dev`), `shortcuts.xml`, `AppStrings.kt`, `AppInfo`, `AboutPage` (*"Inspired by DeepSeek Harness"* + prominent AGPL-3.0 upstream attribution), `UpdateConfig` (`mjyoke1111/dsh-Go`), `README*.md`, `CREDITS.md`, `ASSETS.md`, `tooling/build-apk.sh`, and `.github/workflows/fork-android-apk.yml`.
+
+## DSH Feather Milestone 1: Efficiency & Low-RAM Core (`de1d9fe`)
 
 ### Added
 - **Smart Local Engine Auto-Hibernate** (`app/lib/runtime/engine_hibernate.dart`, wired in `app/lib/app.dart`):

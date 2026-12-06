@@ -24,14 +24,16 @@ typedef _W = WhaleMotion;
 /// would inherit). [dispose] when the launch screen goes.
 class WhaleScene {
   WhaleScene({required this.dark, this.icon, TextStyle? text})
-    : colours = dark ? WhaleColours.dark : WhaleColours.light,
+    : _wordmark = AppInfo.name,
+      colours = dark ? WhaleColours.dark : WhaleColours.light,
       _style = (text ?? const TextStyle()).merge(
         AppType.wordmark(size: WhaleMotion.wordmarkSize, color: dark ? LaunchColors.paper : LaunchColors.ink),
       ) {
-    _letters = [for (final ch in AppInfo.name.split('')) _letter(ch, _style)..layout()];
+    _letters = [for (final ch in _wordmark.split('')) _letter(ch, _style)..layout()];
     _sheened = List.filled(_letters.length, null);
   }
 
+  final String _wordmark;
   final bool dark;
 
   /// The icon as the system's launch window drew it (with its plate), or null when it drew none.
@@ -59,9 +61,9 @@ class WhaleScene {
       foreground: Paint()
         ..shader = ui.Gradient.linear(Offset(at - 26, 0), Offset(at + 26, 0), [word, light, word], const [0, 0.5, 1]),
     );
-    final letter = _sheened[i] ??= _letter(AppInfo.name[i], style);
+    final letter = _sheened[i] ??= _letter(_wordmark[i], style);
     return letter
-      ..text = TextSpan(text: AppInfo.name[i], style: style)
+      ..text = TextSpan(text: _wordmark[i], style: style)
       ..layout();
   }
 
@@ -389,7 +391,7 @@ class WhalePainter extends CustomPainter {
     for (var i = 0; i < letters.length; i++) {
       final letter = letters[i];
       final at = _W.letters + i * _W.letterGap;
-      if (AppInfo.name[i] != ' ') {
+      if (scene._wordmark[i] != ' ') {
         rings.add((x + letter.width / 2, at));
         final p = span(t, (at, at + 460));
         if (p > 0) {

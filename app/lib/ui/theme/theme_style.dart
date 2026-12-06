@@ -341,12 +341,58 @@ ColorScheme applyThemePackScheme(ColorScheme base, ThemePack? pack) {
   final isDark = base.brightness == Brightness.dark;
   final o = isDark ? pack.palette.dark : pack.palette.light;
   if (o.isEmpty) return base;
+
+  Color? surface;
+  Color? surfaceDim;
+  Color? surfaceBright;
+  Color? surfaceContainerLowest;
+  Color? surfaceContainerLow;
+  Color? surfaceContainer;
+  Color? surfaceContainerHigh;
+  Color? surfaceContainerHighest;
+
+  if (o.surface != null) {
+    final s = Color(o.surface!);
+    surface = s;
+    final opaqueSurface = s.withValues(alpha: 1.0);
+    Color flatten(int argb) => Color.alphaBlend(Color(argb), opaqueSurface);
+    final outlineVar = o.outlineVariant != null ? flatten(o.outlineVariant!) : null;
+    if (isDark) {
+      final target = outlineVar ?? Color.lerp(opaqueSurface, Colors.white, 0.14)!;
+      surfaceContainerLowest = Color.lerp(opaqueSurface, Colors.black, 0.20)!;
+      surfaceContainerLow = o.sheetFill != null ? flatten(o.sheetFill!) : Color.lerp(opaqueSurface, target, 0.30)!;
+      surfaceContainer = o.cardFill != null ? flatten(o.cardFill!) : Color.lerp(opaqueSurface, target, 0.55)!;
+      surfaceContainerHigh = Color.lerp(surfaceContainer, target, 0.45)!;
+      surfaceContainerHighest = Color.lerp(surfaceContainer, target, 0.85)!;
+      surfaceDim = surfaceContainerLowest;
+      surfaceBright = surfaceContainerHighest;
+    } else {
+      final target = outlineVar ?? Color.lerp(opaqueSurface, Colors.black, 0.12)!;
+      surfaceContainerLowest = o.sheetFill != null
+          ? flatten(o.sheetFill!)
+          : Color.lerp(opaqueSurface, Colors.white, 0.55)!;
+      surfaceContainerLow = o.cardFill != null ? flatten(o.cardFill!) : Color.lerp(opaqueSurface, target, 0.25)!;
+      surfaceContainer = Color.lerp(opaqueSurface, target, 0.48)!;
+      surfaceContainerHigh = Color.lerp(opaqueSurface, target, 0.70)!;
+      surfaceContainerHighest = Color.lerp(opaqueSurface, target, 0.90)!;
+      surfaceDim = surfaceContainerHighest;
+      surfaceBright = surfaceContainerLowest;
+    }
+  }
+
   return base.copyWith(
     primary: o.primary != null ? Color(o.primary!) : null,
     onPrimary: o.onPrimary != null ? Color(o.onPrimary!) : null,
     primaryContainer: o.primaryContainer != null ? Color(o.primaryContainer!) : null,
     onPrimaryContainer: o.onPrimaryContainer != null ? Color(o.onPrimaryContainer!) : null,
-    surface: o.surface != null ? Color(o.surface!) : null,
+    surface: surface,
+    surfaceDim: surfaceDim,
+    surfaceBright: surfaceBright,
+    surfaceContainerLowest: surfaceContainerLowest,
+    surfaceContainerLow: surfaceContainerLow,
+    surfaceContainer: surfaceContainer,
+    surfaceContainerHigh: surfaceContainerHigh,
+    surfaceContainerHighest: surfaceContainerHighest,
     onSurface: o.onSurface != null ? Color(o.onSurface!) : null,
     onSurfaceVariant: o.onSurfaceVariant != null ? Color(o.onSurfaceVariant!) : null,
     outline: o.outline != null ? Color(o.outline!) : null,
@@ -423,35 +469,44 @@ DshSurfaces applyThemePackSurfaces(
       );
       pill = pill.copyWith(hairline: rule, hairlineWidth: s.hairlineWidth ?? 1.0, rim: Colors.transparent);
     case ThemeSurfacePreset.flat:
-      final chromeFill = isDark ? n.nightLow : n.mistLowest;
-      final sheetFill = isDark ? n.sheetDark : n.mistLow;
-      final cardFill = isDark ? n.nightContainer : n.mistLow;
-      final rule = isDark ? n.ruleDark : n.ruleLight;
+      final opaqueTop = top.withValues(alpha: 1.0);
+      final chromeFill = o.chromeFill != null
+          ? Color.alphaBlend(Color(o.chromeFill!), opaqueTop)
+          : (isDark ? n.nightLow : n.mistLowest);
+      final sheetFill = o.sheetFill != null
+          ? Color.alphaBlend(Color(o.sheetFill!), opaqueTop)
+          : (isDark ? n.sheetDark : n.mistLow);
+      final cardFill = o.cardFill != null
+          ? Color.alphaBlend(Color(o.cardFill!), opaqueTop)
+          : (isDark ? n.nightContainer : n.mistLow);
+      final rule = o.hairline != null
+          ? Color(o.hairline!)
+          : (isDark ? n.ruleDark : n.ruleLight).withValues(alpha: 0.4);
       chrome = GlassStyle(
         fill: chromeFill,
         fallbackFill: chromeFill,
-        hairline: rule.withValues(alpha: 0.4),
+        hairline: rule,
         hairlineWidth: s.hairlineWidth ?? 0.5,
         rim: Colors.transparent,
       );
       sheet = GlassStyle(
         fill: sheetFill,
         fallbackFill: sheetFill,
-        hairline: rule.withValues(alpha: 0.4),
+        hairline: rule,
         hairlineWidth: s.hairlineWidth ?? 0.5,
         rim: Colors.transparent,
       );
       card = GlassStyle(
         fill: cardFill,
         fallbackFill: cardFill,
-        hairline: rule.withValues(alpha: 0.4),
+        hairline: rule,
         hairlineWidth: s.hairlineWidth ?? 0.5,
         rim: Colors.transparent,
       );
       pill = GlassStyle(
         fill: cardFill,
         fallbackFill: cardFill,
-        hairline: rule.withValues(alpha: 0.4),
+        hairline: rule,
         hairlineWidth: s.hairlineWidth ?? 0.5,
         rim: Colors.transparent,
       );

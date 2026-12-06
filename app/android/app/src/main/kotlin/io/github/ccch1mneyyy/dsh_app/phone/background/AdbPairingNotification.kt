@@ -25,14 +25,14 @@ object AdbPairingNotification {
     const val CHANNEL_ID = "dsh_phone_pairing"
     const val NOTIFICATION_ID = 0x05D4
     const val CODE_KEY = "dsh_pairing_code"
-    private const val ACTION_SUBMIT = "io.github.ccch1mneyyy.dsh_app.PHONE_ADB_PAIR_CODE"
+    private fun actionSubmit(context: Context) = "${context.packageName}.PHONE_ADB_PAIR_CODE"
 
     fun show(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, AppStrings.get(context, R.string.pairing_channel), NotificationManager.IMPORTANCE_HIGH))
         val remoteInput = RemoteInput.Builder(CODE_KEY).setLabel(PhoneNotificationMarker.label(AppStrings.get(context, R.string.pairing_code))).build()
-        val submit = Intent(ACTION_SUBMIT).setPackage(context.packageName)
+        val submit = Intent(actionSubmit(context)).setPackage(context.packageName)
         val pending = PendingIntent.getBroadcast(
             context, 0, submit, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
         val action = Notification.Action.Builder(0, PhoneNotificationMarker.label(AppStrings.get(context, R.string.pairing_enter)), pending)

@@ -14,6 +14,7 @@ import '../../plugins/native/native_icons.dart';
 import '../../plugins/native/native_state.dart';
 import '../../plugins/seams/seams.dart';
 import '../../state/android_features.dart';
+import '../../state/feather_ui_flags.dart';
 import '../../state/plugins_state.dart';
 import '../common/feature_tile.dart';
 import '../agents/team_page.dart';
@@ -451,7 +452,23 @@ String get pluginFeatureSection => appL10n.catalogPlugins;
 /// 全部功能's sections, with an entry per plugin panel the host has (`main`)
 /// at the end of 插件. Exactly [featureSections] without one (on Android).
 final featureSectionsProvider = Provider.autoDispose<List<FeatureSection>>((ref) {
-  final sections = ref.watch(androidSystemFeaturesProvider) ? featureSections : _sectionsWithoutAndroid;
+  final rawSections = ref.watch(androidSystemFeaturesProvider) ? featureSections : _sectionsWithoutAndroid;
+  final sections = FeatherUiFlags.minimalShell
+      ? [
+          for (final section in rawSections)
+            section.items.any((item) => item.id == 'forum')
+                ? FeatureSection.localized(
+                    section.titleIn,
+                    [
+                      for (final item in section.items)
+                        if (item.id != 'forum') item,
+                    ],
+                    note: section.note,
+                    id: section.id,
+                  )
+                : section,
+        ]
+      : rawSections;
   final plan = ref.watch(seatPlanProvider(const SeatRequest(slot: Slots.main, placement: SeatPlacement.page)));
   final items = plan.visible;
   if (items.isEmpty) return sections;

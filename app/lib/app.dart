@@ -19,6 +19,7 @@ import 'remote/remote_background.dart';
 import 'runtime/engine_hibernate.dart' show engineHibernateProvider;
 import 'state/app_info.dart';
 import 'state/appearance_state.dart';
+import 'state/feather_ui_flags.dart';
 import 'state/locale_state.dart';
 import 'state/notify_state.dart' show notifyChannelProvider;
 import 'state/star_prompt.dart' show starPromptGateProvider, starPromptProvider;
@@ -236,17 +237,19 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    ref.watch(companionAlwaysOnOwnerProvider);
+    if (!FeatherUiFlags.minimalShell) ref.watch(companionAlwaysOnOwnerProvider);
     if (widget.home == null) {
       ref.watch(remoteBackgroundProvider);
       ref.watch(engineHibernateProvider);
     }
     // Only Android's native phone control knows her sessions.
     if (Platform.isAndroid) {
-      ref.watch(companionPhoneSessionsBridgeProvider);
+      if (!FeatherUiFlags.minimalShell) ref.watch(companionPhoneSessionsBridgeProvider);
       ref.watch(phoneOperatorBridgeProvider);
     }
-    if (ref.watch(companionResidencyProvider).enabled) ref.watch(petOverlayBridgeProvider);
+    if (!FeatherUiFlags.minimalShell && ref.watch(companionResidencyProvider).enabled) {
+      ref.watch(petOverlayBridgeProvider);
+    }
     // 刷新率设置改动时告诉原生;setMode 对同一个值不做任何事。
     unawaited(RefreshRateService.instance.setMode(ref.watch(performancePrefsProvider.select((p) => p.refreshRate))));
     final themeMode = ref.watch(uiThemeModeProvider.select((s) => s.value));

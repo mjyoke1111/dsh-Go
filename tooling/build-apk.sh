@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds dsh-go APKs. Every APK that goes onto a phone or emulator comes from
+# Builds DSH Feather APKs. Every APK that goes onto a phone or emulator comes from
 # here, dev and release alike: each build gets a fresh versionCode (the build
 # minute, see tooling/build_number.py), so it installs over the previous one and
 # the system refreshes what it cached for the old build (icons included).
@@ -20,11 +20,11 @@
 #   --no-companion                   release without the licensed companion pack
 #   --beta                           embed the beta channel token (internal builds only)
 #   --side                           test build that installs next to the released app
-#                                    (package ...dsh_app.test, named DSH Go 测试, own data)
-#   --run                            preview track that installs next to DSH Go and updates
-#                                    only from its own feed (package ...dsh_app.run, named DSH Run)
-#   --dev                            fork dev build that installs next to DSH Go
-#                                    (package ...dsh_app.dev, named DSH Go Dev, own data)
+#                                    (package io.github.mjyoke1111.dsh_feather.test, named DSH Feather 测试, own data)
+#   --run                            preview track that installs next to DSH Feather and updates
+#                                    only from its own feed (package io.github.mjyoke1111.dsh_feather.run, named DSH Feather Run)
+#   --dev                            fork dev build that installs next to DSH Feather & DSH Go
+#                                    (package io.github.mjyoke1111.dsh_feather.dev, named DSH Feather Dev, own data)
 #   --no-star                        release without the star prompt
 #   --dry-run                        print what would run
 #
@@ -157,7 +157,7 @@ done
 
 # Side/run/dev builds: own package (app/android/app/build.gradle.kts).
 # --side stays on the released update feed (local testing); --run is pinned to its own feed;
-# --dev builds the fork side-by-side package (...dsh_app.dev, "DSH Go Dev").
+# --dev builds the side-by-side dev package (io.github.mjyoke1111.dsh_feather.dev, "DSH Feather Dev").
 if ((dev)); then
   export DSH_DEV_BUILD=1
   unset DSH_SIDE_BUILD DSH_RUN_BUILD
@@ -172,7 +172,7 @@ elif ((side)); then
 else
   unset DSH_SIDE_BUILD DSH_RUN_BUILD DSH_DEV_BUILD
 fi
-echo "dsh-go $name ($code, $when) · $mode · ${flavors[*]}$( ((beta)) && echo ' · beta channel')$( ((side)) && echo ' · side (dsh_app.test)')$( ((run)) && echo ' · run (dsh_app.run)')$( ((dev)) && echo ' · dev (dsh_app.dev)')$( ((star_on)) && echo ' · star prompt')"
+echo "dsh-feather $name ($code, $when) · $mode · ${flavors[*]}$( ((beta)) && echo ' · beta channel')$( ((side)) && echo ' · side (dsh_feather.test)')$( ((run)) && echo ' · run (dsh_feather.run)')$( ((dev)) && echo ' · dev (dsh_feather.dev)')$( ((star_on)) && echo ' · star prompt')"
 if ((dry)); then
   for c in "${commands[@]}"; do echo "(cd app && ${c% })"; done
   ((keep_daemon)) || echo "(cd app/android && ./gradlew --stop)"
@@ -259,9 +259,15 @@ for i in "${!flavors[@]}"; do
     [[ $badge == *"versionCode='$code'"* && $badge == *"versionName='$name'"* ]] ||
       die "$f: APK says ${badge:-nothing}; expected versionName '$name' versionCode '$code'"
   fi
-  built+=("$apk")
+  if ((dev)); then
+    dev_apk="$OUT/dsh-feather-dev-$name-$f.apk"
+    cp -f "$apk" "$dev_apk"
+    built+=("$dev_apk")
+  else
+    built+=("$apk")
+  fi
 done
 
 echo
-echo "dsh-go $name ($code, $when)"
+echo "dsh-feather $name ($code, $when)"
 for apk in "${built[@]}"; do echo "  ${apk#"$ROOT/"}"; done

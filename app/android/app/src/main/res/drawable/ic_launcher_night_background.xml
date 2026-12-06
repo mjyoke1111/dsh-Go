@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Launcher background, 夜幕 (night): the default icon's diagonal (ic_launcher_background.xml)
-     in this variant's colours. -->
+<!-- Original DSH Feather launcher background (Deep Charcoal (night)). -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
@@ -15,8 +14,8 @@
                 android:startY="-5.87"
                 android:endX="100.43"
                 android:endY="113.87">
-                <item android:offset="0" android:color="#FF2C3D6C" />
-                <item android:offset="1" android:color="#FF0C122D" />
+                <item android:offset="0" android:color="#FF161B26" />
+                <item android:offset="1" android:color="#FF0D1017" />
             </gradient>
         </aapt:attr>
     </path>

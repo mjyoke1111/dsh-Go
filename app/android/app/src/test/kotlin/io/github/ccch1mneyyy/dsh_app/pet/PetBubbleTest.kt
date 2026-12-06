@@ -2,7 +2,6 @@ package io.github.ccch1mneyyy.dsh_app.pet
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -12,12 +11,63 @@ import java.io.File
  * (the body and the current animation's cell), never in front of it, at every kind of dock.
  */
 class PetBubbleTest {
+    private fun animJson(name: String, x: Int, y: Int, w: Int, h: Int, scale: Int, loop: Boolean = true): String =
+        """"$name": {"sheet": "$name.png", "frameW": ${w * scale}, "frameH": ${h * scale}, "cols": 2,
+            "box": {"x": $x, "y": $y, "w": $w, "h": $h}, "loop": $loop, "ms": 200,
+            "frames": [{"i": 0, "ms": 100}, {"i": 1, "ms": 100}]}"""
+
+    private fun syntheticPack(id: String): PetPack = when (id) {
+        "deepy-whale" -> PetPack.parse(
+            """{"schema": 1, "id": "deepy-whale", "name": "Deepy", "pixelArt": true, "scale": 5,
+                "canvas": {"w": 52, "h": 52}, "anchor": {"x": 28, "baseline": 48},
+                "contentBox": {"x": 12, "y": 26, "w": 36, "h": 22},
+                "hitBoxes": {"default": {"x": 12, "y": 26, "w": 33, "h": 22},
+                             "wide": {"x": 8, "y": 18, "w": 44, "h": 31},
+                             "sleeping": {"x": 7, "y": 23, "w": 39, "h": 25},
+                             "wideAnims": ["happy", "notification", "waking"],
+                             "sleepingAnims": ["sleeping"]},
+                "animations": {${listOf(
+                    animJson("idle", 12, 26, 36, 24, 5),
+                    animJson("happy", 0, 5, 52, 45, 5),
+                    animJson("waking", 8, 4, 44, 46, 5, loop = false),
+                    animJson("typing", 0, 17, 52, 33, 5),
+                    animJson("thinking", 0, 6, 47, 44, 5),
+                    animJson("notification", 3, 7, 47, 43, 5),
+                    animJson("sleeping", 2, 2, 44, 48, 5),
+                ).joinToString(",")}},
+                "states": {"idle": ["idle"], "attention": ["happy"], "waking": ["waking"],
+                           "working": ["typing"], "thinking": ["thinking"], "notification": ["notification"],
+                           "sleeping": ["sleeping"]}}""",
+        )
+        "whale-girl" -> PetPack.parse(
+            """{"schema": 1, "id": "whale-girl", "name": "鲸娘", "pixelArt": true, "scale": 1,
+                "canvas": {"w": 69, "h": 66}, "anchor": {"x": 35.5, "baseline": 60},
+                "contentBox": {"x": 12, "y": 12, "w": 52, "h": 49},
+                "hitBoxes": {"default": {"x": 13, "y": 12, "w": 50, "h": 48},
+                             "wide": {"x": 10, "y": 12, "w": 53, "h": 48},
+                             "sleeping": {"x": 12, "y": 12, "w": 51, "h": 49},
+                             "wideAnims": ["typing"], "sleepingAnims": ["sleeping"]},
+                "animations": {${listOf(
+                    animJson("idle", 12, 12, 52, 49, 1),
+                    animJson("happy", 5, 6, 59, 55, 1),
+                    animJson("waking", 9, 11, 55, 50, 1, loop = false),
+                    animJson("typing", 10, 4, 53, 57, 1),
+                    animJson("thinking", 12, 1, 55, 60, 1),
+                    animJson("notification", 12, 8, 52, 52, 1),
+                    animJson("sleeping", 12, 4, 51, 57, 1),
+                ).joinToString(",")}},
+                "states": {"idle": ["idle"], "attention": ["happy"], "waking": ["waking"],
+                           "working": ["typing"], "thinking": ["thinking"], "notification": ["notification"],
+                           "sleeping": ["sleeping"]}}""",
+        )
+        else -> error("unknown test pack $id")
+    }
+
     private fun shipped(id: String): PetPack {
         val dir = generateSequence(File("").absoluteFile) { it.parentFile }
             .flatMap { sequenceOf(File(it, "app/assets/pets/$id"), File(it, "assets/pets/$id")) }
             .firstOrNull { File(it, "pack.json").isFile }
-        assertNotNull("bundled pack $id", dir)
-        return PetPack.parse(File(dir, "pack.json").readText())
+        return if (dir != null) PetPack.parse(File(dir, "pack.json").readText()) else syntheticPack(id)
     }
 
     // A 1080×2400 phone at 2.75 px per dp: 96 px status bar, 63 px gesture bar; the overlay's

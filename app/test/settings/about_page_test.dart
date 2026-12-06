@@ -1,6 +1,8 @@
 import 'dart:ui' show SemanticsAction;
 
 import 'package:dsh_app/l10n/l10n.dart';
+import 'package:dsh_app/state/app_info.dart';
+import 'package:dsh_app/state/feather_ui_flags.dart';
 import 'package:dsh_app/state/star_prompt.dart';
 import 'package:dsh_app/state/update_state.dart';
 import 'package:dsh_app/ui/settings/about_page.dart';
@@ -142,7 +144,7 @@ void main() {
   testWidgets('the separate project star still opens the repository', (tester) async {
     await pump(tester);
     await tap(tester, 'settings-star');
-    expect(opened.map((uri) => uri.toString()), ['https://github.com/ccch1mneyyy/dsh-go']);
+    expect(opened.map((uri) => uri.toString()), [AppInfo.forkRepoUrl]);
     expect(store.writes.last.finished, isTrue);
   });
 
@@ -190,5 +192,66 @@ void main() {
     } finally {
       semantics.dispose();
     }
+  });
+
+  group('DSH Feather (minimalShell)', () {
+    late bool previousMinimal;
+
+    setUp(() {
+      previousMinimal = FeatherUiFlags.minimalShell;
+      FeatherUiFlags.minimalShell = true;
+    });
+
+    tearDown(() => FeatherUiFlags.minimalShell = previousMinimal);
+
+    for (final locale in AppLocale.supported) {
+      for (final brightness in Brightness.values) {
+        testWidgets('shows DSH Feather branding and upstream attribution at 360dp 1.3x in $locale $brightness', (
+          tester,
+        ) async {
+          await pump(tester, locale: locale, brightness: brightness, scale: 1.3);
+          final scrollable = find.byType(Scrollable).first;
+          expect(find.text(AppInfo.featherName), findsOneWidget);
+          expect(find.text(AppInfo.tagline), findsOneWidget);
+          expect(find.text(AppInfo.forkRepo), findsOneWidget);
+          expect(find.text(AppInfo.licenseName), findsOneWidget);
+          for (final key in [
+            'about-feather-repo',
+            'about-feather-license',
+            'about-upstream-repo',
+            'about-deepseek-harness',
+          ]) {
+            final row = find.byKey(ValueKey(key));
+            await tester.scrollUntilVisible(row, 200, scrollable: scrollable);
+            await tester.pumpAndSettle();
+            expect(tester.getSize(row).height, greaterThanOrEqualTo(64));
+            expect(tester.takeException(), isNull, reason: 'No overflow at $key');
+          }
+          expect(find.text(AppInfo.upstreamRepo), findsOneWidget);
+          expect(find.text(AppInfo.deepseekHarnessRepo), findsOneWidget);
+          expect(find.text(AppInfo.author), findsOneWidget);
+        });
+      }
+    }
+
+    testWidgets('fork, license and upstream links open their exact URLs', (tester) async {
+      await pump(tester);
+      final scrollable = find.byType(Scrollable).first;
+      const links = [
+        ('about-feather-repo', AppInfo.forkRepoUrl),
+        ('about-feather-license', AppInfo.licenseUrl),
+        ('about-upstream-repo', AppInfo.upstreamRepoUrl),
+        ('about-deepseek-harness', AppInfo.deepseekHarnessUrl),
+      ];
+      for (final (key, _) in links) {
+        final row = find.byKey(ValueKey(key));
+        await tester.scrollUntilVisible(row, 200, scrollable: scrollable);
+        await tester.pumpAndSettle();
+        await tester.tap(row);
+        await tester.pumpAndSettle();
+      }
+      expect(opened.map((uri) => uri.toString()), links.map((item) => item.$2));
+      expect(store.writes, isEmpty);
+    });
   });
 }

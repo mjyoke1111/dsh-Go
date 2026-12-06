@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
+import '../../runtime/engine_hibernate.dart' show localEngineHibernatedProvider;
 import '../../runtime/runtime_state.dart';
 import '../../state/connection_state.dart';
 import '../../state/hosts_state.dart';
@@ -35,7 +36,10 @@ class HostStatusView {
 /// Live status of [host]: the engine for 本机, the link for remote hosts.
 HostStatusView watchHostStatus(WidgetRef ref, HostRef host, {bool showRelayPath = false}) {
   if (host.isLocal) {
-    final view = EngineStatusView.of(ref.watch(localRuntimeProvider));
+    final view = EngineStatusView.of(
+      ref.watch(localRuntimeProvider),
+      hibernated: ref.watch(localEngineHibernatedProvider),
+    );
     return HostStatusView(view.tone, view.label);
   }
   final snapshot = ref.watch(hostLinkStatusProvider(host));

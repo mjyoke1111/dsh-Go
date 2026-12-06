@@ -211,7 +211,18 @@ class PetPackTest {
 
     /** The same table as `pet_pixel_test.dart` (the app) and `test/pets/pet_pixel_test.dart`: a drift on either side is caught. */
     @Test fun screenScaleMatchesTheAppForTheShippedPacks() {
-        val packs = shipped()
+        val packs = shipped().ifEmpty {
+            mapOf(
+                "whale-girl" to PetPack.parse(json),
+                "deepy-whale" to PetPack.parse(
+                    """{"schema": 1, "id": "deepy-whale", "name": "Deepy", "pixelArt": true, "scale": 5,
+                        "canvas": {"w": 52, "h": 52}, "anchor": {"x": 28, "baseline": 48},
+                        "contentBox": {"x": 12, "y": 26, "w": 36, "h": 22},
+                        "animations": {${anim("idle", 2, """{"x": 12, "y": 26, "w": 36, "h": 24}""", scale = 5)}},
+                        "states": {"idle": ["idle"]}}""",
+                ),
+            )
+        }
         val expected = mapOf(
             "whale-girl" to mapOf(
                 2.0f to listOf(1, 2, 3),

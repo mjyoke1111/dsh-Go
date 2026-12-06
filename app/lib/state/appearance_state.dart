@@ -49,6 +49,11 @@ class AppearanceSettings {
   /// 都不撞。
   static const defaultCustom = 0xFF5F7A55;
 
+  /// When `true`, fresh installations with no saved appearance preference
+  /// default to [ThemePack.featherDesktop]. Set at app startup in `main.dart`
+  /// so upstream tests and goldens keep Mist Glass by default.
+  static bool featherDesktopDefault = false;
+
   AppearanceSettings copyWith({
     AccentSource? source,
     String? presetId,
@@ -80,23 +85,36 @@ class AppearanceController extends Notifier<AppearanceSettings> {
   @override
   AppearanceSettings build() {
     _loaded = _load();
-    return const AppearanceSettings();
+    return AppearanceSettings(
+      themePackId: AppearanceSettings.featherDesktopDefault ? ThemePack.featherDesktop.id : null,
+    );
   }
 
   Future<void> _load() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      if (!ref.mounted) return;
       final source = AccentSource.values.asNameMap()[prefs.getString(_sourceKey)] ?? AccentSource.preset;
+      final savedPack = prefs.getString(_themePackKey);
+      final hasExplicitChoice =
+          prefs.containsKey(_themePackKey) ||
+          prefs.containsKey(_presetKey) ||
+          prefs.containsKey(_sourceKey);
+      final themePackId = (savedPack != null && savedPack.isNotEmpty)
+          ? savedPack
+          : (!hasExplicitChoice && AppearanceSettings.featherDesktopDefault)
+          ? ThemePack.featherDesktop.id
+          : null;
       state = AppearanceSettings(
         source: source,
         presetId: AppAccent.preset(prefs.getString(_presetKey)).id,
         customColor: prefs.getInt(_customKey) ?? AppearanceSettings.defaultCustom,
-        themePackId: prefs.getString(_themePackKey),
+        themePackId: themePackId,
         loaded: true,
       );
     } catch (_) {
       // No preferences backend (tests): the default palette.
-      state = state.copyWith(loaded: true);
+      if (ref.mounted) state = state.copyWith(loaded: true);
     }
   }
 
@@ -140,6 +158,9 @@ class AppearanceController extends Notifier<AppearanceSettings> {
     (p) async {
       if (id == null || id.isEmpty) {
         await p.remove(_themePackKey);
+        if (AppearanceSettings.featherDesktopDefault) {
+          await p.setString(_sourceKey, state.source.name);
+        }
       } else {
         await p.setString(_themePackKey, id);
       }
