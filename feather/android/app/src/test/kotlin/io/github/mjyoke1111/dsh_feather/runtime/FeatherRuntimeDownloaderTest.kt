@@ -1,10 +1,13 @@
 package io.github.mjyoke1111.dsh_feather.runtime
 
-import com.sun.net.httpserver.HttpExchange
-import com.sun.net.httpserver.HttpServer
+import java.io.BufferedReader
 import java.io.File
 import java.io.IOException
-import java.net.InetSocketAddress
+import java.io.InputStreamReader
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
@@ -568,21 +571,20 @@ class FeatherRuntimeDownloaderTest {
         assertNull(FeatherRuntimeDownloader.parseContentRange("bytes 0-2000/2000"))
     }
 
-    private fun withServer(configure: (HttpServer) -> Unit, block: (baseUrl: String) -> Unit) {
+    private fun withServer(configure: (MiniHttpServer) -> Unit, block: (baseUrl: String) -> Unit) {
         val pool = Executors.newCachedThreadPool()
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.executor = pool
+        val server = MiniHttpServer(pool)
         configure(server)
         server.start()
         try {
-            block("http://127.0.0.1:${server.address.port}")
+            block("http://127.0.0.1:${server.port}")
         } finally {
-            server.stop(0)
+            server.stop()
             pool.shutdownNow()
         }
     }
 
-    private fun serveRangePayload(exchange: HttpExchange, payload: ByteArray) {
+    private fun serveRangePayload(exchange: MiniHttpExchange, payload: ByteArray) {
         val rangeHeader = exchange.requestHeaders.getFirst("Range")
         if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
             val start = rangeHeader.removePrefix("bytes=").substringBefore('-').toLongOrNull() ?: -1L
@@ -616,4 +618,130 @@ class FeatherRuntimeDownloaderTest {
 
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private class MiniHeaders {
+        private val entries = LinkedHashMap<String, Pair<String, String>>()
+
+        fun set(name: String, value: String) {
+            entries[name.lowercase()] = name to value
+        }
+
+        fun getFirst(name: String): String? = entries[name.lowercase()]?.second
+
+        fun all(): Collection<Pair<String, String>> = entries.values
+    }
+
+    private class MiniHttpExchange(
+        private val socket: Socket,
+        val requestHeaders: MiniHeaders,
+    ) {
+        val responseHeaders = MiniHeaders()
+        private val rawOut: OutputStream = socket.getOutputStream()
+        private var headersSent = false
+
+        val responseBody: OutputStream = object : OutputStream() {
+            override fun write(b: Int) = rawOut.write(b)
+            override fun write(b: ByteArray, off: Int, len: Int) = rawOut.write(b, off, len)
+            override fun flush() = rawOut.flush()
+            override fun close() {
+                runCatching { rawOut.flush() }
+                this@MiniHttpExchange.close()
+            }
+        }
+
+        fun sendResponseHeaders(statusCode: Int, contentLength: Long) {
+            if (headersSent) return
+            headersSent = true
+            val reason = when (statusCode) {
+                200 -> "OK"
+                206 -> "Partial Content"
+                302 -> "Found"
+                404 -> "Not Found"
+                416 -> "Range Not Satisfiable"
+                else -> "Status"
+            }
+            val headerBlock = buildString {
+                append("HTTP/1.1 ").append(statusCode).append(' ').append(reason).append("\r\n")
+                append("Connection: close\r\n")
+                if (contentLength >= 0L) {
+                    append("Content-Length: ").append(contentLength).append("\r\n")
+                }
+                for ((k, v) in responseHeaders.all()) {
+                    append(k).append(": ").append(v).append("\r\n")
+                }
+                append("\r\n")
+            }
+            rawOut.write(headerBlock.toByteArray(Charsets.US_ASCII))
+            rawOut.flush()
+        }
+
+        fun close() {
+            runCatching { socket.close() }
+        }
+    }
+
+    private class MiniHttpServer(private val pool: java.util.concurrent.ExecutorService) {
+        private val serverSocket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        private val handlers = LinkedHashMap<String, (MiniHttpExchange) -> Unit>()
+        @Volatile private var running = false
+        private var acceptThread: Thread? = null
+
+        val port: Int get() = serverSocket.localPort
+
+        fun createContext(path: String, handler: (MiniHttpExchange) -> Unit) {
+            handlers[path] = handler
+        }
+
+        fun start() {
+            running = true
+            acceptThread = Thread({
+                while (running) {
+                    val socket = try {
+                        serverSocket.accept()
+                    } catch (_: IOException) {
+                        break
+                    }
+                    pool.execute { handle(socket) }
+                }
+            }, "mini-http-accept").apply {
+                isDaemon = true
+                start()
+            }
+        }
+
+        fun stop() {
+            running = false
+            runCatching { serverSocket.close() }
+            acceptThread?.interrupt()
+        }
+
+        private fun handle(socket: Socket) {
+            try {
+                socket.soTimeout = 10_000
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.US_ASCII))
+                val requestLine = reader.readLine() ?: return
+                val path = requestLine.split(' ').getOrNull(1)?.substringBefore('?') ?: "/"
+                val reqHeaders = MiniHeaders()
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                    val colon = line.indexOf(':')
+                    if (colon > 0) {
+                        reqHeaders.set(line.substring(0, colon).trim(), line.substring(colon + 1).trim())
+                    }
+                }
+                val exchange = MiniHttpExchange(socket, reqHeaders)
+                val handler = handlers[path]
+                if (handler != null) {
+                    handler(exchange)
+                } else {
+                    exchange.sendResponseHeaders(404, 0L)
+                    exchange.close()
+                }
+            } catch (_: Exception) {
+            } finally {
+                runCatching { socket.close() }
+            }
+        }
+    }
 }
