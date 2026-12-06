@@ -6,11 +6,11 @@
 
 <p align="center">
   <b>Inspired by DeepSeek Harness</b><br>
-  A 14.33 MB ultra-lightweight Android mobile client for DeepSeek Harness — with an official DeepSeek / DSH Desktop UI, on-demand SHA-256 verified local Linux / Node.js / DSH runtime, and built-in SSH Tunnel &amp; Direct HTTP remote hosts.
+  A 13.61 MB ultra-lightweight Android mobile client for DeepSeek Harness — with an official DeepSeek / DSH Desktop UI, on-demand SHA-256 verified local Linux / Node.js / DSH runtime, and built-in SSH Tunnel &amp; Direct HTTP remote hosts.
 </p>
 
 <p align="center">
-  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="APK 14.33 MB (-93.6%)" src="https://img.shields.io/badge/APK-14.33%20MB%20(-93.6%25)-415FF2?style=flat-square&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="APK 13.61 MB (-93.9%)" src="https://img.shields.io/badge/APK-13.61%20MB%20(-93.9%25)-415FF2?style=flat-square&labelColor=1F2937"></a>
   <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="Android 8+ arm64" src="https://img.shields.io/badge/Android-8%2B%20arm64-0F766E?style=flat-square&logo=android&logoColor=white&labelColor=1F2937"></a>
   <a href="feather/android/app/src/main/AndroidManifest.xml"><img alt="6 Minimal Permissions" src="https://img.shields.io/badge/Permissions-6%20Minimal-15803D?style=flat-square&labelColor=1F2937"></a>
   <a href="LICENSE"><img alt="License AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-0F766E?style=flat-square&labelColor=1F2937"></a>
@@ -25,13 +25,13 @@
 
 | Aspect | Upstream Baseline (`app/`) | DSH Feather v2 (`feather/`) |
 | --- | --- | --- |
-| Release APK Size | `222.71 MB` | **`14.33 MB` (-93.6%)** |
+| Release APK Size | `222.71 MB` | **`13.61 MB` (-93.9%)** |
 | Android Permissions | Accessibility, overlay, speech, camera, storage, etc. | **Exactly 6 minimal permissions (Play-Protect-clean)** |
 | Local Linux / Node / DSH Runtime | Bundled inside APK | **On-demand `runtime-arm64-v8a-r15` (resumable HTTP Range + SHA-256 verified)** |
 | Signing & Upgrades | Ephemeral dev signing | **Persistent release keystore (seamless in-place upgrades)** |
 | Interface | Glass/blur + companion mascot + voice | **Official DeepSeek / DSH Desktop minimal flat UI** |
 
-- **14.33 MB APK & On-Demand SHA-256 Verified Local Runtime**:
+- **13.61 MB APK & On-Demand SHA-256 Verified Local Runtime**:
   - The APK bundles only 5 tiny native helper binaries (~`0.25 MB` total for PRoot / Tawcroot) — stripping the bundled 148 MB rootfs, ONNX speech models, OCR, WebRTC, and companion mascot packs.
   - When you want on-device agent execution, tap once to download the pinned **`runtime-arm64-v8a-r15`** bundle (Ubuntu 24.04 + Node.js 24.22.1 + DSH CLI) with **resumable HTTP `Range` downloads** and strict **manifest + rootfs SHA-256 verification**. If you only connect to remote servers, you never need to download the local runtime.
 - **Play-Protect-Clean 6-Permission Audit**:

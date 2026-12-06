@@ -6,11 +6,11 @@
 
 <p align="center">
   <b>Inspired by DeepSeek Harness</b><br>
-  14.33 MB 极致轻量的 Android 移动客户端：官方 DeepSeek / DSH Desktop 风格界面、按需下载的 SHA-256 校验本机 Linux / Node.js / DSH 运行时，以及内置 SSH Tunnel 与 Direct HTTP 远程连接。
+  13.61 MB 极致轻量的 Android 移动客户端：官方 DeepSeek / DSH Desktop 风格界面、按需下载的 SHA-256 校验本机 Linux / Node.js / DSH 运行时，以及内置 SSH Tunnel 与 Direct HTTP 远程连接。
 </p>
 
 <p align="center">
-  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="APK 14.33 MB (-93.6%)" src="https://img.shields.io/badge/APK-14.33%20MB%20(-93.6%25)-415FF2?style=flat-square&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="APK 13.61 MB (-93.9%)" src="https://img.shields.io/badge/APK-13.61%20MB%20(-93.9%25)-415FF2?style=flat-square&labelColor=1F2937"></a>
   <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="Android 8+" src="https://img.shields.io/badge/Android-8%2B%20arm64-0F766E?style=flat-square&logo=android&logoColor=white&labelColor=1F2937"></a>
   <a href="feather/android/app/src/main/AndroidManifest.xml"><img alt="6 Minimal Permissions" src="https://img.shields.io/badge/%E6%9D%83%E9%99%90-6%20%E9%A1%B9%E6%9C%80%E5%B0%8F%E9%9B%86-15803D?style=flat-square&labelColor=1F2937"></a>
   <a href="LICENSE"><img alt="许可证 AGPL-3.0" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-AGPL--3.0-0F766E?style=flat-square&labelColor=1F2937"></a>
@@ -25,13 +25,13 @@
 
 | 维度 | 上游基线 (`app/`) | DSH Feather v2 (`feather/`) |
 | --- | --- | --- |
-| Release APK 体积 | `222.71 MB` | **`14.33 MB`（-93.6%）** |
+| Release APK 体积 | `222.71 MB` | **`13.61 MB`（-93.9%）** |
 | Android 权限数量 | 含无障碍 / 悬浮窗 / 语音 / 相机 / 存储等 | **仅 6 项最小权限（Play Protect 友好）** |
 | 本机 Linux / Node / DSH 运行时 | 打包进 APK | **按需下载 `runtime-arm64-v8a-r15`（HTTP Range 断点续传 + SHA-256 强校验）** |
 | 签名与升级 | 开发版临时密钥 | **持久化 Release Keystore（跨版本无缝覆盖升级）** |
 | 界面风格 | 拟物玻璃 + 桌宠 + 语音 | **官方 DeepSeek / DSH Desktop 极简平面风格** |
 
-- **14.33 MB 极简安装包与按需本机运行时**：
+- **13.61 MB 极简安装包与按需本机运行时**：
   - APK 仅内置 5 个总计约 `0.25 MB` 的 PRoot / Tawcroot 辅助二进制，不再捆绑 148 MB rootfs 与重度语音/OCR/桌宠依赖。
   - 需要本机运行 Agent 时，一键按需拉取固定版本 **`runtime-arm64-v8a-r15`**（Ubuntu 24.04 + Node.js 24.22.1 + DSH CLI），支持 **HTTP `Range` 断点续传**与 **manifest + rootfs 双重 SHA-256 校验**；若只连接远程服务器，则无需下载任何本机运行时。
 - **Play Protect 友好的 6 项最小权限审计**：
