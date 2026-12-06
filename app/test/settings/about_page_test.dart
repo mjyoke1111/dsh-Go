@@ -248,7 +248,7 @@ void main() {
         if (row.evaluate().isEmpty) {
           await tester.scrollUntilVisible(row, 200, scrollable: scrollable);
         }
-        await tester.ensureVisible(row);
+        await Scrollable.ensureVisible(tester.element(row), alignment: 0.5);
         await tester.pumpAndSettle();
         await tester.tap(row);
         await tester.pumpAndSettle();
