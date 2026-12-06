@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:dsh_client/dsh_client.dart';
+import 'package:dsh_client/dsh_client.dart' hide compareSemver;
 import 'package:dsh_feather/app.dart';
 import 'package:dsh_feather/core/runtime_contract.dart';
 import 'package:dsh_feather/runtime/runtime_bridge.dart';
