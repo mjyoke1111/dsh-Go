@@ -577,7 +577,7 @@ class _ChatBodySectionState extends ConsumerState<_ChatBodySection> {
           controller: _scrollController,
           padding: const EdgeInsets.only(top: 12, bottom: 16),
           addAutomaticKeepAlives: false,
-          cacheExtent: 600,
+          scrollCacheExtent: const ScrollCacheExtent.pixels(600),
           itemCount: items.length + (hasMoreHistory ? 1 : 0),
           itemBuilder: (context, index) {
             if (hasMoreHistory && index == 0) {

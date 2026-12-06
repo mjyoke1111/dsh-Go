@@ -476,7 +476,7 @@ class ChatController extends Notifier<ChatViewState> {
     for (var i = 0; i < current.length; i++) {
       final a = current[i];
       final b = incoming[i];
-      if (!identical(a, b) && (a.id != b.id || a.status != b.status || a.content != b.content)) {
+      if (!identical(a, b) && (a.status != b.status || a.content != b.content)) {
         return false;
       }
     }
