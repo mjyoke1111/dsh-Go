@@ -319,7 +319,7 @@ class SettingsController extends Notifier<FeatherSettingsState> {
   }
 
   void _refreshChatModelsIfActive() {
-    if (ref.exists(chatProvider)) {
+    if (ref.read(chatProvider.exist)) {
       unawaited(ref.read(chatProvider.notifier).refreshModels().catchError((Object _) {}));
     }
   }

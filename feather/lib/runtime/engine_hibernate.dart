@@ -26,20 +26,20 @@ class EngineHibernateScheduler {
     this.remoteTimeout = EngineHibernatePolicy.remoteSwitchTimeout,
     bool enabled = true,
     void Function(bool hibernated)? onHibernatedChanged,
-  }) : _stopEngine = stopEngine,
-       _startEngine = startEngine,
-       _isEngineRunning = isEngineRunning,
-       _enabled = enabled,
-       _onHibernatedChanged = onHibernatedChanged;
+  }) : _doStop = stopEngine,
+       _doStart = startEngine,
+       _checkRunning = isEngineRunning,
+       _isEnabled = enabled,
+       _hibernatedCallback = onHibernatedChanged;
 
-  final Future<void> Function() _stopEngine;
-  final Future<void> Function() _startEngine;
-  final bool Function() _isEngineRunning;
+  final Future<void> Function() _doStop;
+  final Future<void> Function() _doStart;
+  final bool Function() _checkRunning;
   final Duration backgroundTimeout;
   final Duration remoteTimeout;
-  final void Function(bool hibernated)? _onHibernatedChanged;
+  final void Function(bool hibernated)? _hibernatedCallback;
 
-  bool _enabled;
+  bool _isEnabled;
   bool _isForeground = true;
   bool _isLocalHost = true;
   bool _turnActive = false;
@@ -52,7 +52,7 @@ class EngineHibernateScheduler {
   Duration? _armedTimeout;
 
   bool get isHibernated => _hibernated;
-  bool get enabled => _enabled;
+  bool get enabled => _isEnabled;
   bool get hasPendingTimer => _timer?.isActive ?? false;
   Duration? get pendingTimeout => _armedTimeout;
 
@@ -92,8 +92,8 @@ class EngineHibernateScheduler {
   }
 
   void setEnabled(bool enabled) {
-    if (_disposed || _enabled == enabled) return;
-    _enabled = enabled;
+    if (_disposed || _isEnabled == enabled) return;
+    _isEnabled = enabled;
     _evaluate();
   }
 
@@ -102,7 +102,7 @@ class EngineHibernateScheduler {
     _cancelTimer();
     _waking = true;
     try {
-      await _startEngine();
+      await _doStart();
       if (!_disposed) {
         _setHibernated(false);
       }
@@ -128,7 +128,7 @@ class EngineHibernateScheduler {
       return;
     }
 
-    if (!_enabled || _turnActive || !_isEngineRunning()) {
+    if (!_isEnabled || _turnActive || !_checkRunning()) {
       _cancelTimer();
       return;
     }
@@ -148,14 +148,14 @@ class EngineHibernateScheduler {
   }
 
   Future<void> _hibernateNow() async {
-    if (_disposed || _stopping || !_enabled || _turnActive || !_isEngineRunning()) {
+    if (_disposed || _stopping || !_isEnabled || _turnActive || !_checkRunning()) {
       return;
     }
     if (_isForeground && _isLocalHost) return;
 
     _stopping = true;
     try {
-      await _stopEngine();
+      await _doStop();
       if (_disposed) return;
       _setHibernated(true);
     } finally {
@@ -176,7 +176,7 @@ class EngineHibernateScheduler {
   void _setHibernated(bool value) {
     if (_hibernated == value) return;
     _hibernated = value;
-    _onHibernatedChanged?.call(value);
+    _hibernatedCallback?.call(value);
   }
 }
 
