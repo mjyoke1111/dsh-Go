@@ -52,7 +52,7 @@
 
 Requirements: **Android 8.0 (API 26) or later**, 64-bit **`arm64-v8a`** device.
 
-1. Download the latest `v2.x.x-feather.*` `arm64` APK (~`14.33 MB`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases).
+1. Download the latest stable release (e.g., `v2.1.0`) `dsh-feather-v<version>-android-arm64.apk` (~`14.4 MB`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases).
 2. Package ID is `io.github.mjyoke1111.dsh_feather` (app label `DSH Feather`), signed with a persistent release keystore for seamless upgrades and clean side-by-side coexistence alongside official DSH Go.
 3. Launch and choose your workflow:
    - **Remote first**: Tap the host pill or **Connect Remote / SSH Host**, enter your Direct HTTP launch URL or SSH tunnel credentials, click **Test Connection**, and save.

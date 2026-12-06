@@ -52,7 +52,7 @@
 
 系统要求：**Android 8.0（API 26）及以上**，64 位 **`arm64-v8a`** 设备。
 
-1. 前往 [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases) 下载最新 `v2.x.x-feather.*` 版本的 `arm64` APK（约 `14.33 MB`）及 `SHA256SUMS.txt` 校验文件。
+1. 前往 [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases) 下载最新正式版本（如 `v2.1.0`）的 `dsh-feather-v<version>-android-arm64.apk`（约 `14.4 MB`）及 `SHA256SUMS.txt` 校验文件。
 2. 应用包名为 `io.github.mjyoke1111.dsh_feather`（应用名 `DSH Feather`），使用持久化 Release 密钥签名，可直接覆盖升级并可与官方 DSH Go 共存。
 3. 打开应用即可：
    - **远程模式**：点击顶部主机栏或「Connect Remote / SSH Host」，填写 Direct HTTP / Launch URL 或 SSH Tunnel 参数，点击 **Test Connection** 验证通过后保存即可对话；

@@ -7,7 +7,12 @@ const String kFeatherReleasesApiUrl =
 const String kFeatherReleasesWebUrl =
     'https://github.com/mjyoke1111/dsh-Go/releases';
 
-final RegExp _featherTagPattern = RegExp(r'^v(\d+\.\d+\.\d+)-feather(?:\.|$)');
+final RegExp _semverTagPattern = RegExp(
+  r'^v(\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?)$',
+);
+final RegExp _legacyFeatherTagPattern = RegExp(
+  r'^v(\d+\.\d+\.\d+-feather(?:\.[A-Za-z0-9-]+)*)$',
+);
 
 /// Metadata about the latest published DSH Feather release on GitHub.
 class FeatherUpdateInfo {
@@ -71,13 +76,18 @@ int compareSemver(String a, String b) {
 }
 
 /// Parses a GitHub `/releases` JSON array and selects the highest-semver non-draft
-/// Feather release (`vX.Y.Z-feather` or `vX.Y.Z-feather.<suffix>`).
+/// DSH Feather v2+ release (clean SemVer 2.0.0 tags like `v2.1.0` or `v2.2.0-rc.1`,
+/// plus legacy `v2.0.0-feather.<sha>` tags).
 ///
+/// By default, prereleases are excluded unless [includePrereleases] is `true`
+/// (automatically enabled when [currentVersion] itself is a prerelease).
 /// Ties are broken by first occurrence in GitHub's newest-first ordering.
 FeatherUpdateInfo? parseLatestFeatherRelease(
   List<Object?> releasesJson, {
   String currentVersion = kFeatherAppVersion,
+  bool? includePrereleases,
 }) {
+  final allowPrereleases = includePrereleases ?? currentVersion.contains('-');
   FeatherUpdateInfo? best;
 
   for (final entry in releasesJson) {
@@ -87,10 +97,17 @@ FeatherUpdateInfo? parseLatestFeatherRelease(
     final rawTag = entry['tag_name'];
     if (rawTag is! String) continue;
     final tag = rawTag.trim();
-    final match = _featherTagPattern.firstMatch(tag);
+    final match = _semverTagPattern.firstMatch(tag) ?? _legacyFeatherTagPattern.firstMatch(tag);
     if (match == null) continue;
 
     final version = match.group(1)!;
+    final parsed = _parseSemver(version);
+    // DSH Feather clean-slate releases start at v2.0.0; ignore v1.x legacy app/ tags.
+    if (parsed.core[0] < 2) continue;
+
+    final isPrerelease = entry['prerelease'] == true || parsed.prerelease.isNotEmpty;
+    if (isPrerelease && !allowPrereleases) continue;
+
     if (best != null && compareSemver(version, best.latestVersion) <= 0) {
       continue;
     }

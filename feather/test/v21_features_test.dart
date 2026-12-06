@@ -88,7 +88,7 @@ Future<_FakeRuntimeBridge> _pumpApp(
 
 void main() {
   group('update_checker', () {
-    test('compareSemver orders major/minor/patch numerically and handles v prefix', () {
+    test('compareSemver orders SemVer 2.0.0 major/minor/patch and prerelease precedence', () {
       expect(compareSemver('2.1.0', '2.1.0'), 0);
       expect(compareSemver('v2.1.0', '2.1.0'), 0);
       expect(compareSemver('2.2.0', '2.1.0'), greaterThan(0));
@@ -96,23 +96,25 @@ void main() {
       expect(compareSemver('3.0.0', '2.9.9'), greaterThan(0));
       expect(compareSemver('2.10.0', '2.2.0'), greaterThan(0));
       expect(compareSemver('2.0.0', '2.1.0'), lessThan(0));
-      expect(compareSemver('2.2.0-feather.1', '2.1.0'), greaterThan(0));
-      expect(compareSemver('2.0.0-feather.3', '2.1.0'), lessThan(0));
+      expect(compareSemver('2.1.0', '2.1.0-rc.1'), greaterThan(0));
+      expect(compareSemver('2.1.0-rc.1', '2.1.0-beta.2'), greaterThan(0));
+      expect(compareSemver('2.1.0-beta.2', '2.1.0-beta.1'), greaterThan(0));
+      expect(compareSemver('2.1.0', '2.1.0-feather.42db52f'), greaterThan(0));
     });
 
-    test('parseLatestFeatherRelease selects highest feather release, ignores drafts/runtime, finds arm64 APK', () {
+    test('parseLatestFeatherRelease prefers clean SemVer v2+ stable releases and respects prereleases', () {
       expect(kFeatherAppVersion, '2.1.0');
       expect(kFeatherReleasesWebUrl, contains('mjyoke1111/dsh-Go'));
 
       final releases = <Object?>[
         {
-          'tag_name': 'v9.9.9-feather.1',
+          'tag_name': 'v9.9.9',
           'draft': true,
           'prerelease': false,
-          'html_url': 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v9.9.9-feather.1',
+          'html_url': 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v9.9.9',
           'assets': [
             {
-              'name': 'dsh-feather-9.9.9-arm64.apk',
+              'name': 'dsh-feather-v9.9.9-android-arm64.apk',
               'browser_download_url': 'https://example.com/draft.apk',
               'size': 15000000,
             },
@@ -132,23 +134,43 @@ void main() {
           ],
         },
         {
-          'tag_name': 'v2.0.0-feather.1',
+          'tag_name': 'v1.7.0',
           'draft': false,
           'prerelease': false,
-          'html_url': 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v2.0.0-feather.1',
+          'html_url': 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v1.7.0',
+          'assets': const <Object?>[],
+        },
+        {
+          'tag_name': 'v2.3.0-rc.1',
+          'draft': false,
+          'prerelease': true,
+          'html_url': 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v2.3.0-rc.1',
           'assets': [
             {
-              'name': 'dsh-feather-2.0.0-arm64.apk',
+              'name': 'dsh-feather-v2.3.0-rc.1-android-arm64.apk',
+              'browser_download_url': 'https://example.com/2.3.0-rc.1-arm64.apk',
+              'size': 15200000,
+            },
+          ],
+        },
+        {
+          'tag_name': 'v2.0.0-feather.42db52f',
+          'draft': false,
+          'prerelease': true,
+          'html_url': 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v2.0.0-feather.42db52f',
+          'assets': [
+            {
+              'name': 'dsh-feather-2.0.0-42db52f-arm64.apk',
               'browser_download_url': 'https://example.com/2.0.0-arm64.apk',
               'size': 15025000,
             },
           ],
         },
         {
-          'tag_name': 'v2.2.0-feather.1',
+          'tag_name': 'v2.2.0',
           'draft': false,
           'prerelease': false,
-          'html_url': 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v2.2.0-feather.1',
+          'html_url': 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v2.2.0',
           'assets': [
             {
               'name': 'SHA256SUMS.txt',
@@ -156,12 +178,12 @@ void main() {
               'size': 256,
             },
             {
-              'name': 'dsh-feather-2.2.0-x86_64.apk',
+              'name': 'dsh-feather-v2.2.0-android-x86_64.apk',
               'browser_download_url': 'https://example.com/2.2.0-x86_64.apk',
               'size': 16000000,
             },
             {
-              'name': 'dsh-feather-2.2.0-arm64.apk',
+              'name': 'dsh-feather-v2.2.0-android-arm64.apk',
               'browser_download_url': 'https://example.com/2.2.0-arm64.apk',
               'size': 15123456,
             },
@@ -169,25 +191,31 @@ void main() {
         },
       ];
 
-      final newer = parseLatestFeatherRelease(releases, currentVersion: '2.1.0');
-      expect(newer, isNotNull);
-      expect(newer!.currentVersion, '2.1.0');
-      expect(newer.latestTag, 'v2.2.0-feather.1');
-      expect(newer.latestVersion, contains('2.2.0'));
-      expect(newer.updateAvailable, isTrue);
-      expect(newer.releaseUrl, 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v2.2.0-feather.1');
-      expect(newer.apkDownloadUrl, 'https://example.com/2.2.0-arm64.apk');
-      expect(newer.apkSizeBytes, 15123456);
+      final stable = parseLatestFeatherRelease(releases, currentVersion: '2.1.0');
+      expect(stable, isNotNull);
+      expect(stable!.currentVersion, '2.1.0');
+      expect(stable.latestTag, 'v2.2.0');
+      expect(stable.latestVersion, '2.2.0');
+      expect(stable.updateAvailable, isTrue);
+      expect(stable.releaseUrl, 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v2.2.0');
+      expect(stable.apkDownloadUrl, 'https://example.com/2.2.0-arm64.apk');
+      expect(stable.apkSizeBytes, 15123456);
 
-      final upToDate = parseLatestFeatherRelease(releases, currentVersion: '2.3.0');
+      final withRc = parseLatestFeatherRelease(releases, currentVersion: '2.2.0-rc.1');
+      expect(withRc, isNotNull);
+      expect(withRc!.latestTag, 'v2.3.0-rc.1');
+      expect(withRc.updateAvailable, isTrue);
+
+      final upToDate = parseLatestFeatherRelease(releases, currentVersion: '2.2.0');
       expect(upToDate, isNotNull);
-      expect(upToDate!.latestTag, 'v2.2.0-feather.1');
+      expect(upToDate!.latestTag, 'v2.2.0');
       expect(upToDate.updateAvailable, isFalse);
 
       final none = parseLatestFeatherRelease(
         [
           {'tag_name': 'runtime-arm64-v8a-r15', 'draft': false, 'assets': const <Object?>[]},
-          {'tag_name': 'v2.5.0-feather.1', 'draft': true, 'assets': const <Object?>[]},
+          {'tag_name': 'v1.7.0', 'draft': false, 'assets': const <Object?>[]},
+          {'tag_name': 'v2.5.0', 'draft': true, 'assets': const <Object?>[]},
         ],
         currentVersion: '2.1.0',
       );

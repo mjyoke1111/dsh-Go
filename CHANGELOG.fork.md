@@ -15,7 +15,7 @@ This file records modifications made in the `mjyoke1111/dsh-Go` development fork
 - **Live Host Connection Tester** (`feather/lib/state/host_tester.dart`, `feather/lib/ui/settings/host_editor_dialog.dart`):
   - Added an inline **Test Connection** action beside **Save** in the host editor sheet to verify Direct HTTP/WS and SSH Tunnel reachability, latency, and token auth with inline green/red diagnostics before saving.
 - **In-App Update Checker** (`feather/lib/state/update_checker.dart`, `feather/lib/ui/settings/settings_page.dart`):
-  - Added **Check for Updates** in Settings → About querying GitHub Releases (`v2.x.x-feather.*`), comparing semver against `kFeatherAppVersion` (`2.1.0`), and offering direct `arm64` APK download links.
+  - Added **Check for Updates** in Settings → About querying GitHub Releases using SemVer 2.0.0 tags (`v2.x.x`, `v2.x.x-rc.N`), comparing against `kFeatherAppVersion` (`2.1.0`), and offering direct `dsh-feather-v<version>-android-arm64.apk` download links.
 - **Resumable Runtime Downloads & Hardening** (`feather/android/`):
   - Added HTTP `Range` resumable download support for the on-demand `runtime-arm64-v8a-r15` rootfs archive with SHA-256 verification and safer error recovery.
 - **Expanded Unit & Widget Tests** (`feather/test/v21_features_test.dart`, `feather/test/chat_and_ui_test.dart`):
