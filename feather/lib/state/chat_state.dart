@@ -19,6 +19,54 @@ Duration computeChatCoalesceDelay(int itemCount) {
   return const Duration(milliseconds: 32);
 }
 
+/// Formats a chat transcript into clean Markdown suitable for sharing or export.
+String formatTranscriptMarkdown({
+  String? title,
+  required List<ChatItem> items,
+}) {
+  final sections = <String>[];
+  final trimmedTitle = title?.trim();
+  if (trimmedTitle != null && trimmedTitle.isNotEmpty) {
+    sections.add('# $trimmedTitle');
+  }
+
+  for (final item in items) {
+    switch (item) {
+      case UserChatItem():
+        final body = item.text.trim();
+        final attachmentNames = <String>[
+          for (final image in item.images)
+            if (image.name != null && image.name!.trim().isNotEmpty) image.name!.trim() else 'image',
+          for (final file in item.files)
+            if (file.name != null && file.name!.trim().isNotEmpty) file.name!.trim() else 'file',
+        ];
+        final parts = <String>[
+          if (body.isNotEmpty) body,
+          if (attachmentNames.isNotEmpty) '_Attachments: ${attachmentNames.join(', ')}_',
+        ];
+        sections.add(parts.isEmpty ? '## User' : '## User\n\n${parts.join('\n\n')}');
+
+      case AssistantChatItem():
+        final reasoning = item.reasoning.trim();
+        final text = item.text.trim();
+        final parts = <String>[
+          if (reasoning.isNotEmpty) '<details>\n<summary>Thought process</summary>\n\n$reasoning\n</details>',
+          if (text.isNotEmpty) text,
+        ];
+        sections.add(parts.isEmpty ? '## Assistant' : '## Assistant\n\n${parts.join('\n\n')}');
+
+      case ToolChatItem():
+        final toolName = item.name.trim().isEmpty ? 'tool' : item.name.trim();
+        sections.add('> Tool `$toolName` (${item.status.name})');
+
+      case NoticeChatItem():
+        sections.add('> Note (${item.kind}): ${item.text.trim()}');
+    }
+  }
+
+  return sections.join('\n\n');
+}
+
 /// Immutable view state for the active chat screen.
 class ChatViewState {
   const ChatViewState({
@@ -36,6 +84,9 @@ class ChatViewState {
     this.catalog,
     this.loadingHistory = false,
     this.hasMoreHistory = false,
+    this.todos = const [],
+    this.lastUsage,
+    this.lastFailedPrompt,
   });
 
   final String? sessionId;
@@ -52,6 +103,9 @@ class ChatViewState {
   final ModelCatalog? catalog;
   final bool loadingHistory;
   final bool hasMoreHistory;
+  final List<TodoItem> todos;
+  final TokenUsage? lastUsage;
+  final String? lastFailedPrompt;
 
   ChatViewState copyWith({
     String? sessionId,
@@ -73,6 +127,11 @@ class ChatViewState {
     bool clearCatalog = false,
     bool? loadingHistory,
     bool? hasMoreHistory,
+    List<TodoItem>? todos,
+    TokenUsage? lastUsage,
+    bool clearLastUsage = false,
+    String? lastFailedPrompt,
+    bool clearLastFailedPrompt = false,
   }) {
     return ChatViewState(
       sessionId: clearSessionId ? null : (sessionId ?? this.sessionId),
@@ -91,6 +150,9 @@ class ChatViewState {
       catalog: clearCatalog ? null : (catalog ?? this.catalog),
       loadingHistory: loadingHistory ?? this.loadingHistory,
       hasMoreHistory: hasMoreHistory ?? this.hasMoreHistory,
+      todos: todos ?? this.todos,
+      lastUsage: clearLastUsage ? null : (lastUsage ?? this.lastUsage),
+      lastFailedPrompt: clearLastFailedPrompt ? null : (lastFailedPrompt ?? this.lastFailedPrompt),
     );
   }
 }
@@ -337,14 +399,21 @@ class ChatController extends Notifier<ChatViewState> {
       _syncRunningActivity(running, isLocalHost: _isLocalHost);
     }
 
+    final items = List<ChatItem>.unmodifiable(transcript.items);
+    final todos = List<TodoItem>.unmodifiable(transcript.todos ?? const <TodoItem>[]);
+    final lastUsage = _extractLastUsage(items);
+
     state = state.copyWith(
       sessionId: sessionId,
-      items: List<ChatItem>.unmodifiable(transcript.items),
+      items: items,
       running: running,
       title: transcript.title,
       pendingApprovals: List<ApprovalRequest>.unmodifiable(transcript.pendingApprovals.values),
       pendingQuestions: List<UserQuestionRequest>.unmodifiable(transcript.pendingQuestions.values),
       hasMoreHistory: transcript.hasMoreHistory,
+      todos: todos,
+      lastUsage: lastUsage,
+      clearLastUsage: lastUsage == null,
       currentProvider: modelSelection?.provider ?? state.currentProvider,
       currentModel: modelSelection?.model ?? state.currentModel,
       currentReasoningEffort: modelSelection != null
@@ -394,7 +463,11 @@ class ChatController extends Notifier<ChatViewState> {
 
     final client = ref.read(connectionProvider).client;
     if (client == null) {
-      state = state.copyWith(error: 'Not connected to a host.');
+      state = state.copyWith(
+        error: 'Not connected to a host.',
+        lastFailedPrompt: trimmed.isNotEmpty ? trimmed : null,
+        clearLastFailedPrompt: trimmed.isEmpty,
+      );
       return;
     }
 
@@ -404,7 +477,7 @@ class ChatController extends Notifier<ChatViewState> {
     final pendingEffort = state.currentReasoningEffort;
     final defaultSelection = state.catalog?.defaultSelection;
 
-    state = state.copyWith(sending: true, clearError: true);
+    state = state.copyWith(sending: true, clearError: true, clearLastFailedPrompt: true);
 
     try {
       var sid = state.sessionId ?? ref.read(activeSessionIdProvider);
@@ -444,6 +517,8 @@ class ChatController extends Notifier<ChatViewState> {
           sending: false,
           error: result.success ? null : (result.text ?? 'Command failed: $trimmed'),
           clearError: result.success,
+          lastFailedPrompt: result.success ? null : trimmed,
+          clearLastFailedPrompt: result.success,
         );
         return;
       }
@@ -479,7 +554,12 @@ class ChatController extends Notifier<ChatViewState> {
       state = state.copyWith(sending: false);
     } on Object catch (error) {
       if (!ref.mounted) return;
-      state = state.copyWith(sending: false, error: _formatError(error));
+      state = state.copyWith(
+        sending: false,
+        error: _formatError(error),
+        lastFailedPrompt: trimmed.isNotEmpty ? trimmed : null,
+        clearLastFailedPrompt: trimmed.isEmpty,
+      );
     }
   }
 
@@ -609,6 +689,94 @@ class ChatController extends Notifier<ChatViewState> {
     }
   }
 
+  bool get canToggleDeepThink {
+    final activeModel = _activeModelInfo();
+    if (activeModel == null) return false;
+    if (activeModel.efforts.any((e) => e.id != 'off')) {
+      return true;
+    }
+    return _findPairedDeepThinkModel(activeModel) != null;
+  }
+
+  bool get isDeepThinkActive {
+    final activeModel = _activeModelInfo();
+    if (activeModel != null && activeModel.efforts.isNotEmpty) {
+      final effort = state.currentReasoningEffort ?? activeModel.defaultEffort;
+      return effort != null && effort.isNotEmpty && effort != 'off';
+    }
+    final modelId = activeModel?.id ?? state.currentModel ?? state.catalog?.defaultSelection?.model;
+    if (modelId != null && modelId.isNotEmpty) {
+      return _isReasonerModelId(modelId);
+    }
+    return false;
+  }
+
+  Future<void> toggleDeepThink() async {
+    final activeModel = _activeModelInfo();
+    if (activeModel == null) return;
+
+    final nonOffEfforts = [
+      for (final effort in activeModel.efforts)
+        if (effort.id.isNotEmpty && effort.id != 'off') effort,
+    ];
+
+    if (nonOffEfforts.isNotEmpty) {
+      if (isDeepThinkActive) {
+        final hasOff = activeModel.efforts.any((e) => e.id == 'off');
+        if (hasOff) {
+          await _selectModelSafely(
+            provider: activeModel.provider,
+            model: activeModel.id,
+            reasoningEffort: 'off',
+          );
+          return;
+        }
+        final pairedNonReasoner = _findPairedNonReasonerModel(
+          activeModel,
+          requireCanDisableReasoning: !_isReasonerModelId(activeModel.id),
+        );
+        if (pairedNonReasoner != null) {
+          await _selectModelSafely(
+            provider: pairedNonReasoner.provider,
+            model: pairedNonReasoner.id,
+            reasoningEffort: _defaultOffEffortFor(pairedNonReasoner),
+          );
+        }
+        return;
+      }
+
+      final targetEffort = _pickEnableEffort(activeModel, nonOffEfforts);
+      await _selectModelSafely(
+        provider: activeModel.provider,
+        model: activeModel.id,
+        reasoningEffort: targetEffort,
+      );
+      return;
+    }
+
+    final paired = _findPairedDeepThinkModel(activeModel);
+    if (paired == null) return;
+
+    final switchingToReasoner = _isReasonerModelId(paired.id);
+    final pairedEffort = switchingToReasoner ? _defaultOnEffortFor(paired) : _defaultOffEffortFor(paired);
+    await _selectModelSafely(
+      provider: paired.provider,
+      model: paired.id,
+      reasoningEffort: pairedEffort,
+    );
+  }
+
+  String exportMarkdown() => formatTranscriptMarkdown(
+    title: state.title,
+    items: state.items,
+  );
+
+  Future<void> retryLastFailedPrompt() async {
+    final prompt = state.lastFailedPrompt?.trim();
+    if (prompt == null || prompt.isEmpty) return;
+    await sendMessage(prompt);
+  }
+
   Future<void> loadOlderHistory() async {
     if (state.loadingHistory || !state.hasMoreHistory) return;
     final client = ref.read(connectionProvider).client;
@@ -634,8 +802,14 @@ class ChatController extends Notifier<ChatViewState> {
       );
       if (!ref.mounted || !identical(_transcript, transcript)) return;
       transcript.prependHistory(page);
+      final items = List<ChatItem>.unmodifiable(transcript.items);
+      final todos = List<TodoItem>.unmodifiable(transcript.todos ?? const <TodoItem>[]);
+      final lastUsage = _extractLastUsage(items);
       state = state.copyWith(
-        items: List<ChatItem>.unmodifiable(transcript.items),
+        items: items,
+        todos: todos,
+        lastUsage: lastUsage,
+        clearLastUsage: lastUsage == null,
         hasMoreHistory: transcript.hasMoreHistory,
         loadingHistory: false,
       );
@@ -643,6 +817,188 @@ class ChatController extends Notifier<ChatViewState> {
       if (!ref.mounted) return;
       state = state.copyWith(loadingHistory: false, error: _formatError(error));
     }
+  }
+
+  Future<void> _selectModelSafely({
+    required String provider,
+    required String model,
+    String? reasoningEffort,
+  }) async {
+    try {
+      await selectModel(
+        provider: provider,
+        model: model,
+        reasoningEffort: reasoningEffort,
+      );
+    } on Object {
+      // selectModel already rolled back selection and recorded the error in state.
+    }
+  }
+
+  ModelInfo? _activeModelInfo() {
+    final catalog = state.catalog;
+    if (catalog == null) return null;
+
+    final providerId = state.currentProvider ?? catalog.defaultSelection?.provider;
+    final modelId = state.currentModel ?? catalog.defaultSelection?.model;
+    if (modelId == null || modelId.isEmpty) return null;
+
+    if (providerId != null && providerId.isNotEmpty) {
+      for (final group in catalog.groups) {
+        if (group.id != providerId) continue;
+        for (final model in group.models) {
+          if (model.id == modelId) return model;
+        }
+      }
+    }
+    for (final model in catalog.models) {
+      if (model.id == modelId) return model;
+    }
+    return null;
+  }
+
+  List<ModelInfo> _sameProviderSiblings(ModelInfo active) {
+    final catalog = state.catalog;
+    if (catalog == null) return const [];
+    for (final group in catalog.groups) {
+      if (group.id == active.provider) {
+        return [
+          for (final model in group.models)
+            if (model.id != active.id) model,
+        ];
+      }
+    }
+    return [
+      for (final model in catalog.models)
+        if (model.provider == active.provider && model.id != active.id) model,
+    ];
+  }
+
+  ModelInfo? _findPairedDeepThinkModel(ModelInfo active) {
+    if (_isReasonerModelId(active.id)) {
+      return _findPairedNonReasonerModel(active);
+    }
+    return _findPairedReasonerModel(active);
+  }
+
+  ModelInfo? _findPairedReasonerModel(ModelInfo active) {
+    final candidates = [
+      for (final model in _sameProviderSiblings(active))
+        if (_isReasonerModelId(model.id)) model,
+    ];
+    if (candidates.isEmpty) return null;
+
+    final stem = _stripModelSuffix(active.id);
+    for (final suffix in const ['-reasoner', '-r1', '-thinking']) {
+      final target = '$stem$suffix';
+      for (final candidate in candidates) {
+        if (candidate.id.toLowerCase() == target) return candidate;
+      }
+    }
+    for (final candidate in candidates) {
+      final id = candidate.id.toLowerCase();
+      if (id.startsWith('$stem-') || id.startsWith('$stem/')) return candidate;
+    }
+    final slashIdx = active.id.indexOf('/');
+    if (slashIdx > 0) {
+      final vendorPrefix = active.id.substring(0, slashIdx + 1).toLowerCase();
+      for (final candidate in candidates) {
+        if (candidate.id.toLowerCase().startsWith(vendorPrefix)) return candidate;
+      }
+    }
+    return candidates.first;
+  }
+
+  ModelInfo? _findPairedNonReasonerModel(
+    ModelInfo active, {
+    bool requireCanDisableReasoning = false,
+  }) {
+    final allNonReasoners = [
+      for (final model in _sameProviderSiblings(active))
+        if (!_isReasonerModelId(model.id)) model,
+    ];
+    if (allNonReasoners.isEmpty) return null;
+
+    final disableable = [
+      for (final model in allNonReasoners)
+        if (model.efforts.isEmpty || model.efforts.any((e) => e.id == 'off')) model,
+    ];
+    final candidates = disableable.isNotEmpty
+        ? disableable
+        : (requireCanDisableReasoning ? const <ModelInfo>[] : allNonReasoners);
+    if (candidates.isEmpty) return null;
+
+    final stem = _stripModelSuffix(active.id);
+    for (final candidate in candidates) {
+      if (candidate.id.toLowerCase() == stem) return candidate;
+    }
+    final chatTarget = '$stem-chat';
+    for (final candidate in candidates) {
+      if (candidate.id.toLowerCase() == chatTarget) return candidate;
+    }
+    for (final candidate in candidates) {
+      final id = candidate.id.toLowerCase();
+      if (id.startsWith('$stem-') || id.startsWith('$stem/')) return candidate;
+    }
+    final slashIdx = active.id.indexOf('/');
+    if (slashIdx > 0) {
+      final vendorPrefix = active.id.substring(0, slashIdx + 1).toLowerCase();
+      for (final candidate in candidates) {
+        if (candidate.id.toLowerCase().startsWith(vendorPrefix)) return candidate;
+      }
+    }
+    for (final candidate in candidates) {
+      if (candidate.id.toLowerCase().contains('chat')) return candidate;
+    }
+    return candidates.first;
+  }
+
+  static bool _isReasonerModelId(String modelId) {
+    final lower = modelId.toLowerCase();
+    return lower.contains('reasoner') || lower.contains('-r1') || lower.contains('thinking');
+  }
+
+  static String _stripModelSuffix(String modelId) {
+    var lower = modelId.toLowerCase();
+    for (final suffix in const ['-reasoner', '-thinking', '-r1', '-chat']) {
+      if (lower.endsWith(suffix) && lower.length > suffix.length) {
+        lower = lower.substring(0, lower.length - suffix.length);
+        break;
+      }
+    }
+    return lower;
+  }
+
+  static String _pickEnableEffort(ModelInfo model, List<ReasoningEffort> nonOffEfforts) {
+    if (nonOffEfforts.any((e) => e.id == 'medium')) return 'medium';
+    final defaultEffort = model.defaultEffort;
+    if (defaultEffort != null && defaultEffort.isNotEmpty && defaultEffort != 'off') {
+      return defaultEffort;
+    }
+    return nonOffEfforts.first.id;
+  }
+
+  static String? _defaultOnEffortFor(ModelInfo model) {
+    final nonOff = [
+      for (final effort in model.efforts)
+        if (effort.id.isNotEmpty && effort.id != 'off') effort,
+    ];
+    if (nonOff.isEmpty) return model.defaultEffort;
+    return _pickEnableEffort(model, nonOff);
+  }
+
+  static String? _defaultOffEffortFor(ModelInfo model) {
+    if (model.efforts.any((e) => e.id == 'off')) return 'off';
+    return null;
+  }
+
+  static TokenUsage? _extractLastUsage(List<ChatItem> items) {
+    for (final item in items.reversed) {
+      if (item is AssistantChatItem && item.usage != null) {
+        return item.usage;
+      }
+    }
+    return null;
   }
 
   static String _formatError(Object error) {

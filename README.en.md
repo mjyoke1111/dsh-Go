@@ -6,107 +6,117 @@
 
 <p align="center">
   <b>Inspired by DeepSeek Harness</b><br>
-  A lightweight, efficiency-first Android mobile client for DeepSeek Harness — with both an on-device Linux / Node.js / DSH runtime and remote SSH / DSHarness Remote host support.
+  A 14.33 MB ultra-lightweight Android mobile client for DeepSeek Harness — with an official DeepSeek / DSH Desktop UI, on-demand SHA-256 verified local Linux / Node.js / DSH runtime, and built-in SSH Tunnel &amp; Direct HTTP remote hosts.
 </p>
 
 <p align="center">
-  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="Android 8+" src="https://img.shields.io/badge/Android-8%2B-0F766E?style=flat-square&logo=android&logoColor=white&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="APK 14.33 MB (-93.6%)" src="https://img.shields.io/badge/APK-14.33%20MB%20(-93.6%25)-415FF2?style=flat-square&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="Android 8+ arm64" src="https://img.shields.io/badge/Android-8%2B%20arm64-0F766E?style=flat-square&logo=android&logoColor=white&labelColor=1F2937"></a>
+  <a href="feather/android/app/src/main/AndroidManifest.xml"><img alt="6 Minimal Permissions" src="https://img.shields.io/badge/Permissions-6%20Minimal-15803D?style=flat-square&labelColor=1F2937"></a>
   <a href="LICENSE"><img alt="License AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-0F766E?style=flat-square&labelColor=1F2937"></a>
   <a href="CREDITS.md"><img alt="Upstream ccch1mneyyy/dsh-Go" src="https://img.shields.io/badge/Upstream-ccch1mneyyy%2Fdsh--Go-2B3245?style=flat-square&labelColor=1F2937"></a>
 </p>
 
 > [!NOTE]
-> **Attribution & Fork Notice**: **DSH Feather** (`mjyoke1111/dsh-Go`) is an independent **AGPL-3.0** derivative based on [ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go) (original author [ccch1mneyyy](https://github.com/ccch1mneyyy)), running and connecting to the open-source [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
-> It ships with its own Android package IDs (`io.github.mjyoke1111.dsh_feather` and dev track `io.github.mjyoke1111.dsh_feather.dev`) and original AGPL-3.0 branding & artwork, so it installs cleanly side-by-side with official DSH Go. See [CREDITS.md](CREDITS.md), [ASSETS.md](ASSETS.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and [CHANGELOG.fork.md](CHANGELOG.fork.md).
+> **Attribution & Fork Notice (GNU AGPL-3.0)**: **DSH Feather** (`mjyoke1111/dsh-Go`) is an independent **AGPL-3.0** derivative based on [ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go) (original author [ccch1mneyyy](https://github.com/ccch1mneyyy)), running and connecting to the open-source [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
+> DSH Feather v2 (`feather/`) is a clean-slate lightweight mobile rewrite shipping under its own package ID (`io.github.mjyoke1111.dsh_feather`) and 100% original AGPL-3.0 branding & artwork, so it installs cleanly side-by-side with official DSH Go with full data isolation. See [CREDITS.md](CREDITS.md), [ASSETS.md](ASSETS.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and [CHANGELOG.fork.md](CHANGELOG.fork.md).
 
-## Highlights
+## Why DSH Feather v2 (`feather/`)
 
-DSH Feather focuses on **low RAM, low battery drain, and a calm, focused mobile experience** without giving up on-device or remote DeepSeek Harness capabilities:
+| Aspect | Upstream Baseline (`app/`) | DSH Feather v2 (`feather/`) |
+| --- | --- | --- |
+| Release APK Size | `222.71 MB` | **`14.33 MB` (-93.6%)** |
+| Android Permissions | Accessibility, overlay, speech, camera, storage, etc. | **Exactly 6 minimal permissions (Play-Protect-clean)** |
+| Local Linux / Node / DSH Runtime | Bundled inside APK | **On-demand `runtime-arm64-v8a-r15` (resumable HTTP Range + SHA-256 verified)** |
+| Signing & Upgrades | Ephemeral dev signing | **Persistent release keystore (seamless in-place upgrades)** |
+| Interface | Glass/blur + companion mascot + voice | **Official DeepSeek / DSH Desktop minimal flat UI** |
 
-- **Mobile Efficiency Core**:
-  - **Smart Local Engine Auto-Hibernate**: Automatically stops an idle on-device engine after 3 minutes in the background or 15 seconds after switching to a remote host (never interrupting active turns or subagents), and transparently restarts it when returning to the local host.
-  - **Turn-Scoped WakeLocks**: Local and remote foreground services hold CPU `PARTIAL_WAKE_LOCK` only during installation, startup, or active turns, releasing it immediately when idle.
-  - **Lower GPU & Memory Footprint**: Disables heavy blur and fluid animations by default, caps Flutter's decoded image cache (`24 MiB / 40 entries`) with background/memory-pressure eviction, tightens local Node.js V8 heap and `UV_THREADPOOL_SIZE` caps, and coalesces high-frequency streaming bursts.
-  - **Instant Cold Launch**: Skips the 4.3-second splash animation and reveals the workspace as soon as the app is ready.
-- **Full On-Device & Remote DSH Capabilities**:
-  - **On-device runtime**: Install Ubuntu, Node.js, and DSH directly inside the app — no root and no separate Termux required.
-  - **Remote connections**: Connect to DSH on a desktop or server via SSH or [DSHarness Remote](https://github.com/liguobao/ds-harness-remote) (MIT) by Li Guobao (`liguobao`).
-  - **Chat, tools & workspace**: Model switching, mid-turn steering and queuing, folded reasoning/tool steps, image & file attachments, voice input, native plugin cards, and one-tap switching to the web interface.
-  - **Phone control**: Opt-in accessibility-based screen reading and actions with three confirmation modes, sensitive-action safeguards, and instant pause/stop.
-  - **Adaptive UI & bilingual support**: Responsive phone, landscape, and tablet layouts, English and Chinese UI, customizable themes, share cards, and end-to-end encrypted replay links.
-
-Capabilities vary by host and transport; see [Engine and remote hosts](docs/guide/en/03-engine-hosts.md) and the [user guide](docs/guide/README.md).
+- **14.33 MB APK & On-Demand SHA-256 Verified Local Runtime**:
+  - The APK bundles only 5 tiny native helper binaries (~`0.25 MB` total for PRoot / Tawcroot) — stripping the bundled 148 MB rootfs, ONNX speech models, OCR, WebRTC, and companion mascot packs.
+  - When you want on-device agent execution, tap once to download the pinned **`runtime-arm64-v8a-r15`** bundle (Ubuntu 24.04 + Node.js 24.22.1 + DSH CLI) with **resumable HTTP `Range` downloads** and strict **manifest + rootfs SHA-256 verification**. If you only connect to remote servers, you never need to download the local runtime.
+- **Play-Protect-Clean 6-Permission Audit**:
+  - Zero accessibility service, zero screen overlay, zero phone-control automation, zero camera, microphone, location, or external storage permissions — with explicit `tools:node="remove"` rules blocking transitive plugin permission merges.
+  - The merged manifest requests strictly **6 permissions**: `INTERNET`, `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS`, and `WAKE_LOCK`.
+- **Official DeepSeek / DSH Desktop Daily-Driver UI**:
+  - **Calm, flat, zero-clutter workspace**: Matte Pure Paper light (`#FFFFFF` / `#F7F8FA`) and DeepSeek Charcoal dark (`#13151A` / `#1A1D24`) themes, razor-sharp 1px hairlines, zero blur/glow/shadow, and instant cold launch directly into chat.
+  - **Daily-driver controls**: One-tap **`DeepThink`** toggle pill right beside the model picker, live collapsible **`Tasks`** checklist strip, floating scroll-to-bottom `↓` pill, top-bar compact menu (`/compact` context compaction, copy full chat as Markdown, last-turn token usage summary), long-press copy on user bubbles, and one-tap **Retry** on failed prompts.
+  - **Complete agent workflow**: Model & reasoning effort picker, collapsible streaming thinking blocks, monospace tool call cards, command approval & question banners, image/file attachments, and paginated chat history.
+- **SSH Tunnel & Direct HTTP Remote Hosts**:
+  - Connect straight to any remote `dsh web` instance via **Direct HTTP / WS** or built-in **`dartssh2` SSH Tunnel** (password or PEM private key import).
+  - Built-in live **Test Connection** button inside the host editor verifies reachability, latency, and launch token auth before saving.
+- **Efficiency Core & In-App Updates**:
+  - Automatic local engine hibernation after 3 minutes idle in the background or 15 seconds after switching to a remote host, turn-scoped `PARTIAL_WAKE_LOCK`, and adaptive Node.js V8 heap caps (`256 / 384 / 512 MiB`).
+  - Built-in **Check for Updates** in Settings queries GitHub Releases for newer `arm64` APKs, paired with a **persistent release keystore** for seamless in-place updates.
 
 ## Download & Install
 
-Requirements: **Android 8.0 (API 26) or later** (64-bit `arm64-v8a` for phones; `x86_64` for emulators; no 32-bit ARM build).
+Requirements: **Android 8.0 (API 26) or later**, 64-bit **`arm64-v8a`** device.
 
-1. Download the latest `arm64` APK (for example `dsh-feather-dev-<version>-arm64.apk`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases).
-2. Package IDs:
-   - Release: `io.github.mjyoke1111.dsh_feather` (label: `DSH Feather`)
-   - Dev side-by-side track: `io.github.mjyoke1111.dsh_feather.dev` (label: `DSH Feather Dev`, teal launcher icon — coexists cleanly alongside `DSH Feather` and official DSH Go)
-3. On first launch, either set up the bundled on-device runtime (~1 GB free space) or connect straight to a remote host without installing the local runtime.
-4. Configure your model provider and credentials for the chosen host and start chatting.
+1. Download the latest `v2.x.x-feather.*` `arm64` APK (~`14.33 MB`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases).
+2. Package ID is `io.github.mjyoke1111.dsh_feather` (app label `DSH Feather`), signed with a persistent release keystore for seamless upgrades and clean side-by-side coexistence alongside official DSH Go.
+3. Launch and choose your workflow:
+   - **Remote first**: Tap the host pill or **Connect Remote / SSH Host**, enter your Direct HTTP launch URL or SSH tunnel credentials, click **Test Connection**, and save.
+   - **On-device local engine**: Tap **Install Local Engine (~148 MB)** to download and SHA-256 verify `runtime-arm64-v8a-r15`, then add your DeepSeek API key or a custom OpenAI/Anthropic-compatible provider in **Settings**.
 
-> Note: The local runtime uses compatible PRoot startup by default, and Android builds target APK sideloading rather than Google Play. APKs signed with different keys cannot update each other in place; verify signatures and back up important data before reinstalling.
+> Note: DSH Feather is distributed via GitHub Releases sideloading. The optional local runtime runs inside app-private storage via PRoot / Tawcroot with no root or Termux required.
 
 ## Data, Permissions & Disclaimer
 
 DSH Feather is an unofficial community project. **It is not affiliated with, endorsed by, or a representative of DeepSeek.**
 
-- **Third-party providers & billing**: The DSH engine runs on your phone or remote host; model requests go to the provider you configure and are billed according to your account with that provider.
-- **Tool & phone-control risks**: Shell commands, file edits, and phone-control actions have real-world effects. Keep default confirmations and safeguards enabled, grant only necessary permissions, and avoid unattended irreversible actions (see the [phone-control guide](docs/guide/en/04-phone-control.md)).
+- **Third-party providers & billing**: Model requests are sent directly to the provider you configure (DeepSeek or custom routes) and billed under your own account terms.
+- **Agent tool execution risks**: Shell commands and file edits on your phone or remote host have real-world effects. Keep command approvals enabled and review sensitive operations before approving.
 - **No warranty**: Provided “as is” to the extent permitted by law; see sections 15–17 of [LICENSE](LICENSE).
 
-## Build from Source
+## Build from Source (`feather/`)
 
-The build workflow targets **Linux x86_64** (JDK 17, Flutter 3.47.7, Dart `^3.13.5`, Android SDK/NDK):
+Targets **Linux x86_64** (JDK 17, Flutter 3.47+, Dart `^3.13.0`, Android SDK/NDK):
 
 ```bash
 git clone https://github.com/mjyoke1111/dsh-Go.git
 cd dsh-Go
 
+# 1. Optional: set up the pinned Flutter / JDK / Android toolchain
 bash tooling/setup-toolchain.sh
 source tooling/env.sh
-flutter --version
-java -version
 
+# 2. Build the 5 small PRoot / Tawcroot native helpers (~0.25 MB into runtime/out*/jniLibs)
 bash runtime/build-runtime.sh arm64-v8a
-# Build DSH Feather release APK (without proprietary Live2D companion pack)
-DSH_BETA_TOKEN_FILE= bash tooling/build-apk.sh --no-companion -f arm64 --keep-daemon
 
-# Build side-by-side DSH Feather Dev APK
-DSH_BETA_TOKEN_FILE= bash tooling/build-apk.sh --dev --no-companion --no-star -f arm64 --keep-daemon
+# 3. Fetch dependencies, analyze, test, and build the 14 MB release APK
+cd feather
+flutter pub get
+flutter analyze
+flutter test
+flutter build apk --release
 ```
 
-Artifacts are written to `app/build/app/outputs/flutter-apk/` (`--dev` also writes `dsh-feather-dev-<version>-arm64.apk`). To preview build commands without compiling:
+The built APK is written to `feather/build/app/outputs/flutter-apk/app-release.apk`.
 
-```bash
-DSH_BETA_TOKEN_FILE= bash tooling/build-apk.sh --dev --dry-run -f arm64
-```
-
-Without `app/android/key.properties`, local release builds fall back to debug signing. Never commit keystores or signing credentials.
+- Configure `feather/android/key.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`) to sign locally with your persistent release keystore (never commit keystores or credentials). Without `key.properties`, release builds fall back to debug signing.
 
 ## Repository Layout
 
 | Path | Contents |
 | --- | --- |
-| `app/` | Flutter UI, Android Kotlin implementation, and in-progress iOS project |
-| `packages/dsh_client/` | Dart client for the DSH Web API |
-| `packages/dsh_remote/` | Dart client for DSH Remote |
-| `runtime/` | Android Linux runtime assembly, engine patches, and app bridge |
+| `feather/` | **DSH Feather v2 primary app**: clean-slate Flutter UI, 6-permission Android project, and on-demand runtime plugin |
+| `packages/dsh_client/` | Dart client and transcript reducer for the DeepSeek Harness `dsh web` API |
+| `packages/dartssh2/` | Pure-Dart SSH client and local port forwarding |
+| `runtime/` | Android Linux runtime builder (`runtime-arm64-v8a-r15`), PRoot/Tawcroot helpers, and engine patches |
+| `app/` | Legacy upstream-derived full Flutter app (retained as v1 reference) |
+| `packages/dsh_remote/` | Dart client for DSHarness Remote |
 | `sdk/plugin-kit/` | Native plugin authoring kit (MIT) |
 | `examples/plugins/` | Example plugins (MIT) |
 | `docs/guide/`, `docs/plugins/` | User guides and plugin authoring guides |
-| `tooling/` | Toolchain, Android APK build, and verification scripts |
+| `tooling/` | Toolchain setup, Android APK build, and verification scripts |
 
 ## License & Acknowledgments
 
-This project's source code is licensed under **[GNU AGPL-3.0](LICENSE)**; `sdk/` and `examples/` remain **MIT**. All non-AGPL upstream brand marks, mascot packs, and showcase images have been removed and replaced with original AGPL-3.0 DSH Feather artwork; see [ASSETS.md](ASSETS.md).
+This project's source code is licensed under **[GNU AGPL-3.0](LICENSE)**; `sdk/` and `examples/` remain **MIT**. All non-AGPL upstream brand marks, mascot packs, and showcase images have been removed and replaced with original AGPL-3.0 DSH Feather vector artwork; see [ASSETS.md](ASSETS.md).
 
-- **[ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)** (original author [ccch1mneyyy](https://github.com/ccch1mneyyy)): Upstream AGPL-3.0 codebase for DSH Feather.
+- **[ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)** (original author [ccch1mneyyy](https://github.com/ccch1mneyyy)): Upstream GNU AGPL-3.0 codebase and Android runtime foundation for DSH Feather.
 - **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)**: The open-source agent engine DSH Feather runs and connects to (*Inspired by DeepSeek Harness*).
-- **[ds-harness-remote](https://github.com/liguobao/ds-harness-remote)** (MIT): Remote host connection protocol and reference client.
-- Full upstream credits and third-party dependency notices are in [CREDITS.md](CREDITS.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **[ds-harness-remote](https://github.com/liguobao/ds-harness-remote)** (MIT): Remote host connection protocol and reference implementation.
+- Full upstream attribution, third-party notices, and fork changelog are in [CREDITS.md](CREDITS.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and [CHANGELOG.fork.md](CHANGELOG.fork.md).
 
 <p align="center"><sub>DSH Feather is an unofficial community client inspired by DeepSeek Harness. It is not affiliated with or endorsed by DeepSeek. DeepSeek names and marks belong to their owners.</sub></p>

@@ -33,16 +33,110 @@ class ChatPage extends ConsumerStatefulWidget {
   ConsumerState<ChatPage> createState() => _ChatPageState();
 }
 
+enum _ChatMenuAction { compact, copyMarkdown, settings }
+
 class _ChatPageState extends ConsumerState<ChatPage> {
   final ScrollController _scrollController = ScrollController();
   final Set<String> _autoApprovedSessions = {};
   final Set<String> _autoAnsweredEventIds = {};
   int _lastItemCount = 0;
+  bool _showScrollToBottom = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _scrollController.addListener(_onScrollChanged);
+  }
 
   @override
   void dispose() {
+    _scrollController.removeListener(_onScrollChanged);
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _onScrollChanged() {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    final shouldShow = pos.maxScrollExtent - pos.pixels > 220;
+    if (shouldShow != _showScrollToBottom) {
+      setState(() => _showScrollToBottom = shouldShow);
+    }
+  }
+
+  void _scrollToBottom() {
+    if (!_scrollController.hasClients) return;
+    unawaited(
+      _scrollController.animateTo(
+        _scrollController.position.maxScrollExtent,
+        duration: FeatherStyle.animMedium,
+        curve: FeatherStyle.animCurve,
+      ),
+    );
+  }
+
+  void _showSnack(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _showEngineLogs() async {
+    String logs;
+    try {
+      final lines = await ref.read(runtimeStatusProvider.notifier).fetchLogs();
+      logs = lines.join('\n');
+    } catch (e) {
+      logs = 'Failed to fetch logs: $e';
+    }
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        final c = dialogContext.featherColors;
+        return AlertDialog(
+          title: const Text('Local Engine Logs'),
+          content: SizedBox(
+            width: double.maxFinite,
+            height: 320,
+            child: SingleChildScrollView(
+              child: SelectableText(
+                logs.trim().isEmpty ? '(No engine logs yet)' : logs.trim(),
+                style: FeatherStyle.mono(fontSize: 11.5, color: c.ink),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(dialogContext).pop(), child: const Text('Close')),
+          ],
+        );
+      },
+    );
+  }
+
+  void _handleMenuAction(_ChatMenuAction action) {
+    switch (action) {
+      case _ChatMenuAction.compact:
+        unawaited(ref.read(chatProvider.notifier).sendMessage('/compact'));
+      case _ChatMenuAction.copyMarkdown:
+        final markdown = ref.read(chatProvider.notifier).exportMarkdown();
+        unawaited(Clipboard.setData(ClipboardData(text: markdown)));
+        _showSnack('Copied chat Markdown');
+      case _ChatMenuAction.settings:
+        _openSettings();
+    }
+  }
+
+  String _formatTokenCount(int count) {
+    if (count >= 1000000) return '${(count / 1000000).toStringAsFixed(1)}M';
+    if (count >= 1000) return '${(count / 1000).toStringAsFixed(1)}k';
+    return '$count';
+  }
+
+  String _formatUsageSummary(TokenUsage usage) {
+    final totalIn = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+    return 'Last turn: ${_formatTokenCount(totalIn)} in · ${_formatTokenCount(usage.outputTokens)} out';
   }
 
   void _openSettings() {
@@ -162,6 +256,9 @@ class _ChatPageState extends ConsumerState<ChatPage> {
           unawaited(ref.read(chatProvider.notifier).respondApproval(req, ApprovalDecision.allowOnce));
         }
       }
+      if (next.items.isEmpty && _showScrollToBottom) {
+        setState(() => _showScrollToBottom = false);
+      }
       if (next.items.length != _lastItemCount || next.running) {
         _lastItemCount = next.items.length;
         _scrollToBottomIfNear();
@@ -238,6 +335,82 @@ class _ChatPageState extends ConsumerState<ChatPage> {
             onPressed: () => ref.read(activeSessionIdProvider.notifier).select(null),
             icon: const Icon(Icons.add_rounded, size: 23),
           ),
+          if (chat.items.isNotEmpty || conn.isConnected)
+            PopupMenuButton<_ChatMenuAction>(
+              tooltip: 'More options',
+              icon: Icon(Icons.more_horiz_rounded, size: 21, color: c.ink),
+              color: c.bg,
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+                side: BorderSide(color: c.border, width: 1),
+              ),
+              onSelected: _handleMenuAction,
+              itemBuilder: (_) {
+                final canCompact = chat.sessionId != null && !chat.running;
+                final canCopy = chat.items.isNotEmpty;
+                return [
+                  if (chat.lastUsage != null) ...[
+                    PopupMenuItem<_ChatMenuAction>(
+                      enabled: false,
+                      height: 32,
+                      child: Text(
+                        _formatUsageSummary(chat.lastUsage!),
+                        style: FeatherStyle.mono(fontSize: 11.5, color: c.inkMuted),
+                      ),
+                    ),
+                    const PopupMenuDivider(height: 8),
+                  ],
+                  PopupMenuItem<_ChatMenuAction>(
+                    value: _ChatMenuAction.compact,
+                    enabled: canCompact,
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.compress_rounded,
+                          size: 17,
+                          color: canCompact ? c.inkSecondary : c.inkMuted,
+                        ),
+                        const SizedBox(width: 10),
+                        Text(
+                          'Compact context (/compact)',
+                          style: TextStyle(fontSize: 13.5, color: canCompact ? c.ink : c.inkMuted),
+                        ),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem<_ChatMenuAction>(
+                    value: _ChatMenuAction.copyMarkdown,
+                    enabled: canCopy,
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.copy_all_rounded,
+                          size: 17,
+                          color: canCopy ? c.inkSecondary : c.inkMuted,
+                        ),
+                        const SizedBox(width: 10),
+                        Text(
+                          'Copy chat as Markdown',
+                          style: TextStyle(fontSize: 13.5, color: canCopy ? c.ink : c.inkMuted),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const PopupMenuDivider(height: 8),
+                  PopupMenuItem<_ChatMenuAction>(
+                    value: _ChatMenuAction.settings,
+                    child: Row(
+                      children: [
+                        Icon(Icons.settings_outlined, size: 17, color: c.inkSecondary),
+                        const SizedBox(width: 10),
+                        Text('Settings', style: TextStyle(fontSize: 13.5, color: c.ink)),
+                      ],
+                    ),
+                  ),
+                ];
+              },
+            ),
           const SizedBox(width: 4),
         ],
         bottom: PreferredSize(
@@ -267,7 +440,19 @@ class _ChatPageState extends ConsumerState<ChatPage> {
                       style: TextStyle(fontSize: 12.5, color: c.danger),
                     ),
                   ),
-                  if (conn.errorMessage != null)
+                  if (chat.lastFailedPrompt != null && (chat.error != null || conn.errorMessage == null))
+                    TextButton(
+                      onPressed: chat.sending
+                          ? null
+                          : () => unawaited(ref.read(chatProvider.notifier).retryLastFailedPrompt()),
+                      style: TextButton.styleFrom(
+                        foregroundColor: c.danger,
+                        minimumSize: const Size(0, 28),
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      child: const Text('Retry'),
+                    )
+                  else if (conn.errorMessage != null)
                     TextButton(
                       onPressed: () => unawaited(ref.read(connectionProvider.notifier).reconnect()),
                       style: TextButton.styleFrom(
@@ -280,6 +465,7 @@ class _ChatPageState extends ConsumerState<ChatPage> {
                 ],
               ),
             ),
+          if (chat.todos.isNotEmpty) _TasksStrip(todos: chat.todos),
           Expanded(
             child: chat.items.isEmpty
                 ? _EmptyChatCanvas(
@@ -290,47 +476,75 @@ class _ChatPageState extends ConsumerState<ChatPage> {
                     settings: settings,
                     onInstallLocal: () => unawaited(ref.read(runtimeStatusProvider.notifier).installAndStart()),
                     onStartLocal: () {
-                      if (hibernated) {
+                      if (hibernated && runtime.phase == RuntimePhase.installed) {
                         unawaited(ref.read(engineHibernatedProvider.notifier).wakeIfHibernated());
                       } else {
                         unawaited(ref.read(runtimeStatusProvider.notifier).start());
                       }
                     },
+                    onViewLogs: () => unawaited(_showEngineLogs()),
                     onReconnect: () => unawaited(ref.read(connectionProvider.notifier).reconnect()),
                     onConnectRemote: _addAndSelectHost,
                     onOpenSettings: _openSettings,
                   )
-                : ListView.builder(
-                    controller: _scrollController,
-                    padding: const EdgeInsets.only(top: 12, bottom: 16),
-                    itemCount: chat.items.length + (chat.hasMoreHistory ? 1 : 0),
-                    itemBuilder: (context, index) {
-                      if (chat.hasMoreHistory && index == 0) {
-                        return Padding(
-                          padding: const EdgeInsets.only(bottom: 10),
-                          child: Center(
-                            child: OutlinedButton(
-                              onPressed: chat.loadingHistory
-                                  ? null
-                                  : () => unawaited(ref.read(chatProvider.notifier).loadOlderHistory()),
-                              style: OutlinedButton.styleFrom(
-                                minimumSize: const Size(0, 34),
-                                padding: const EdgeInsets.symmetric(horizontal: 14),
-                                textStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
+                : Stack(
+                    children: [
+                      ListView.builder(
+                        controller: _scrollController,
+                        padding: const EdgeInsets.only(top: 12, bottom: 16),
+                        itemCount: chat.items.length + (chat.hasMoreHistory ? 1 : 0),
+                        itemBuilder: (context, index) {
+                          if (chat.hasMoreHistory && index == 0) {
+                            return Padding(
+                              padding: const EdgeInsets.only(bottom: 10),
+                              child: Center(
+                                child: OutlinedButton(
+                                  onPressed: chat.loadingHistory
+                                      ? null
+                                      : () => unawaited(ref.read(chatProvider.notifier).loadOlderHistory()),
+                                  style: OutlinedButton.styleFrom(
+                                    minimumSize: const Size(0, 34),
+                                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                                    textStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
+                                  ),
+                                  child: chat.loadingHistory
+                                      ? SizedBox.square(
+                                          dimension: 14,
+                                          child: CircularProgressIndicator(strokeWidth: 1.7, color: c.accent),
+                                        )
+                                      : const Text('Load earlier messages'),
+                                ),
                               ),
-                              child: chat.loadingHistory
-                                  ? SizedBox.square(
-                                      dimension: 14,
-                                      child: CircularProgressIndicator(strokeWidth: 1.7, color: c.accent),
-                                    )
-                                  : const Text('Load earlier messages'),
+                            );
+                          }
+                          final item = chat.items[chat.hasMoreHistory ? index - 1 : index];
+                          return _ChatItemView(key: ValueKey(item.key), item: item);
+                        },
+                      ),
+                      if (_showScrollToBottom)
+                        Positioned(
+                          bottom: 12,
+                          left: 0,
+                          right: 0,
+                          child: Center(
+                            child: Tooltip(
+                              message: 'Scroll to bottom',
+                              child: Material(
+                                color: c.surface,
+                                shape: CircleBorder(side: BorderSide(color: c.border, width: 1)),
+                                child: InkWell(
+                                  customBorder: const CircleBorder(),
+                                  onTap: _scrollToBottom,
+                                  child: SizedBox.square(
+                                    dimension: 34,
+                                    child: Icon(Icons.arrow_downward_rounded, size: 18, color: c.inkSecondary),
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
-                        );
-                      }
-                      final item = chat.items[chat.hasMoreHistory ? index - 1 : index];
-                      return _ChatItemView(key: ValueKey(item.key), item: item);
-                    },
+                        ),
+                    ],
                   ),
           ),
           if (pendingApprovals.isNotEmpty)
@@ -355,6 +569,193 @@ class _ChatPageState extends ConsumerState<ChatPage> {
   }
 }
 
+class _TasksStrip extends StatefulWidget {
+  const _TasksStrip({required this.todos});
+
+  final List<TodoItem> todos;
+
+  @override
+  State<_TasksStrip> createState() => _TasksStripState();
+}
+
+class _TasksStripState extends State<_TasksStrip> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    final todos = widget.todos;
+    final total = todos.length;
+    final done = todos.where((t) => t.status == 'completed').length;
+    final allDone = done == total;
+
+    TodoItem? inProgress;
+    TodoItem? nextPending;
+    for (final item in todos) {
+      if (inProgress == null && item.status == 'in_progress') {
+        inProgress = item;
+      } else if (nextPending == null && item.status != 'completed') {
+        nextPending = item;
+      }
+    }
+
+    final summary = inProgress != null && inProgress.content.trim().isNotEmpty
+        ? inProgress.content.trim()
+        : allDone
+        ? 'All tasks done'
+        : (nextPending?.content.trim() ?? '');
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: c.surface,
+        border: Border(bottom: BorderSide(color: c.border, width: 1)),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              child: Row(
+                children: [
+                  if (allDone)
+                    Icon(Icons.check_circle_outline_rounded, size: 14, color: c.success)
+                  else if (inProgress != null)
+                    Container(
+                      width: 7,
+                      height: 7,
+                      margin: const EdgeInsets.symmetric(horizontal: 3),
+                      decoration: BoxDecoration(color: c.accent, shape: BoxShape.circle),
+                    )
+                  else
+                    Icon(Icons.checklist_rounded, size: 14, color: c.inkSecondary),
+                  const SizedBox(width: 7),
+                  Text(
+                    'Tasks · $done/$total',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: c.ink),
+                  ),
+                  if (summary.isNotEmpty) ...[
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        summary,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: allDone ? c.success : c.inkSecondary,
+                        ),
+                      ),
+                    ),
+                  ] else
+                    const Spacer(),
+                  const SizedBox(width: 6),
+                  AnimatedRotation(
+                    turns: _expanded ? 0.5 : 0.0,
+                    duration: FeatherStyle.animFast,
+                    curve: FeatherStyle.animCurve,
+                    child: Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: c.inkMuted),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          AnimatedCrossFade(
+            firstChild: const SizedBox.shrink(),
+            secondChild: Container(
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: c.bg,
+                border: Border(top: BorderSide(color: c.border, width: 1)),
+              ),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 200),
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var i = 0; i < todos.length; i++) ...[
+                        if (i > 0) const SizedBox(height: 6),
+                        _TaskRow(item: todos[i]),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            crossFadeState: _expanded ? CrossFadeState.showSecond : CrossFadeState.showFirst,
+            duration: FeatherStyle.animMedium,
+            sizeCurve: FeatherStyle.animCurve,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TaskRow extends StatelessWidget {
+  const _TaskRow({required this.item});
+
+  final TodoItem item;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    final isDone = item.status == 'completed';
+    final isInProgress = item.status == 'in_progress';
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: SizedBox.square(
+            dimension: 14,
+            child: Center(
+              child: isDone
+                  ? Icon(Icons.check_rounded, size: 14, color: c.success)
+                  : isInProgress
+                  ? Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(color: c.accent, shape: BoxShape.circle),
+                    )
+                  : Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(color: c.inkMuted, width: 1.3),
+                      ),
+                    ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            item.content,
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.4,
+              fontWeight: isInProgress ? FontWeight.w500 : FontWeight.w400,
+              color: isDone
+                  ? c.inkMuted
+                  : isInProgress
+                  ? c.ink
+                  : c.inkSecondary,
+              decoration: isDone ? TextDecoration.lineThrough : null,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _EmptyChatCanvas extends StatelessWidget {
   const _EmptyChatCanvas({
     required this.host,
@@ -364,6 +765,7 @@ class _EmptyChatCanvas extends StatelessWidget {
     required this.settings,
     required this.onInstallLocal,
     required this.onStartLocal,
+    required this.onViewLogs,
     required this.onReconnect,
     required this.onConnectRemote,
     required this.onOpenSettings,
@@ -376,6 +778,7 @@ class _EmptyChatCanvas extends StatelessWidget {
   final FeatherSettingsState settings;
   final VoidCallback onInstallLocal;
   final VoidCallback onStartLocal;
+  final VoidCallback onViewLogs;
   final VoidCallback onReconnect;
   final Future<void> Function() onConnectRemote;
   final VoidCallback onOpenSettings;
@@ -383,12 +786,15 @@ class _EmptyChatCanvas extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
+    final hasInstalledFiles = runtime.phase.isInstalled || runtime.runtimeVersion != null;
     final showInstallCard = host.isLocal &&
+        !hasInstalledFiles &&
         (runtime.phase == RuntimePhase.notInstalled ||
             runtime.phase == RuntimePhase.downloading ||
             runtime.phase == RuntimePhase.extracting ||
             runtime.phase == RuntimePhase.error);
-    final showStartButton = host.isLocal && runtime.phase == RuntimePhase.installed;
+    final isInstalledError = host.isLocal && runtime.phase == RuntimePhase.error && hasInstalledFiles;
+    final showStartButton = host.isLocal && (runtime.phase == RuntimePhase.installed || isInstalledError);
     final showStarting = host.isLocal && runtime.phase == RuntimePhase.starting;
     final showRemoteReconnect = !host.isLocal && !conn.isConnected;
     final showAddKeyHint = conn.isConnected && !settings.deepseekKeyConfigured && settings.customProviders.isEmpty;
@@ -487,8 +893,23 @@ class _EmptyChatCanvas extends StatelessWidget {
                     const SizedBox(height: 22),
                     FilledButton(
                       onPressed: onStartLocal,
-                      child: Text(hibernated ? 'Wake Local Engine' : 'Start Local Engine'),
+                      child: Text(hibernated && !isInstalledError ? 'Wake Local Engine' : 'Start Local Engine'),
                     ),
+                    if (isInstalledError) ...[
+                      if (runtime.errorMessage != null && runtime.errorMessage!.isNotEmpty) ...[
+                        const SizedBox(height: 10),
+                        Text(
+                          runtime.errorMessage!,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(fontSize: 12.5, color: c.danger),
+                        ),
+                      ],
+                      const SizedBox(height: 4),
+                      TextButton(
+                        onPressed: onViewLogs,
+                        child: const Text('View Logs'),
+                      ),
+                    ],
                   ] else if (showStarting) ...[
                     const SizedBox(height: 22),
                     Row(
@@ -587,15 +1008,24 @@ class _UserBubble extends StatelessWidget {
                   ),
                 ),
               if (item.text.trim().isNotEmpty)
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                  decoration: BoxDecoration(
-                    color: c.userBubble,
+                Material(
+                  color: c.userBubble,
+                  borderRadius: BorderRadius.circular(18),
+                  child: InkWell(
                     borderRadius: BorderRadius.circular(18),
-                  ),
-                  child: SelectableText(
-                    item.text.trim(),
-                    style: TextStyle(fontSize: 15, height: 1.55, color: c.ink),
+                    onLongPress: () {
+                      unawaited(Clipboard.setData(ClipboardData(text: item.text.trim())));
+                      ScaffoldMessenger.of(context)
+                        ..hideCurrentSnackBar()
+                        ..showSnackBar(const SnackBar(content: Text('Copied')));
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                      child: Text(
+                        item.text.trim(),
+                        style: TextStyle(fontSize: 15, height: 1.55, color: c.ink),
+                      ),
+                    ),
                   ),
                 ),
             ],

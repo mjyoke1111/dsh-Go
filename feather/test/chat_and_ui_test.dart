@@ -79,13 +79,11 @@ class FakeRuntimeBridge implements FeatherRuntimeBridge {
 }
 
 Future<({SharedPreferences prefs, FakeRuntimeBridge bridge})> _pumpFeatherApp(
-  WidgetTester tester, {
-  Map<String, Object> initialPrefs = const {},
-  RuntimeStatus? initialStatus,
-}) async {
-  SharedPreferences.setMockInitialValues(initialPrefs);
+  WidgetTester tester,
+) async {
+  SharedPreferences.setMockInitialValues(const {});
   final prefs = await SharedPreferences.getInstance();
-  final bridge = FakeRuntimeBridge(initialStatus: initialStatus);
+  final bridge = FakeRuntimeBridge();
   addTearDown(bridge.dispose);
 
   await tester.pumpWidget(
@@ -223,7 +221,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('About'), findsOneWidget);
-      expect(find.text('DSH Feather v2.0.0'), findsOneWidget);
+      expect(find.text('DSH Feather v2.1.0'), findsOneWidget);
+      expect(find.text('Check for Updates'), findsOneWidget);
       expect(find.text('AGPL-3.0'), findsOneWidget);
       expect(find.text('github.com/mjyoke1111/dsh-Go'), findsOneWidget);
       expect(find.textContaining('ccch1mneyyy/dsh-Go'), findsOneWidget);

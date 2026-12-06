@@ -57,7 +57,6 @@ class FeatherRuntimeDownloader(
         deleteRecursivelySafely(staging)
         manifestTemp.delete()
         archiveFile.delete()
-        archivePart.delete()
 
         try {
             onLog("[feather] downloading manifest ($RELEASE_TAG)")
@@ -68,13 +67,19 @@ class FeatherRuntimeDownloader(
                 fallbackTotalBytes = 0L,
                 onProgress = { _, _ -> },
                 isCancelled = isCancelled,
+                resumable = false,
             )
             val manifest = FeatherManifest.load(manifestTemp)
             onLog("[feather] manifest verified: ${manifest.runtimeVersion} (dsh ${manifest.dshVersion}, node ${manifest.nodeVersion})")
 
             val expectedArchiveBytes = manifest.rootfsBytes.takeIf { it > 0L } ?: rootfsSizeBytes
             val expectedUncompressed = manifest.uncompressedBytes.takeIf { it > 0L } ?: DEFAULT_UNCOMPRESSED_BYTES
-            val requiredBytes = expectedArchiveBytes + (expectedUncompressed * 115L / 100L)
+            val existingPartBytes = if (archivePart.isFile) {
+                archivePart.length().coerceIn(0L, expectedArchiveBytes)
+            } else {
+                0L
+            }
+            val requiredBytes = (expectedArchiveBytes - existingPartBytes) + (expectedUncompressed * 115L / 100L)
             val freeBytes = baseDir.usableSpace
             if (freeBytes < requiredBytes) {
                 throw IOException(
@@ -89,7 +94,14 @@ class FeatherRuntimeDownloader(
                 throw IOException("Manifest rootfs SHA-256 does not match pinned release checksum")
             }
 
-            onLog("[feather] downloading rootfs (${expectedArchiveBytes / (1024 * 1024)} MB)")
+            if (existingPartBytes > 0L) {
+                onLog(
+                    "[feather] resuming rootfs download from " +
+                        "${existingPartBytes / (1024 * 1024)} / ${expectedArchiveBytes / (1024 * 1024)} MB",
+                )
+            } else {
+                onLog("[feather] downloading rootfs (${expectedArchiveBytes / (1024 * 1024)} MB)")
+            }
             downloadFile(
                 urlString = rootfsUrl,
                 targetFile = archiveFile,
@@ -97,6 +109,7 @@ class FeatherRuntimeDownloader(
                 fallbackTotalBytes = expectedArchiveBytes,
                 onProgress = onDownloadProgress,
                 isCancelled = isCancelled,
+                resumable = true,
             )
             if (isCancelled()) throw IOException("Installation cancelled")
             val archiveLength = archiveFile.length().takeIf { it > 0L } ?: expectedArchiveBytes
@@ -132,13 +145,13 @@ class FeatherRuntimeDownloader(
             throw e
         } finally {
             archiveFile.delete()
-            archivePart.delete()
         }
     }
 
     /**
      * Streams [urlString] into `<targetFile>.part`, following HTTP redirects manually,
-     * computing SHA-256 inline, and atomically moving into [targetFile] upon verification.
+     * optionally resuming via HTTP `Range` when [resumable] is true, verifying SHA-256,
+     * and atomically moving into [targetFile] upon verification.
      */
     internal fun downloadFile(
         urlString: String,
@@ -147,59 +160,139 @@ class FeatherRuntimeDownloader(
         fallbackTotalBytes: Long,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
         isCancelled: () -> Boolean = { false },
+        resumable: Boolean = false,
     ) {
         targetFile.parentFile?.mkdirs()
         val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
-        partFile.delete()
+        if (!resumable) {
+            partFile.delete()
+        } else if (partFile.exists() && !partFile.isFile) {
+            deleteRecursivelySafely(partFile)
+        }
 
-        var connection: HttpURLConnection? = null
-        try {
+        var allowResume = resumable
+        while (true) {
             if (isCancelled()) throw IOException("Installation cancelled")
-            connection = openWithRedirects(urlString)
-            val contentLength = connection.contentLengthLong
-            val totalBytes = if (contentLength > 0L) contentLength else fallbackTotalBytes
-            val digest = MessageDigest.getInstance("SHA-256")
-            val buffer = ByteArray(1 shl 16)
-            var downloaded = 0L
-            var lastReported = 0L
+            val existingBytes = if (allowResume && partFile.isFile) partFile.length() else 0L
+            var connection: HttpURLConnection? = null
+            var deletePartOnError = !resumable
+            try {
+                connection = openWithRedirects(urlString, rangeStart = existingBytes)
+                val responseCode = connection.responseCode
 
-            connection.inputStream.use { input ->
-                FileOutputStream(partFile).use { output ->
-                    while (true) {
-                        if (isCancelled()) throw IOException("Installation cancelled")
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        if (n == 0) continue
-                        output.write(buffer, 0, n)
-                        digest.update(buffer, 0, n)
-                        downloaded += n
-                        if (downloaded - lastReported >= PROGRESS_INTERVAL_BYTES) {
-                            lastReported = downloaded
-                            onProgress(downloaded, maxOf(totalBytes, downloaded))
+                if (responseCode == HTTP_RANGE_NOT_SATISFIABLE && existingBytes > 0L) {
+                    connection.disconnect()
+                    connection = null
+                    if (expectedSha256 != null) {
+                        val actualHex = sha256Hex(partFile, isCancelled)
+                        if (expectedSha256.equals(actualHex, ignoreCase = true)) {
+                            onProgress(existingBytes, maxOf(fallbackTotalBytes, existingBytes))
+                            moveAtomically(partFile, targetFile)
+                            return
                         }
                     }
-                    output.fd.sync()
+                    partFile.delete()
+                    allowResume = false
+                    continue
                 }
-            }
-            onProgress(downloaded, maxOf(totalBytes, downloaded))
 
-            val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
-            if (expectedSha256 != null && !expectedSha256.equals(actualHex, ignoreCase = true)) {
-                partFile.delete()
-                throw IOException(
-                    "Checksum mismatch for ${targetFile.name}: expected $expectedSha256, got $actualHex",
-                )
+                val contentLength = connection.contentLengthLong
+                var appendMode = false
+                var totalBytes = if (contentLength > 0L) contentLength else fallbackTotalBytes
+                var expectedBytesThisRequest = contentLength
+
+                if (existingBytes > 0L && responseCode == HttpURLConnection.HTTP_PARTIAL) {
+                    val rangeHeader = connection.getHeaderField("Content-Range")
+                    if (!rangeHeader.isNullOrBlank()) {
+                        val parsed = parseContentRange(rangeHeader)
+                        if (parsed == null || parsed.start != existingBytes) {
+                            connection.disconnect()
+                            connection = null
+                            partFile.delete()
+                            allowResume = false
+                            continue
+                        }
+                        totalBytes = parsed.totalLength
+                            ?: if (contentLength > 0L) existingBytes + contentLength else fallbackTotalBytes
+                        if (expectedBytesThisRequest <= 0L) {
+                            expectedBytesThisRequest = parsed.end - parsed.start + 1L
+                        }
+                    } else {
+                        totalBytes = if (contentLength > 0L) existingBytes + contentLength else fallbackTotalBytes
+                    }
+                    appendMode = true
+                }
+
+                val inlineDigest = if (!appendMode && expectedSha256 != null) {
+                    MessageDigest.getInstance("SHA-256")
+                } else {
+                    null
+                }
+                val buffer = ByteArray(1 shl 16)
+                var downloaded = if (appendMode) existingBytes else 0L
+                var bytesReadThisRequest = 0L
+                var lastReported = downloaded
+                if (appendMode) {
+                    onProgress(downloaded, maxOf(totalBytes, downloaded))
+                }
+
+                connection.inputStream.use { input ->
+                    FileOutputStream(partFile, appendMode).use { output ->
+                        while (true) {
+                            if (isCancelled()) throw IOException("Installation cancelled")
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            if (n == 0) continue
+                            output.write(buffer, 0, n)
+                            inlineDigest?.update(buffer, 0, n)
+                            downloaded += n
+                            bytesReadThisRequest += n
+                            if (downloaded - lastReported >= PROGRESS_INTERVAL_BYTES) {
+                                lastReported = downloaded
+                                onProgress(downloaded, maxOf(totalBytes, downloaded))
+                            }
+                        }
+                        output.fd.sync()
+                    }
+                }
+
+                if (expectedBytesThisRequest > 0L && bytesReadThisRequest < expectedBytesThisRequest) {
+                    throw IOException(
+                        "Incomplete download for ${targetFile.name}: " +
+                            "received $bytesReadThisRequest of $expectedBytesThisRequest bytes",
+                    )
+                }
+
+                onProgress(downloaded, maxOf(totalBytes, downloaded))
+
+                if (expectedSha256 != null) {
+                    val actualHex = if (inlineDigest != null) {
+                        bytesToHex(inlineDigest.digest())
+                    } else {
+                        sha256Hex(partFile, isCancelled)
+                    }
+                    if (!expectedSha256.equals(actualHex, ignoreCase = true)) {
+                        deletePartOnError = true
+                        partFile.delete()
+                        throw IOException(
+                            "Checksum mismatch for ${targetFile.name}: expected $expectedSha256, got $actualHex",
+                        )
+                    }
+                }
+                moveAtomically(partFile, targetFile)
+                return
+            } catch (e: Throwable) {
+                if (deletePartOnError) {
+                    partFile.delete()
+                }
+                throw e
+            } finally {
+                connection?.disconnect()
             }
-            moveAtomically(partFile, targetFile)
-        } catch (e: Throwable) {
-            partFile.delete()
-            throw e
-        } finally {
-            connection?.disconnect()
         }
     }
 
-    private fun openWithRedirects(initialUrl: String): HttpURLConnection {
+    private fun openWithRedirects(initialUrl: String, rangeStart: Long = 0L): HttpURLConnection {
         var current = URL(initialUrl)
         repeat(MAX_REDIRECTS + 1) {
             val conn = (current.openConnection() as HttpURLConnection).apply {
@@ -209,6 +302,9 @@ class FeatherRuntimeDownloader(
                 requestMethod = "GET"
                 setRequestProperty("User-Agent", "DSH-Feather/2.0")
                 setRequestProperty("Accept-Encoding", "identity")
+                if (rangeStart > 0L) {
+                    setRequestProperty("Range", "bytes=$rangeStart-")
+                }
             }
             val code = conn.responseCode
             when (code) {
@@ -226,6 +322,12 @@ class FeatherRuntimeDownloader(
                     current = URL(current, location)
                 }
                 in 200..299 -> return conn
+                HTTP_RANGE_NOT_SATISFIABLE -> {
+                    if (rangeStart > 0L) return conn
+                    val message = runCatching { conn.responseMessage }.getOrNull().orEmpty()
+                    conn.disconnect()
+                    throw IOException("HTTP $code $message downloading $current".trim())
+                }
                 else -> {
                     val message = runCatching { conn.responseMessage }.getOrNull().orEmpty()
                     conn.disconnect()
@@ -410,6 +512,11 @@ class FeatherRuntimeDownloader(
         private const val MAX_REDIRECTS = 10
         private const val CONNECT_TIMEOUT_MS = 30_000
         private const val READ_TIMEOUT_MS = 60_000
+        private const val HTTP_RANGE_NOT_SATISFIABLE = 416
+        private val CONTENT_RANGE_REGEX = Regex(
+            "^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$",
+            RegexOption.IGNORE_CASE,
+        )
         private val FALLBACK_DNS = listOf("8.8.8.8", "1.1.1.1")
 
         private val DEFAULT_AGENTS_MD = """
@@ -488,6 +595,46 @@ class FeatherRuntimeDownloader(
             }
             true
         }.getOrDefault(false)
+
+        internal data class ContentRange(
+            val start: Long,
+            val end: Long,
+            val totalLength: Long?,
+        )
+
+        internal fun parseContentRange(header: String?): ContentRange? {
+            if (header.isNullOrBlank()) return null
+            val match = CONTENT_RANGE_REGEX.matchEntire(header.trim()) ?: return null
+            val start = match.groupValues[1].toLongOrNull() ?: return null
+            val end = match.groupValues[2].toLongOrNull() ?: return null
+            if (start < 0L || end < start) return null
+            val totalRaw = match.groupValues[3]
+            val total = if (totalRaw == "*") {
+                null
+            } else {
+                val parsed = totalRaw.toLongOrNull() ?: return null
+                if (parsed <= end) return null
+                parsed
+            }
+            return ContentRange(start = start, end = end, totalLength = total)
+        }
+
+        internal fun sha256Hex(file: File, isCancelled: () -> Boolean = { false }): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(1 shl 16)
+            file.inputStream().use { input ->
+                while (true) {
+                    if (isCancelled()) throw IOException("Installation cancelled")
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    if (n > 0) digest.update(buffer, 0, n)
+                }
+            }
+            return bytesToHex(digest.digest())
+        }
+
+        private fun bytesToHex(bytes: ByteArray): String =
+            bytes.joinToString("") { "%02x".format(it) }
 
         fun moveAtomically(from: File, to: File) {
             try {

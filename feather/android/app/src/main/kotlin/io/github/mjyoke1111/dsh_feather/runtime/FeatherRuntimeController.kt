@@ -4,8 +4,10 @@ import android.app.ActivityManager
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import java.io.File
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
 /**
  * Process-wide singleton coordinating DSH Feather's local runtime lifecycle:
@@ -163,6 +165,27 @@ class FeatherRuntimeController private constructor(private val app: Context) {
         }
 
         worker.execute {
+            if (synchronized(stateLock) { gen != operationGen }) return@execute
+            FeatherDshService.startForegroundEngine(app, "Downloading local engine...")
+
+            var lastNotifPhase: RuntimePhase? = null
+            var lastNotifPct = -1
+            var lastNotifTimeMs = 0L
+
+            fun maybeUpdateInstallNotification(targetPhase: RuntimePhase, pct: Int, text: String) {
+                val now = SystemClock.elapsedRealtime()
+                val phaseChanged = targetPhase != lastNotifPhase
+                if (!phaseChanged && pct == lastNotifPct) return
+                val pctStepReached = lastNotifPct < 0 || abs(pct - lastNotifPct) >= NOTIF_PROGRESS_STEP_PCT
+                val timeElapsed = now - lastNotifTimeMs >= NOTIF_PROGRESS_INTERVAL_MS
+                if (phaseChanged || pctStepReached || timeElapsed || pct == 100) {
+                    lastNotifPhase = targetPhase
+                    lastNotifPct = pct
+                    lastNotifTimeMs = now
+                    FeatherDshService.updateNotification(app, text)
+                }
+            }
+
             try {
                 val manifest = downloader.install(
                     context = app,
@@ -170,6 +193,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                         val safeTotal = if (total > 0L) total else FeatherRuntimeDownloader.ROOTFS_SIZE_BYTES
                         val doneMb = done / (1024L * 1024L)
                         val totalMb = maxOf(safeTotal / (1024L * 1024L), 1L)
+                        val pct = ((done * 100L) / safeTotal).toInt().coerceIn(0, 100)
                         val ratio = (done.toDouble() / safeTotal.toDouble()).coerceIn(0.0, 1.0)
                         val shouldBroadcast = synchronized(stateLock) {
                             if (gen != operationGen) return@synchronized false
@@ -180,7 +204,14 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                             detail = "Downloading $doneMb / $totalMb MB"
                             true
                         }
-                        if (shouldBroadcast) broadcastStatus()
+                        if (shouldBroadcast) {
+                            maybeUpdateInstallNotification(
+                                RuntimePhase.DOWNLOADING,
+                                pct,
+                                "Downloading local engine · $pct%",
+                            )
+                            broadcastStatus()
+                        }
                     },
                     onExtractProgress = { done, total ->
                         val safeTotal = if (total > 0L) total else FeatherRuntimeDownloader.ROOTFS_SIZE_BYTES
@@ -195,7 +226,14 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                             detail = "Extracting $pct%"
                             true
                         }
-                        if (shouldBroadcast) broadcastStatus()
+                        if (shouldBroadcast) {
+                            maybeUpdateInstallNotification(
+                                RuntimePhase.EXTRACTING,
+                                pct,
+                                "Extracting local engine · $pct%",
+                            )
+                            broadcastStatus()
+                        }
                     },
                     onLog = ::appendLog,
                     isCancelled = { synchronized(stateLock) { gen != operationGen } },
@@ -211,7 +249,10 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                     errorMessage = null
                     true
                 }
-                if (!proceed) return@execute
+                if (!proceed) {
+                    FeatherDshService.stopForegroundEngine(app)
+                    return@execute
+                }
                 broadcastStatus()
 
                 val startAllowed = synchronized(stateLock) {
@@ -221,11 +262,15 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                     detail = "Starting local engine..."
                     true
                 }
-                if (!startAllowed) return@execute
+                if (!startAllowed) {
+                    FeatherDshService.stopForegroundEngine(app)
+                    return@execute
+                }
                 broadcastStatus()
 
                 startInternal(callerEnv, gen)
             } catch (e: Throwable) {
+                FeatherDshService.stopForegroundEngine(app)
                 val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
                 appendLog("[feather] install failed: $msg")
                 val shouldBroadcast = synchronized(stateLock) {
@@ -272,9 +317,11 @@ class FeatherRuntimeController private constructor(private val app: Context) {
         wakeLockPolicy.setEngineRunning(false)
         val proc: FeatherDshProcess?
         val needsStop: Boolean
+        val wasInstalling: Boolean
         synchronized(stateLock) {
             operationGen++
             proc = activeProcess
+            wasInstalling = phase == RuntimePhase.DOWNLOADING || phase == RuntimePhase.EXTRACTING
             needsStop = proc != null ||
                 phase == RuntimePhase.STARTING ||
                 phase == RuntimePhase.RUNNING ||
@@ -285,7 +332,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                 baseUrl = null
                 token = null
                 errorMessage = null
-            } else if (phase == RuntimePhase.DOWNLOADING || phase == RuntimePhase.EXTRACTING) {
+            } else if (wasInstalling) {
                 phase = if (isInstalledLocked()) RuntimePhase.INSTALLED else RuntimePhase.NOT_INSTALLED
                 detail = null
                 errorMessage = null
@@ -293,7 +340,12 @@ class FeatherRuntimeController private constructor(private val app: Context) {
         }
         broadcastStatus()
 
-        if (!needsStop) return
+        if (!needsStop) {
+            if (wasInstalling) {
+                FeatherDshService.stopForegroundEngine(app)
+            }
+            return
+        }
 
         worker.execute {
             try {
@@ -370,6 +422,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
         val rootfs = FeatherRuntimeDownloader.rootfsDir(app)
         val manifest = FeatherRuntimeDownloader.loadInstalledManifest(app)
         if (!rootfs.isDirectory || manifest == null) {
+            FeatherDshService.stopForegroundEngine(app)
             synchronized(stateLock) {
                 if (expectedGen != operationGen) return
                 phase = RuntimePhase.ERROR
@@ -380,7 +433,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
             return
         }
 
-        FeatherDshService.startForegroundEngine(app)
+        FeatherDshService.startForegroundEngine(app, "Starting local engine...")
         FeatherRuntimeDownloader.refreshResolvConf(app, rootfs)
 
         val directFailed = prefs.getString(KEY_DIRECT_FAILED_VERSION, null) == manifest.runtimeVersion
@@ -573,6 +626,8 @@ class FeatherRuntimeController private constructor(private val app: Context) {
         private const val PREFS_NAME = "dsh_feather_runtime_prefs"
         private const val KEY_DIRECT_FAILED_VERSION = "direct_failed_version"
         private const val KEY_TAWC_FAILED_VERSION = "tawc_failed_version"
+        private const val NOTIF_PROGRESS_STEP_PCT = 5
+        private const val NOTIF_PROGRESS_INTERVAL_MS = 2_000L
 
         @Volatile
         private var instance: FeatherRuntimeController? = null

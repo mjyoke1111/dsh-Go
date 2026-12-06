@@ -5,6 +5,7 @@ import 'package:dsh_client/dsh_client.dart' show DshLaunchUrl;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
+import '../../state/host_tester.dart';
 import '../../state/hosts_state.dart';
 import '../../theme/feather_theme.dart';
 
@@ -45,6 +46,8 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
 
   bool _usePrivateKey = false;
   bool _obscureSecret = true;
+  bool _testing = false;
+  HostTestResult? _testResult;
   String? _error;
 
   @override
@@ -101,7 +104,7 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
     }
   }
 
-  void _save() {
+  HostProfile? _buildDraftProfile() {
     final name = _nameController.text.trim();
     final id = widget.existing?.id ?? 'host_${DateTime.now().microsecondsSinceEpoch}';
 
@@ -109,8 +112,11 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
       var rawUrl = _urlController.text.trim();
       var token = _tokenController.text.trim();
       if (rawUrl.isEmpty) {
-        setState(() => _error = 'Enter a server URL or dsh web launch URL.');
-        return;
+        setState(() {
+          _error = 'Enter a server URL or dsh web launch URL.';
+          _testResult = null;
+        });
+        return null;
       }
       final launch = DshLaunchUrl.tryParse(rawUrl);
       final Uri? uri;
@@ -121,8 +127,11 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
         uri = Uri.tryParse(rawUrl);
       }
       if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https') || uri.host.isEmpty) {
-        setState(() => _error = 'Enter a valid http:// or https:// URL.');
-        return;
+        setState(() {
+          _error = 'Enter a valid http:// or https:// URL.';
+          _testResult = null;
+        });
+        return null;
       }
       if (token.isEmpty && (uri.queryParameters['token']?.isNotEmpty ?? false)) {
         token = uri.queryParameters['token']!;
@@ -134,15 +143,13 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
         path: uri.path == '/' ? '' : uri.path,
       );
       rawUrl = cleanUri.toString();
-      final profile = HostProfile(
+      return HostProfile(
         id: id,
         name: name.isEmpty ? cleanUri.host : name,
         kind: HostKind.directHttp,
         url: rawUrl,
         token: token.isEmpty ? null : token,
       );
-      Navigator.of(context).pop(profile);
-      return;
     }
 
     final sshHost = _sshHostController.text.trim();
@@ -154,35 +161,56 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
     final remoteToken = _remoteTokenController.text.trim();
 
     if (sshHost.isEmpty) {
-      setState(() => _error = 'Enter an SSH hostname or IP address.');
-      return;
+      setState(() {
+        _error = 'Enter an SSH hostname or IP address.';
+        _testResult = null;
+      });
+      return null;
     }
     if (sshUser.isEmpty) {
-      setState(() => _error = 'Enter an SSH username.');
-      return;
+      setState(() {
+        _error = 'Enter an SSH username.';
+        _testResult = null;
+      });
+      return null;
     }
     if (sshPort == null || sshPort < 1 || sshPort > 65535) {
-      setState(() => _error = 'SSH port must be between 1 and 65535.');
-      return;
+      setState(() {
+        _error = 'SSH port must be between 1 and 65535.';
+        _testResult = null;
+      });
+      return null;
     }
     if (remotePort == null || remotePort < 1 || remotePort > 65535) {
-      setState(() => _error = 'Remote DSH port must be between 1 and 65535.');
-      return;
+      setState(() {
+        _error = 'Remote DSH port must be between 1 and 65535.';
+        _testResult = null;
+      });
+      return null;
     }
     if (_usePrivateKey && privateKey.isEmpty) {
-      setState(() => _error = 'Paste or import an SSH private key.');
-      return;
+      setState(() {
+        _error = 'Paste or import an SSH private key.';
+        _testResult = null;
+      });
+      return null;
     }
     if (!_usePrivateKey && password.isEmpty) {
-      setState(() => _error = 'Enter an SSH password or switch to Private Key.');
-      return;
+      setState(() {
+        _error = 'Enter an SSH password or switch to Private Key.';
+        _testResult = null;
+      });
+      return null;
     }
     if (remoteToken.isEmpty) {
-      setState(() => _error = 'Enter the remote dsh web launch token or URL.');
-      return;
+      setState(() {
+        _error = 'Enter the remote dsh web launch token or URL.';
+        _testResult = null;
+      });
+      return null;
     }
 
-    final profile = HostProfile(
+    return HostProfile(
       id: id,
       name: name.isEmpty ? '$sshUser@$sshHost' : name,
       kind: HostKind.sshTunnel,
@@ -194,6 +222,40 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
       remotePort: remotePort,
       remoteToken: remoteToken.isEmpty ? null : remoteToken,
     );
+  }
+
+  Future<void> _testConnection() async {
+    if (_testing) return;
+    final draft = _buildDraftProfile();
+    if (draft == null) return;
+
+    setState(() {
+      _testing = true;
+      _error = null;
+      _testResult = null;
+    });
+
+    try {
+      final result = await testHostProfile(draft);
+      if (!mounted) return;
+      setState(() => _testResult = result);
+    } catch (e) {
+      if (!mounted) return;
+      setState(
+        () => _testResult = HostTestResult(
+          ok: false,
+          latency: Duration.zero,
+          summary: 'Connection test failed: $e',
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _testing = false);
+    }
+  }
+
+  void _save() {
+    final profile = _buildDraftProfile();
+    if (profile == null) return;
     Navigator.of(context).pop(profile);
   }
 
@@ -240,6 +302,7 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
                       onChanged: (isSsh) => setState(() {
                         _kind = isSsh ? HostKind.sshTunnel : HostKind.directHttp;
                         _error = null;
+                        _testResult = null;
                       }),
                     ),
                     const SizedBox(height: 14),
@@ -318,6 +381,7 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
                         onChanged: (useKey) => setState(() {
                           _usePrivateKey = useKey;
                           _error = null;
+                          _testResult = null;
                         }),
                       ),
                       const SizedBox(height: 12),
@@ -390,21 +454,89 @@ class _HostEditorSheetState extends State<_HostEditorSheet> {
                       const SizedBox(height: 12),
                       Text(_error!, style: TextStyle(fontSize: 12.5, color: c.danger)),
                     ],
+                    if (_testResult != null) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: (_testResult!.ok ? c.success : c.danger).withValues(alpha: 0.08),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: (_testResult!.ok ? c.success : c.danger).withValues(alpha: 0.35),
+                            width: 1,
+                          ),
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.only(top: 1),
+                              child: Icon(
+                                _testResult!.ok
+                                    ? Icons.check_circle_outline_rounded
+                                    : Icons.error_outline_rounded,
+                                size: 16,
+                                color: _testResult!.ok ? c.success : c.danger,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    _testResult!.summary,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: _testResult!.ok ? c.success : c.danger,
+                                    ),
+                                  ),
+                                  if (_testResult!.detail != null &&
+                                      _testResult!.detail!.trim().isNotEmpty) ...[
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      _testResult!.detail!.trim(),
+                                      style: FeatherStyle.mono(
+                                        fontSize: 11.5,
+                                        height: 1.35,
+                                        color: c.inkSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 18),
                     Row(
                       children: [
                         Expanded(
                           child: OutlinedButton(
-                            onPressed: () => Navigator.of(context).pop(),
-                            child: const Text('Cancel'),
+                            onPressed: _testing ? null : _testConnection,
+                            child: _testing
+                                ? Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      SizedBox.square(
+                                        dimension: 14,
+                                        child: CircularProgressIndicator(strokeWidth: 1.7, color: c.accent),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      const Text('Testing...'),
+                                    ],
+                                  )
+                                : const Text('Test Connection'),
                           ),
                         ),
                         const SizedBox(width: 10),
                         Expanded(
-                          flex: 2,
                           child: FilledButton(
-                            onPressed: _save,
-                            child: const Text('Save Host'),
+                            onPressed: _testing ? null : _save,
+                            child: const Text('Save'),
                           ),
                         ),
                       ],

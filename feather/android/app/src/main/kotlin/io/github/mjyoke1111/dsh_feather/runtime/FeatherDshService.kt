@@ -101,16 +101,10 @@ class FeatherDshService : Service() {
     }
 
     private fun startForegroundCompat(notification: Notification) {
-        when {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-            }
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE)
-            }
-            else -> {
-                startForeground(NOTIFICATION_ID, notification)
-            }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
         }
     }
 
@@ -162,8 +156,13 @@ class FeatherDshService : Service() {
         private val mainHandler = Handler(Looper.getMainLooper())
         @Volatile private var activeInstance: FeatherDshService? = null
         @Volatile private var desiredForeground: Boolean = false
+        @Volatile private var currentStatusText: String = NOTIFICATION_TEXT
 
-        fun startForegroundEngine(context: Context) {
+        fun startForegroundEngine(
+            context: Context,
+            statusText: String = NOTIFICATION_TEXT,
+        ) {
+            currentStatusText = statusText
             desiredForeground = true
             val app = context.applicationContext
             val intent = Intent(app, FeatherDshService::class.java).setAction(ACTION_START)
@@ -202,7 +201,11 @@ class FeatherDshService : Service() {
             }
         }
 
-        fun updateNotification(context: Context) {
+        fun updateNotification(
+            context: Context,
+            statusText: String = NOTIFICATION_TEXT,
+        ) {
+            currentStatusText = statusText
             if (activeInstance == null) return
             val app = context.applicationContext
             mainHandler.post {
@@ -249,7 +252,7 @@ class FeatherDshService : Service() {
             return builder
                 .setSmallIcon(R.drawable.ic_stat_dsh)
                 .setContentTitle("DSH Feather")
-                .setContentText(NOTIFICATION_TEXT)
+                .setContentText(currentStatusText)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setContentIntent(openApp)

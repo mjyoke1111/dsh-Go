@@ -49,6 +49,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   final List<_QueuedFile> _files = [];
   bool _focused = false;
   bool _picking = false;
+  bool _togglingThink = false;
 
   @override
   void initState() {
@@ -218,6 +219,20 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     }
   }
 
+  Future<void> _toggleDeepThink() async {
+    if (_togglingThink) return;
+    setState(() => _togglingThink = true);
+    try {
+      await ref.read(chatProvider.notifier).toggleDeepThink();
+    } catch (e) {
+      if (mounted && ref.read(chatProvider).error == null) {
+        _showSnack('Could not toggle DeepThink: $e');
+      }
+    } finally {
+      if (mounted) setState(() => _togglingThink = false);
+    }
+  }
+
   Future<void> _send() async {
     final text = _controller.text.trim();
     if (text.isEmpty && _images.isEmpty && _files.isEmpty) return;
@@ -260,6 +275,9 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   Widget build(BuildContext context) {
     final c = context.featherColors;
     final chat = ref.watch(chatProvider);
+    final chatNotifier = ref.read(chatProvider.notifier);
+    final canToggleDeepThink = chatNotifier.canToggleDeepThink;
+    final isDeepThinkActive = chatNotifier.isDeepThinkActive;
     final effort = chat.currentReasoningEffort;
     final hasThinking = effort != null && effort.isNotEmpty && effort != 'off';
     final canSend = _hasDraft && !chat.sending;
@@ -342,46 +360,94 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
                 padding: const EdgeInsets.fromLTRB(10, 4, 8, 8),
                 child: Row(
                   children: [
-                    Flexible(
-                      child: InkWell(
-                        onTap: () => unawaited(
-                          showModelPickerSheet(context, onOpenSettings: widget.onOpenSettings),
-                        ),
-                        borderRadius: BorderRadius.circular(16),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                          decoration: BoxDecoration(
-                            color: c.bg,
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(color: c.border, width: 1),
+                    Expanded(
+                      child: Row(
+                        children: [
+                          Flexible(
+                            child: InkWell(
+                              onTap: () => unawaited(
+                                showModelPickerSheet(context, onOpenSettings: widget.onOpenSettings),
+                              ),
+                              borderRadius: BorderRadius.circular(16),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                decoration: BoxDecoration(
+                                  color: c.bg,
+                                  borderRadius: BorderRadius.circular(16),
+                                  border: Border.all(color: c.border, width: 1),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (hasThinking && !canToggleDeepThink) ...[
+                                      Icon(Icons.psychology_alt_outlined, size: 14, color: c.accent),
+                                      const SizedBox(width: 5),
+                                    ],
+                                    Flexible(
+                                      child: Text(
+                                        _modelLabel(chat),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w500,
+                                          color: c.ink,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 2),
+                                    Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: c.inkMuted),
+                                  ],
+                                ),
+                              ),
+                            ),
                           ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (hasThinking) ...[
-                                Icon(Icons.psychology_alt_outlined, size: 14, color: c.accent),
-                                const SizedBox(width: 5),
-                              ],
-                              Flexible(
-                                child: Text(
-                                  _modelLabel(chat),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w500,
-                                    color: c.ink,
+                          if (canToggleDeepThink) ...[
+                            const SizedBox(width: 6),
+                            Tooltip(
+                              message: isDeepThinkActive ? 'Disable DeepThink' : 'Enable DeepThink',
+                              child: InkWell(
+                                onTap: _togglingThink ? null : () => unawaited(_toggleDeepThink()),
+                                borderRadius: BorderRadius.circular(16),
+                                child: AnimatedContainer(
+                                  duration: FeatherStyle.animFast,
+                                  curve: FeatherStyle.animCurve,
+                                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                                  decoration: BoxDecoration(
+                                    color: isDeepThinkActive ? c.accentSoft : c.surfaceRaised,
+                                    borderRadius: BorderRadius.circular(16),
+                                    border: Border.all(
+                                      color: isDeepThinkActive ? c.accent : c.border,
+                                      width: 1,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.psychology_alt_outlined,
+                                        size: 14,
+                                        color: isDeepThinkActive ? c.accent : c.inkSecondary,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        'DeepThink',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: isDeepThinkActive ? FontWeight.w600 : FontWeight.w500,
+                                          color: isDeepThinkActive ? c.accent : c.inkSecondary,
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ),
-                              const SizedBox(width: 2),
-                              Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: c.inkMuted),
-                            ],
-                          ),
-                        ),
+                            ),
+                          ],
+                        ],
                       ),
                     ),
-                    const Spacer(),
+                    const SizedBox(width: 4),
                     IconButton(
                       onPressed: _picking ? null : _pickImages,
                       tooltip: 'Attach image',

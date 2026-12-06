@@ -6,107 +6,118 @@
 
 <p align="center">
   <b>Inspired by DeepSeek Harness</b><br>
-  轻量高效的 Android 移动客户端：内置本机 Linux / Node.js / DSH 运行时，也支持 SSH 与 DSHarness Remote 远程主机。
+  14.33 MB 极致轻量的 Android 移动客户端：官方 DeepSeek / DSH Desktop 风格界面、按需下载的 SHA-256 校验本机 Linux / Node.js / DSH 运行时，以及内置 SSH Tunnel 与 Direct HTTP 远程连接。
 </p>
 
 <p align="center">
-  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="Android 8+" src="https://img.shields.io/badge/Android-8%2B-0F766E?style=flat-square&logo=android&logoColor=white&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="APK 14.33 MB (-93.6%)" src="https://img.shields.io/badge/APK-14.33%20MB%20(-93.6%25)-415FF2?style=flat-square&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="Android 8+" src="https://img.shields.io/badge/Android-8%2B%20arm64-0F766E?style=flat-square&logo=android&logoColor=white&labelColor=1F2937"></a>
+  <a href="feather/android/app/src/main/AndroidManifest.xml"><img alt="6 Minimal Permissions" src="https://img.shields.io/badge/%E6%9D%83%E9%99%90-6%20%E9%A1%B9%E6%9C%80%E5%B0%8F%E9%9B%86-15803D?style=flat-square&labelColor=1F2937"></a>
   <a href="LICENSE"><img alt="许可证 AGPL-3.0" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-AGPL--3.0-0F766E?style=flat-square&labelColor=1F2937"></a>
   <a href="CREDITS.md"><img alt="上游署名 ccch1mneyyy/dsh-Go" src="https://img.shields.io/badge/Upstream-ccch1mneyyy%2Fdsh--Go-2B3245?style=flat-square&labelColor=1F2937"></a>
 </p>
 
 > [!NOTE]
-> **项目说明与上游署名**：**DSH Feather**（`mjyoke1111/dsh-Go`）是基于上游 [ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)（原作者 [ccch1mneyyy](https://github.com/ccch1mneyyy)）构建的独立 **AGPL-3.0** 衍生版本，底层运行并连接开源的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)。
-> 本项目使用独立的应用包名（`io.github.mjyoke1111.dsh_feather` / 开发版 `io.github.mjyoke1111.dsh_feather.dev`）和原创 AGPL-3.0 品牌与图标素材，可与官方 DSH Go 并存安装、数据完全隔离。详见 [CREDITS.md](CREDITS.md)、[ASSETS.md](ASSETS.md)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [CHANGELOG.fork.md](CHANGELOG.fork.md)。
+> **项目说明与上游署名（GNU AGPL-3.0）**：**DSH Feather**（`mjyoke1111/dsh-Go`）是基于上游 [ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)（原作者 [ccch1mneyyy](https://github.com/ccch1mneyyy)）构建的独立 **AGPL-3.0** 衍生项目，底层运行并连接开源的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)。
+> DSH Feather v2（`feather/`）采用从零重写的极简客户端架构、独立包名 `io.github.mjyoke1111.dsh_feather` 与 100% 原创 AGPL-3.0 视觉标识，可与官方 DSH Go 并存安装、数据完全隔离。完整致谢与变更记录见 [CREDITS.md](CREDITS.md)、[ASSETS.md](ASSETS.md)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [CHANGELOG.fork.md](CHANGELOG.fork.md)。
 
-## 为什么做 DSH Feather
+## DSH Feather v2 (`feather/`) 核心特性
 
-DSH Feather 专注于**低内存、低耗电、克制冷静的移动端体验**，在保留本机与远程 DeepSeek Harness 核心能力的同时，精简重度视觉与常驻开销：
+| 维度 | 上游基线 (`app/`) | DSH Feather v2 (`feather/`) |
+| --- | --- | --- |
+| Release APK 体积 | `222.71 MB` | **`14.33 MB`（-93.6%）** |
+| Android 权限数量 | 含无障碍 / 悬浮窗 / 语音 / 相机 / 存储等 | **仅 6 项最小权限（Play Protect 友好）** |
+| 本机 Linux / Node / DSH 运行时 | 打包进 APK | **按需下载 `runtime-arm64-v8a-r15`（HTTP Range 断点续传 + SHA-256 强校验）** |
+| 签名与升级 | 开发版临时密钥 | **持久化 Release Keystore（跨版本无缝覆盖升级）** |
+| 界面风格 | 拟物玻璃 + 桌宠 + 语音 | **官方 DeepSeek / DSH Desktop 极简平面风格** |
 
-- **低内存与省电核心**：
-  - **本机引擎智能休眠**：进入后台闲置 3 分钟或切换到远程主机 15 秒后自动停止空闲本机引擎（有进行中的对话或子代理时绝不中断），回到本机前景时透明恢复。
-  - **按轮次持有 WakeLock**：本机与远程前台服务仅在安装、启动或对话运行期间持有 CPU `PARTIAL_WAKE_LOCK`，空闲时立即释放。
-  - **更低 GPU 与内存占用**：默认关闭重度高斯模糊与流动动效，限制图片解码缓存上限（`24 MiB / 40 张`）并在后台或内存吃紧时主动回收，收紧本机 Node.js V8 堆内存与 libuv 线程池上限，并对流式输出做自适应合并刷新。
-  - **零等待冷启动**：跳过 4.3 秒开屏动画，主界面就绪后立即进入对话。
-- **完整的本机与远程 DSH 能力**：
-  - **本机运行**：在 App 内安装 Ubuntu、Node.js 与 DSH 运行环境，无需 Root 或另装 Termux。
-  - **远程连接**：通过 SSH 或李国宝老师开发的 [DSHarness Remote](https://github.com/liguobao/ds-harness-remote)（MIT）连接电脑或服务器上的 DSH。
-  - **对话、工具与工作区**：模型切换、插话与排队、推理/工具步骤折叠、文件与图片附件、语音输入、原生插件界面以及本机网页模式切换。
-  - **手机操控**：按需授权后，让本机引擎读取屏幕、点击与输入，保留三档确认与敏感操作保护，随时可暂停或停止。
-  - **自适应布局与双语**：支持竖屏手机、横屏与平板，内置中文与英文界面、多套主题配色及分享卡/端到端加密回放链接。
-
-功能随主机和连接方式不同；详见[本机引擎与远程主机](docs/guide/zh/03-engine-hosts.md)与[使用指南](docs/guide/README.md)。
+- **14.33 MB 极简安装包与按需本机运行时**：
+  - APK 仅内置 5 个总计约 `0.25 MB` 的 PRoot / Tawcroot 辅助二进制，不再捆绑 148 MB rootfs 与重度语音/OCR/桌宠依赖。
+  - 需要本机运行 Agent 时，一键按需拉取固定版本 **`runtime-arm64-v8a-r15`**（Ubuntu 24.04 + Node.js 24.22.1 + DSH CLI），支持 **HTTP `Range` 断点续传**与 **manifest + rootfs 双重 SHA-256 校验**；若只连接远程服务器，则无需下载任何本机运行时。
+- **Play Protect 友好的 6 项最小权限审计**：
+  - 彻底移除无障碍服务（Accessibility）、悬浮窗（Overlay）、手机操控、相机、麦克风、位置及媒体/存储读取权限，并通过 `tools:node="remove"` 阻止第三方插件隐式合并敏感权限。
+  - 最终清单严格仅包含 6 项必要权限：`INTERNET`、`ACCESS_NETWORK_STATE`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_SPECIAL_USE`、`POST_NOTIFICATIONS`、`WAKE_LOCK`。
+- **官方 DeepSeek / DSH Desktop 风格日常体验**：
+  - **克制冷静的平面视觉**：哑光纯纸浅色（`#FFFFFF` / `#F7F8FA`）与深炭黑（`#13151A` / `#1A1D24`）双主题、1px 锐利分隔线、零模糊/阴影、零开屏等待，启动直入对话画布。
+  - **高频效率工具**：输入框旁一键 **`DeepThink`** 深度思考切换胶囊、顶部实时可折叠 **`Tasks`** 任务清单条、悬浮回底 `↓` 按钮、顶部快捷菜单（`/compact` 压缩上下文、整段对话导出为 Markdown、最近一轮 Token 统计）、用户消息长按复制与发送失败一键重试。
+  - **完整 Agent 工作流**：支持模型与推理强度切换、流式思考折叠块、工具调用卡片、敏感命令审批与交互式提问、图片与文件附件上传以及历史消息分页加载。
+- **SSH Tunnel 与 Direct HTTP 远程主机**：
+  - 内置纯 Dart `dartssh2` SSH 端口转发（支持密码与 PEM 私钥导入）及 Direct HTTP/WS 直连。
+  - 主机编辑弹窗内置实时 **Test Connection** 连通性测试，保存前即可验证延迟与 Token 鉴权。
+- **低内存、省电与自维护**：
+  - 本机引擎支持后台闲置 3 分钟 / 切换远程主机 15 秒自动休眠，按轮次持有 `PARTIAL_WAKE_LOCK`，按设备内存自适应收紧 Node.js V8 堆上限（`256 / 384 / 512 MiB`）。
+  - 设置页内置 **Check for Updates**，可直接查询 GitHub Releases 新版本并下载对应 `arm64` APK；依托持久化 Release Keystore 实现无痛覆盖升级。
 
 ## 下载与安装
 
-系统要求：**Android 8.0（API 26）及以上**（64 位 `arm64-v8a` 手机为主，模拟器支持 `x86_64`；不提供 32 位 ARM 构建）。
+系统要求：**Android 8.0（API 26）及以上**，64 位 **`arm64-v8a`** 设备。
 
-1. 前往 [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases) 下载最新 `arm64` APK（例如 `dsh-feather-dev-<version>-arm64.apk`）及对应的 `SHA256SUMS.txt` 校验文件。
-2. 包名说明：
-   - 正式包：`io.github.mjyoke1111.dsh_feather`（应用名 `DSH Feather`）
-   - 开发测试包：`io.github.mjyoke1111.dsh_feather.dev`（应用名 `DSH Feather Dev`，青绿色图标，可与正式版及官方 DSH Go 并存安装）
-3. 首次启动可选择在手机上准备内置运行环境（预留约 1 GB 空间），或直接连接远程主机（无需安装本机环境）。
-4. 为所选主机配置模型提供方与凭据后即可开始对话。
+1. 前往 [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases) 下载最新 `v2.x.x-feather.*` 版本的 `arm64` APK（约 `14.33 MB`）及 `SHA256SUMS.txt` 校验文件。
+2. 应用包名为 `io.github.mjyoke1111.dsh_feather`（应用名 `DSH Feather`），使用持久化 Release 密钥签名，可直接覆盖升级并可与官方 DSH Go 共存。
+3. 打开应用即可：
+   - **远程模式**：点击顶部主机栏或「Connect Remote / SSH Host」，填写 Direct HTTP / Launch URL 或 SSH Tunnel 参数，点击 **Test Connection** 验证通过后保存即可对话；
+   - **本机模式**：点击「Install Local Engine (~148 MB)」按需下载并校验 `runtime-arm64-v8a-r15` 运行时，随后在 Settings 配置 DeepSeek API Key 或自定义 OpenAI/Anthropic 兼容 Provider。
 
-> 提示：本地引擎默认使用 PRoot 兼容启动，当前 Android 构建面向 APK 侧载而非 Google Play。不同签名的安装包不能直接覆盖安装，升级前请确认签名一致并备份重要数据。
+> 提示：DSH Feather 面向 GitHub Releases 直接侧载分发。本机运行时默认通过兼容的 PRoot / Tawcroot 在 App 私有目录运行，无需 Root 或 Termux。
 
 ## 数据、权限与免责声明
 
-DSH Feather 是社区维护的非官方项目，**与 DeepSeek 官方无任何关联，也不代表 DeepSeek**。使用前请了解：
+DSH Feather 是社区维护的非官方项目，**与 DeepSeek 官方无任何关联，也不代表 DeepSeek**。
 
-- **模型与第三方服务**：运行在手机上的是 DSH 引擎，模型请求仍发往你配置的模型提供方，按你的账户条款计费并需要联网。
-- **工具与手机操控风险**：本机或远程主机上的命令执行、文件修改及手机操控会产生真实影响，请保留默认确认与敏感保护，谨慎授权，切勿让 AI 无人值守执行不可逆或高风险操作（详见[手机操控指南](docs/guide/zh/04-phone-control.md)）。
-- **无担保声明**：在适用法律允许的范围内，本软件按“现状”提供，详见 [LICENSE](LICENSE) 第 15–17 条。
+- **第三方模型与计费**：模型请求发往你在设置中配置的 API 提供方（DeepSeek 或自定义 Provider），遵循对应服务条款并由你的账户计费。
+- **Agent 工具执行风险**：本机或远程主机上的命令执行与文件修改具有真实影响，请保留默认审批提示并谨慎授权高风险命令。
+- **无担保声明**：在适用法律允许范围内，本软件按“现状”提供，详见 [LICENSE](LICENSE) 第 15–17 条。
 
-## 从源码构建
+## 从源码构建 (`feather/`)
 
-以下流程面向 **Linux x86_64**（JDK 17、Flutter 3.47.7、Dart `^3.13.5` 与 Android SDK/NDK）：
+以下流程面向 **Linux x86_64**（JDK 17、Flutter 3.47+、Dart `^3.13.0` 与 Android SDK/NDK）：
 
 ```bash
 git clone https://github.com/mjyoke1111/dsh-Go.git
 cd dsh-Go
 
+# 1. 可选：初始化仓库固定版本的 Flutter / JDK / Android 工具链
 bash tooling/setup-toolchain.sh
 source tooling/env.sh
-flutter --version
-java -version
 
+# 2. 构建本机 PRoot / Tawcroot 辅助二进制（约 0.25 MB，放至 runtime/out*/jniLibs）
 bash runtime/build-runtime.sh arm64-v8a
-# 构建 DSH Feather 正式包（不含专有 Live2D 伙伴包）
-DSH_BETA_TOKEN_FILE= bash tooling/build-apk.sh --no-companion -f arm64 --keep-daemon
 
-# 构建可并存安装的 DSH Feather Dev 开发包
-DSH_BETA_TOKEN_FILE= bash tooling/build-apk.sh --dev --no-companion --no-star -f arm64 --keep-daemon
+# 3. 获取依赖、静态分析、单元测试与构建 14 MB Release APK
+cd feather
+flutter pub get
+flutter analyze
+flutter test
+flutter build apk --release
 ```
 
-产物位于 `app/build/app/outputs/flutter-apk/`（`--dev` 构建会额外输出 `dsh-feather-dev-<version>-arm64.apk`）。若需仅预览构建命令而不编译，可运行：
+产物位于 `feather/build/app/outputs/flutter-apk/app-release.apk`。
 
-```bash
-DSH_BETA_TOKEN_FILE= bash tooling/build-apk.sh --dev --dry-run -f arm64
-```
-
-未配置 `app/android/key.properties` 时，本地 release 构建默认使用 debug 签名；请勿将签名密钥提交到仓库。
+- 如需使用自己的正式签名，请在 `feather/android/key.properties` 中配置 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`（切勿提交到 Git）；未配置时本地 release 构建会自动回退为 debug 签名。
+- CI 构建同样支持在仓库 Secrets 中配置持久化 Release Keystore，确保正式发布包之间的平滑覆盖升级。
 
 ## 仓库目录
 
 | 路径 | 内容 |
 | --- | --- |
-| `app/` | Flutter 界面、Android Kotlin 原生实现与开发中的 iOS 工程 |
-| `packages/dsh_client/` | DSH Web API 的 Dart 客户端 |
-| `packages/dsh_remote/` | DSH Remote 的 Dart 客户端 |
-| `runtime/` | Android Linux 运行时构建脚本、引擎补丁与 App 桥接 |
+| `feather/` | **DSH Feather v2 主工程**：极简 Flutter 客户端、6 权限 Android 工程与按需运行时插件 |
+| `packages/dsh_client/` | DeepSeek Harness `dsh web` API 的 Dart 客户端与事件归约器 |
+| `packages/dartssh2/` | 内置 SSH 客户端与本地端口转发实现 |
+| `runtime/` | Android Linux 运行时构建脚本（`runtime-arm64-v8a-r15`）、PRoot/Tawcroot 与引擎补丁 |
+| `app/` | 继承自上游的传统完整版 Flutter 工程（作为 v1 参考保留） |
+| `packages/dsh_remote/` | DSHarness Remote 的 Dart 客户端 |
 | `sdk/plugin-kit/` | 原生插件作者工具包（MIT） |
 | `examples/plugins/` | 插件示例（MIT） |
 | `docs/guide/`、`docs/plugins/` | 用户指南与插件开发文档 |
-| `tooling/` | 工具链、Android APK 构建与验证脚本 |
+| `tooling/` | 工具链安装、APK 构建与产物验证脚本 |
 
 ## 许可证与致谢
 
-本项目源码遵循 **[GNU AGPL-3.0](LICENSE)**；`sdk/` 与 `examples/` 保持 **MIT**。所有非 AGPL 的上游品牌与吉祥物美术素材均已移除并替换为原创 AGPL-3.0 的 DSH Feather 素材，详见 [ASSETS.md](ASSETS.md)。
+本项目源码遵循 **[GNU AGPL-3.0](LICENSE)**；`sdk/` 与 `examples/` 保持 **MIT**。所有非 AGPL 的上游品牌与吉祥物美术素材均已移除并替换为原创 AGPL-3.0 的 DSH Feather 矢量图标与品牌素材，详见 [ASSETS.md](ASSETS.md)。
 
-- **[ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)**（原作者 [ccch1mneyyy](https://github.com/ccch1mneyyy)）：DSH Feather 的上游代码库（AGPL-3.0）。
-- **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)**：DSH Feather 运行和连接的开源 Agent 引擎（Inspired by DeepSeek Harness）。
-- **[ds-harness-remote](https://github.com/liguobao/ds-harness-remote)**（MIT）：远程主机连接协议与实现致谢。
-- 完整的上游署名与第三方组件许可清单见 [CREDITS.md](CREDITS.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **[ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)**（原作者 [ccch1mneyyy](https://github.com/ccch1mneyyy)）：DSH Feather 的上游代码库与运行时架构基础（GNU AGPL-3.0）。
+- **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)**：DSH Feather 运行和连接的开源 Agent 引擎（*Inspired by DeepSeek Harness*）。
+- **[ds-harness-remote](https://github.com/liguobao/ds-harness-remote)**（MIT）：远程主机连接协议与参考实现致谢。
+- 完整的上游署名、第三方组件许可清单与 Fork 变更日志见 [CREDITS.md](CREDITS.md)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [CHANGELOG.fork.md](CHANGELOG.fork.md)。
 
 <p align="center"><sub>DSH Feather 是社区开发的非官方客户端，灵感源自 DeepSeek Harness，与 DeepSeek 没有关联，也不代表 DeepSeek。DeepSeek 名称与标识归其所有者所有。</sub></p>

@@ -2,6 +2,42 @@
 
 This file records modifications made in the `mjyoke1111/dsh-Go` development fork relative to upstream [`ccch1mneyyy/dsh-Go`](https://github.com/ccch1mneyyy/dsh-Go).
 
+## v2.1.0 — DSH Feather Daily-Driver Polish, Resumable Runtime & Diagnostics
+
+### Added
+- **One-Tap `DeepThink` Toggle Pill** (`feather/lib/ui/chat/composer_bar.dart`, `feather/lib/state/chat_state.dart`):
+  - Added a reactive, zero-overflow `DeepThink` toggle pill beside the model selector whenever the active model supports reasoning efforts, with double-tap protection.
+- **Daily-Driver Chat Polish** (`feather/lib/ui/chat/chat_page.dart`, `feather/lib/state/chat_state.dart`):
+  - Live collapsible `Tasks · <done>/<total>` checklist strip driven by session `todos` (zero chrome when empty).
+  - Floating scroll-to-bottom `↓` button when scrolled more than `220 px` above the latest message.
+  - Compact top-bar overflow menu with `/compact` context compaction, **Copy chat as Markdown** (`formatTranscriptMarkdown`), last-turn token usage summary (`TokenUsage`), and quick Settings entry.
+  - Long-press copy on user bubbles and one-tap **Retry** in the error banner for failed prompts (`lastFailedPrompt`).
+- **Live Host Connection Tester** (`feather/lib/state/host_tester.dart`, `feather/lib/ui/settings/host_editor_dialog.dart`):
+  - Added an inline **Test Connection** action beside **Save** in the host editor sheet to verify Direct HTTP/WS and SSH Tunnel reachability, latency, and token auth with inline green/red diagnostics before saving.
+- **In-App Update Checker** (`feather/lib/state/update_checker.dart`, `feather/lib/ui/settings/settings_page.dart`):
+  - Added **Check for Updates** in Settings → About querying GitHub Releases (`v2.x.x-feather.*`), comparing semver against `kFeatherAppVersion` (`2.1.0`), and offering direct `arm64` APK download links.
+- **Resumable Runtime Downloads & Hardening** (`feather/android/`):
+  - Added HTTP `Range` resumable download support for the on-demand `runtime-arm64-v8a-r15` rootfs archive with SHA-256 verification and safer error recovery.
+- **Expanded Unit & Widget Tests** (`feather/test/v21_features_test.dart`, `feather/test/chat_and_ui_test.dart`):
+  - Added tests for `compareSemver`, `parseLatestFeatherRelease`, `formatTranscriptMarkdown`, and `_EmptyChatCanvas` installed-error recovery (`Start Local Engine` + `View Logs`).
+
+### Fixed
+- **Installed-Error Recovery in Empty Chat Canvas** (`feather/lib/ui/chat/chat_page.dart`):
+  - When local runtime files are already installed (`runtime.phase.isInstalled || runtime.runtimeVersion != null`) and startup fails with `RuntimePhase.error`, `_EmptyChatCanvas` now displays **Start Local Engine**, the error message, and **View Logs** instead of prompting to re-download the ~148 MB runtime.
+- **Repository Documentation** (`README.md`, `README.en.md`, `CHANGELOG.fork.md`):
+  - Updated Chinese and English READMEs to reflect DSH Feather v2 (`feather/`), its `14.33 MB` APK footprint, 6-permission audit, persistent release keystore, build instructions, and prominent AGPL-3.0 upstream attribution.
+
+## v2.0.0 — DSH Feather Clean-Slate Rewrite (`feather/`)
+
+### Added
+- **Clean-Slate Lightweight Flutter App (`feather/`)**:
+  - Rebuilt the mobile client from scratch around `packages/dsh_client` and `packages/dartssh2`, cutting the signed release APK from `222.71 MB` down to **`14.33 MB` (`-93.6%`)**.
+  - **On-Demand Local Runtime**: Downloads the pinned `runtime-arm64-v8a-r15` (`Ubuntu 24.04` + `Node.js 24.22.1` + `DSH 0.2.2-rc.1`) archive on demand with SHA-256 manifest and rootfs verification, bundling only 5 tiny native helper binaries (`~0.25 MB` total).
+  - **Play-Protect-Clean 6-Permission Audit**: Stripped accessibility, overlay, phone-control, speech/ONNX, ML Kit OCR, WebRTC, and media/storage permissions via explicit manifest `tools:node="remove"` guards, keeping strictly 6 permissions (`INTERNET`, `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS`, `WAKE_LOCK`).
+  - **Persistent Release Keystore**: Signed release builds with a persistent keystore (`io.github.mjyoke1111.dsh_feather`) for seamless in-place upgrades and clean coexistence alongside upstream DSH Go.
+  - **Official DeepSeek / DSH Desktop UI**: Calm matte paper light and charcoal dark themes (`FeatherTheme`), 1px hairlines, instant launch into `ChatPage`, collapsible `ThinkingBlock`, monospace `ToolCard`, approval & question banners, `SessionsDrawer`, Direct HTTP & SSH Tunnel host management, and unified `SettingsPage`.
+  - **Efficiency Core**: Auto-hibernation after 3 min background / 15 s remote switch, turn-scoped `PARTIAL_WAKE_LOCK`, adaptive V8 heap caps (`256 / 384 / 512 MiB`), and streaming burst coalescing.
+
 ## Unreleased — DSH Feather Milestones 2 & 3: Desktop-Style Minimal UI, Native Shrink & Rebrand
 
 ### Added

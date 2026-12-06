@@ -11,6 +11,7 @@ import '../../runtime/engine_hibernate.dart';
 import '../../runtime/runtime_controller.dart';
 import '../../state/hosts_state.dart';
 import '../../state/settings_state.dart';
+import '../../state/update_checker.dart';
 import '../../theme/feather_theme.dart';
 import '../widgets/feather_mark.dart';
 import 'host_editor_dialog.dart';
@@ -28,6 +29,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   final TextEditingController _deepseekKeyController = TextEditingController();
   bool _obscureKey = true;
   bool _savingKey = false;
+  bool _checkingUpdates = false;
+  FeatherUpdateInfo? _updateInfo;
+  String? _updateError;
 
   @override
   void initState() {
@@ -231,6 +235,27 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final uri = Uri.tryParse(url);
     if (uri == null) return;
     await launchUrl(uri, mode: LaunchMode.externalApplication);
+  }
+
+  Future<void> _checkForUpdates() async {
+    if (_checkingUpdates) return;
+    setState(() {
+      _checkingUpdates = true;
+      _updateError = null;
+    });
+    try {
+      final info = await checkForFeatherUpdates();
+      if (!mounted) return;
+      setState(() => _updateInfo = info);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _updateInfo = null;
+        _updateError = 'Update check failed: $e';
+      });
+    } finally {
+      if (mounted) setState(() => _checkingUpdates = false);
+    }
   }
 
   @override
@@ -564,7 +589,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text('DSH Feather v2.0.0', style: Theme.of(context).textTheme.titleSmall),
+                            Text('DSH Feather v$kFeatherAppVersion', style: Theme.of(context).textTheme.titleSmall),
                             const SizedBox(height: 2),
                             Text(
                               'Inspired by DeepSeek Harness',
@@ -577,6 +602,77 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     ],
                   ),
                 ),
+                Divider(color: c.border, height: 1),
+                InkWell(
+                  onTap: _checkingUpdates ? null : _checkForUpdates,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Check for Updates',
+                                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: c.ink),
+                              ),
+                              if (_checkingUpdates) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  'Checking GitHub Releases...',
+                                  style: TextStyle(fontSize: 12, color: c.inkMuted),
+                                ),
+                              ] else if (_updateError != null) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  _updateError!,
+                                  style: TextStyle(fontSize: 12, color: c.danger),
+                                ),
+                              ] else if (_updateInfo != null && !_updateInfo!.updateAvailable) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  "You're on the latest version (v$kFeatherAppVersion)",
+                                  style: TextStyle(fontSize: 12, color: c.success),
+                                ),
+                              ] else if (_updateInfo != null && _updateInfo!.updateAvailable) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  'Update available: ${_updateInfo!.latestTag}',
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w500,
+                                    color: c.accent,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        if (_checkingUpdates)
+                          SizedBox.square(
+                            dimension: 16,
+                            child: CircularProgressIndicator(strokeWidth: 1.8, color: c.accent),
+                          )
+                        else
+                          Icon(Icons.system_update_outlined, size: 18, color: c.inkMuted),
+                      ],
+                    ),
+                  ),
+                ),
+                if (_updateInfo != null && _updateInfo!.updateAvailable)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: FilledButton(
+                        onPressed: () => unawaited(
+                          _openUrl(_updateInfo!.apkDownloadUrl ?? _updateInfo!.releaseUrl),
+                        ),
+                        child: const Text('Download APK'),
+                      ),
+                    ),
+                  ),
                 Divider(color: c.border, height: 1),
                 _LinkRow(
                   title: 'DSH Feather Repository',
