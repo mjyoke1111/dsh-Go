@@ -285,9 +285,7 @@ class ChatController extends Notifier<ChatViewState> {
     }
 
     if (event is TitleChangedEvent && event.title.isNotEmpty) {
-      if (ref.read(sessionsProvider.exist)) {
-        ref.read(sessionsProvider.notifier).updateLocalTitle(sessionId, event.title);
-      }
+      ref.read(sessionsProvider.notifier).updateLocalTitle(sessionId, event.title);
     }
 
     ModelSelection? modelUpdate;

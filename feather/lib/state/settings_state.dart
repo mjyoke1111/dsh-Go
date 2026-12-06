@@ -319,9 +319,7 @@ class SettingsController extends Notifier<FeatherSettingsState> {
   }
 
   void _refreshChatModelsIfActive() {
-    if (ref.read(chatProvider.exist)) {
-      unawaited(ref.read(chatProvider.notifier).refreshModels().catchError((Object _) {}));
-    }
+    unawaited(ref.read(chatProvider.notifier).refreshModels().catchError((Object _) {}));
   }
 
   static ThemeMode _parseThemeMode(String? raw) {
