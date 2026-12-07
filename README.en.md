@@ -19,8 +19,8 @@
 <p align="center">
   <a href="https://mjyoke1111.github.io/dsh-Go/"><img alt="Website" src="https://img.shields.io/badge/Website-mjyoke1111.github.io%2Fdsh--Go-415FF2?style=flat-square&labelColor=1F2937"></a>
   <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/mjyoke1111/dsh-Go?style=flat-square&color=415FF2&labelColor=1F2937&label=Release"></a>
-  <a href="https://github.com/mjyoke1111/dsh-Go/actions/workflows/feather-ci.yml"><img alt="Feather CI" src="https://img.shields.io/github/actions/workflow/status/mjyoke1111/dsh-Go/feather-ci.yml?style=flat-square&labelColor=1F2937&label=CI"></a>
-  <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="APK 12.10 MB" src="https://img.shields.io/badge/APK-12.10%20MB%20(-94.6%25)-2563EB?style=flat-square&labelColor=1F2937"></a>
+  <a href="#verification-matrix"><img alt="1,672 Tests Passing" src="https://img.shields.io/badge/Tests-1%2C672%20passing-15803D?style=flat-square&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="APK 12.10 MB (-94.6%)" src="https://img.shields.io/badge/APK-12.10%20MB%20(--94.6%25)-2563EB?style=flat-square&labelColor=1F2937"></a>
   <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="Multi-Platform" src="https://img.shields.io/badge/Platform-Android%20%7C%20Linux%20%7C%20macOS%20%7C%20Win%20%7C%20iOS-0F766E?style=flat-square&labelColor=1F2937"></a>
   <a href="feather/android/app/src/main/AndroidManifest.xml"><img alt="6 Minimal Permissions" src="https://img.shields.io/badge/Permissions-6%20Minimal-15803D?style=flat-square&labelColor=1F2937"></a>
   <a href="LICENSE"><img alt="License AGPL-3.0" src="https://img.shields.io/badge/License-AGPL--3.0-0F766E?style=flat-square&labelColor=1F2937"></a>
@@ -182,11 +182,11 @@ python3 -I runtime/tawcroot/build.py
 # 3. Build Android APK (contract checks, tests, asset pruning, Zopfli & strict 6-permission/size audit)
 bash tooling/build-feather.sh --strict --out dist/
 
-# 4. Build native desktop release bundles (run on target desktop OS)
-cd feather
-flutter build linux --release --obfuscate --split-debug-info=build/symbols/linux
-# flutter build macos --release --obfuscate --split-debug-info=build/symbols/macos
-# flutter build windows --release --obfuscate --split-debug-info=build/symbols/windows
+# 4. Build & package native desktop release bundles (run on target desktop OS)
+(cd feather && flutter build linux --release --obfuscate --split-debug-info=build/symbols/linux)
+bash tooling/package-linux.sh --out dist/
+# (cd feather && flutter build macos --release --obfuscate --split-debug-info=build/symbols/macos)
+# (cd feather && flutter build windows --release --obfuscate --split-debug-info=build/symbols/windows)
 ```
 
 Android artifacts are written to `dist/dsh-feather-v<version>-android-arm64.apk` and `dist/SHA256SUMS.txt`. See [feather/README.md](feather/README.md) for architecture and performance engineering notes.
@@ -247,6 +247,6 @@ Source code is licensed under **[GNU AGPL-3.0](LICENSE)**; `sdk/` and `examples/
 - **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)**: The open-source agent engine DSH Feather runs and connects to (*Inspired by DeepSeek Harness*).
 - **[ds-harness-remote](https://github.com/liguobao/ds-harness-remote)** (MIT): Remote host connection protocol and reference implementation.
 - **[facebook/zstd](https://github.com/facebook/zstd)** (BSD-3-Clause): Decoder-only Zstandard engine compiled into `libfeather_extract.so`.
-- See [CREDITS.md](CREDITS.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [SECURITY.en.md](SECURITY.en.md), [CONTRIBUTING.en.md](CONTRIBUTING.en.md), and [CHANGELOG.fork.md](CHANGELOG.fork.md).
+- See [CREDITS.md](CREDITS.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [SECURITY.en.md](SECURITY.en.md), [CONTRIBUTING.en.md](CONTRIBUTING.en.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [CHANGELOG.fork.md](CHANGELOG.fork.md).
 
 <p align="center"><sub>DSH Feather is an unofficial community client inspired by DeepSeek Harness. Not affiliated with or endorsed by DeepSeek. DeepSeek names and marks belong to their respective owners.</sub></p>

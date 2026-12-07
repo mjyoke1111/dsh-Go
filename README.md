@@ -19,8 +19,8 @@
 <p align="center">
   <a href="https://mjyoke1111.github.io/dsh-Go/"><img alt="Website" src="https://img.shields.io/badge/Website-mjyoke1111.github.io%2Fdsh--Go-415FF2?style=flat-square&labelColor=1F2937"></a>
   <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/mjyoke1111/dsh-Go?style=flat-square&color=415FF2&labelColor=1F2937&label=Release"></a>
-  <a href="https://github.com/mjyoke1111/dsh-Go/actions/workflows/feather-ci.yml"><img alt="Feather CI" src="https://img.shields.io/github/actions/workflow/status/mjyoke1111/dsh-Go/feather-ci.yml?style=flat-square&labelColor=1F2937&label=CI"></a>
-  <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="APK 12.10 MB" src="https://img.shields.io/badge/APK-12.10%20MB%20(-94.6%25)-2563EB?style=flat-square&labelColor=1F2937"></a>
+  <a href="#自动化验证矩阵"><img alt="1,672 Tests Passing" src="https://img.shields.io/badge/%E6%B5%8B%E8%AF%95-1%2C672%20%E9%80%9A%E8%BF%87-15803D?style=flat-square&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="APK 12.10 MB (-94.6%)" src="https://img.shields.io/badge/APK-12.10%20MB%20(--94.6%25)-2563EB?style=flat-square&labelColor=1F2937"></a>
   <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="Multi-Platform" src="https://img.shields.io/badge/Platform-Android%20%7C%20Linux%20%7C%20macOS%20%7C%20Win%20%7C%20iOS-0F766E?style=flat-square&labelColor=1F2937"></a>
   <a href="feather/android/app/src/main/AndroidManifest.xml"><img alt="6 Minimal Permissions" src="https://img.shields.io/badge/%E6%9D%83%E9%99%90-6%20%E9%A1%B9%E6%9C%80%E5%B0%8F%E9%9B%86-15803D?style=flat-square&labelColor=1F2937"></a>
   <a href="LICENSE"><img alt="AGPL-3.0" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-AGPL--3.0-0F766E?style=flat-square&labelColor=1F2937"></a>
@@ -182,11 +182,11 @@ python3 -I runtime/tawcroot/build.py
 # 3. 构建 Android 签名 APK（含契约校验、单测、字体裁剪、Zopfli 重压缩与严格 6 权限/体积门禁）
 bash tooling/build-feather.sh --strict --out dist/
 
-# 4. 构建桌面端原生发布包（Linux / macOS / Windows 对应宿主机执行）
-cd feather
-flutter build linux --release --obfuscate --split-debug-info=build/symbols/linux
-# flutter build macos --release --obfuscate --split-debug-info=build/symbols/macos
-# flutter build windows --release --obfuscate --split-debug-info=build/symbols/windows
+# 4. 构建并打包桌面端原生发布包（Linux / macOS / Windows 对应宿主机执行）
+(cd feather && flutter build linux --release --obfuscate --split-debug-info=build/symbols/linux)
+bash tooling/package-linux.sh --out dist/
+# (cd feather && flutter build macos --release --obfuscate --split-debug-info=build/symbols/macos)
+# (cd feather && flutter build windows --release --obfuscate --split-debug-info=build/symbols/windows)
 ```
 
 Android 构建产物输出至 `dist/dsh-feather-v<version>-android-arm64.apk` 与 `dist/SHA256SUMS.txt`。更多架构与性能工程说明见 [feather/README.md](feather/README.md)。
@@ -247,6 +247,6 @@ DSH Feather 是社区维护的非官方项目，**与 DeepSeek 官方无任何�
 - **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)**：DSH Feather 运行与连接的开源 Agent 引擎（*Inspired by DeepSeek Harness*）。
 - **[ds-harness-remote](https://github.com/liguobao/ds-harness-remote)**（MIT）：远程主机连接协议与参考实现。
 - **[facebook/zstd](https://github.com/facebook/zstd)**（BSD-3-Clause）：`libfeather_extract.so` 所使用的纯解码器 Zstandard 实现。
-- 完整署名、第三方组件清单、安全政策、贡献指南与变更日志见 [CREDITS.md](CREDITS.md)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)、[SECURITY.md](SECURITY.md)、[CONTRIBUTING.md](CONTRIBUTING.md) 与 [CHANGELOG.fork.md](CHANGELOG.fork.md)。
+- 完整署名、第三方组件清单、安全政策、贡献指南、行为准则与变更日志见 [CREDITS.md](CREDITS.md)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)、[SECURITY.md](SECURITY.md)、[CONTRIBUTING.md](CONTRIBUTING.md)、[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) 与 [CHANGELOG.fork.md](CHANGELOG.fork.md)。
 
 <p align="center"><sub>DSH Feather is an unofficial community client inspired by DeepSeek Harness. Not affiliated with or endorsed by DeepSeek. DeepSeek names and marks belong to their respective owners.</sub></p>

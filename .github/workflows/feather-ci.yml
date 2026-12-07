@@ -148,8 +148,6 @@ jobs:
         run: |
           set -euo pipefail
           flutter pub get
-          # TODO: enable strict format gate (`dart format --output=none --set-exit-if-changed lib`)
-          # once all v3.0.0 Dart tracks finish formatting.
           flutter analyze
           flutter test --reporter expanded
 
