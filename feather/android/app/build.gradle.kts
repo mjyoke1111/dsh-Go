@@ -93,10 +93,12 @@ android {
             excludes += listOf(
                 "META-INF/*.kotlin_module",
                 "META-INF/*.version",
+                "META-INF/*.properties",
                 "META-INF/{AL2.0,LGPL2.1}",
                 "META-INF/proguard/**",
                 "DebugProbesKt.bin",
                 "kotlin/**",
+                "kotlin-tooling-metadata.json",
             )
         }
     }

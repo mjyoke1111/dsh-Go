@@ -274,6 +274,22 @@ class _PreservedEncryptedSecrets {
       token == null && remoteToken == null && sshPassword == null && sshPrivateKey == null;
 }
 
+class _HydratedHostResult {
+  const _HydratedHostResult({
+    required this.profile,
+    required this.needsMigration,
+    this.preserved,
+    this.cachedCiphertexts = const {},
+  });
+
+  final HostProfile profile;
+  final bool needsMigration;
+  final _PreservedEncryptedSecrets? preserved;
+  final Map<(String, String), ({String plaintext, String ciphertext})> cachedCiphertexts;
+}
+
+typedef _CiphertextCache = Map<(String, String), ({String plaintext, String ciphertext})>;
+
 /// Persists saved remote hosts and active host selection via [SharedPreferences],
 /// encrypting secret credential fields transparently via [FeatherSecureStorage].
 class HostsController extends Notifier<HostsState> {
@@ -298,12 +314,21 @@ class HostsController extends Notifier<HostsState> {
   /// [FeatherSecureStorage.encryptedPrefix].
   final Map<String, Set<String>> _unhydratedSecretFields = {};
 
+  /// In-memory ciphertext cache keyed by `(hostId, fieldName)` storing the
+  /// exact `(plaintext, ciphertext)` pair already encrypted by Keystore.
+  ///
+  /// Only genuine `enc:v1:...` ciphertexts are cached (never plaintext fallback
+  /// strings when native Keystore is unavailable), allowing `saveHost()` and
+  /// `removeHost()` to skip redundant Keystore IPCs for unmodified sibling hosts.
+  final _CiphertextCache _ciphertextCache = {};
+
   @override
   HostsState build() {
     final prefs = ref.watch(sharedPreferencesProvider);
     final gen = ++_generation;
     _preservedEncryptedSecrets.clear();
     _unhydratedSecretFields.clear();
+    _ciphertextCache.clear();
     final remotes = _decodeHosts(prefs.getString(_hostsPrefsKey));
     for (final host in remotes) {
       final encryptedFields = _encryptedFieldNames(host);
@@ -321,10 +346,11 @@ class HostsController extends Notifier<HostsState> {
     ref.onDispose(() {
       _generation++;
       _persistGen++;
+      _ciphertextCache.clear();
     });
 
     if (hasEncrypted) {
-      unawaited(_hydrateAndMigrateSecrets(remotes, gen));
+      unawaited(_hydrateAndMigrateSecrets(remotes, gen, preferredHostId: activeId));
       return HostsState(hosts: hosts, activeHostId: activeId, secretsHydrated: false);
     }
 
@@ -358,6 +384,7 @@ class HostsController extends Notifier<HostsState> {
     late List<HostProfile> encryptedRemotes;
     late Map<String, _PreservedEncryptedSecrets> nextPreservedById;
     late Map<String, Set<String>> nextUnhydratedById;
+    late _CiphertextCache nextCiphertextCache;
 
     while (true) {
       final startGen = _generation;
@@ -404,17 +431,28 @@ class HostsController extends Notifier<HostsState> {
         }
       }
 
-      // Pre-encrypt ALL remote hosts BEFORE mutating state or SharedPreferences
-      // so a Keystore PlatformException for any host fails closed without
-      // clobbering state or persisting plaintext credentials.
-      encryptedRemotes = await _encryptRemotes(
-        remotes,
-        storage,
-        preservedById: nextPreservedById,
-        unhydratedById: nextUnhydratedById,
-      );
+      // Pre-encrypt changed/new host secrets (reusing cached ciphertexts for
+      // unmodified sibling secrets) BEFORE mutating state or SharedPreferences
+      // so a Keystore PlatformException fails closed without clobbering state
+      // or persisting plaintext credentials.
+      final cacheSnapshot = _CiphertextCache.of(_ciphertextCache);
+      final updatedCache = _CiphertextCache();
+      try {
+        encryptedRemotes = await _encryptRemotes(
+          remotes,
+          storage,
+          preservedById: nextPreservedById,
+          unhydratedById: nextUnhydratedById,
+          ciphertextCache: cacheSnapshot,
+          outCiphertextCache: updatedCache,
+        );
+      } on Object {
+        _invalidateCiphertextCacheForHost(sanitized.id);
+        rethrow;
+      }
       if (!ref.mounted) return;
       if (startGen == _generation && identical(state.hosts, startHosts)) {
+        nextCiphertextCache = updatedCache;
         break;
       }
     }
@@ -428,6 +466,9 @@ class HostsController extends Notifier<HostsState> {
     _unhydratedSecretFields
       ..clear()
       ..addAll(nextUnhydratedById);
+    _ciphertextCache
+      ..clear()
+      ..addAll(nextCiphertextCache);
     final stillNeedsHydration = _unhydratedSecretFields.isNotEmpty;
     state = HostsState(
       hosts: List<HostProfile>.unmodifiable([HostProfile.local, ...remotes]),
@@ -437,7 +478,7 @@ class HostsController extends Notifier<HostsState> {
     );
     await ref.read(sharedPreferencesProvider).setString(_hostsPrefsKey, encoded);
     if (stillNeedsHydration && ref.mounted && gen == _generation) {
-      unawaited(_hydrateAndMigrateSecrets(remotes, gen));
+      unawaited(_hydrateAndMigrateSecrets(remotes, gen, preferredHostId: state.activeHostId));
     }
   }
 
@@ -449,6 +490,7 @@ class HostsController extends Notifier<HostsState> {
     late List<HostProfile> encryptedRemotes;
     late Map<String, _PreservedEncryptedSecrets> nextPreservedById;
     late Map<String, Set<String>> nextUnhydratedById;
+    late _CiphertextCache nextCiphertextCache;
 
     while (true) {
       final startGen = _generation;
@@ -465,17 +507,27 @@ class HostsController extends Notifier<HostsState> {
           if (entry.key != id) entry.key: Set<String>.of(entry.value),
       };
 
-      // Pre-encrypt ALL remaining remote hosts BEFORE mutating state or
-      // SharedPreferences so a Keystore PlatformException for any sibling host
-      // leaves state and disk consistent and unchanged.
-      encryptedRemotes = await _encryptRemotes(
-        remotes,
-        storage,
-        preservedById: nextPreservedById,
-        unhydratedById: nextUnhydratedById,
-      );
+      // Pre-encrypt any remaining uncached host secrets BEFORE mutating state
+      // or SharedPreferences so a Keystore PlatformException fails closed.
+      final cacheSnapshot = _CiphertextCache.of(_ciphertextCache)
+        ..removeWhere((key, _) => key.$1 == id);
+      final updatedCache = _CiphertextCache();
+      try {
+        encryptedRemotes = await _encryptRemotes(
+          remotes,
+          storage,
+          preservedById: nextPreservedById,
+          unhydratedById: nextUnhydratedById,
+          ciphertextCache: cacheSnapshot,
+          outCiphertextCache: updatedCache,
+        );
+      } on Object {
+        _ciphertextCache.clear();
+        rethrow;
+      }
       if (!ref.mounted) return;
       if (startGen == _generation && identical(state.hosts, startHosts)) {
+        nextCiphertextCache = updatedCache;
         break;
       }
     }
@@ -489,6 +541,9 @@ class HostsController extends Notifier<HostsState> {
     _unhydratedSecretFields
       ..clear()
       ..addAll(nextUnhydratedById);
+    _ciphertextCache
+      ..clear()
+      ..addAll(nextCiphertextCache);
     final previousActive = state.activeHostId;
     final nextActive = previousActive == id ? HostProfile.localId : previousActive;
     final stillNeedsHydration = _unhydratedSecretFields.isNotEmpty;
@@ -504,107 +559,73 @@ class HostsController extends Notifier<HostsState> {
       await prefs.setString(_activeHostPrefsKey, nextActive);
     }
     if (stillNeedsHydration && ref.mounted && gen == _generation) {
-      unawaited(_hydrateAndMigrateSecrets(remotes, gen));
+      unawaited(_hydrateAndMigrateSecrets(remotes, gen, preferredHostId: nextActive));
     }
   }
 
-  Future<void> _hydrateAndMigrateSecrets(List<HostProfile> storedRemotes, int gen) async {
+  void _invalidateCiphertextCacheForHost(String hostId) {
+    _ciphertextCache.removeWhere((key, _) => key.$1 == hostId);
+  }
+
+  Future<void> _hydrateAndMigrateSecrets(
+    List<HostProfile> storedRemotes,
+    int gen, {
+    String? preferredHostId,
+  }) async {
     final storage = ref.read(secureStorageProvider);
     final unhydratedSnapshot = <String, Set<String>>{
       for (final entry in _unhydratedSecretFields.entries)
         entry.key: Set<String>.of(entry.value),
     };
-    var needsMigration = false;
-    final decryptedRemotes = <HostProfile>[];
-    final preservedByHost = <String, _PreservedEncryptedSecrets>{};
+    final activeHostId = preferredHostId ?? (ref.mounted ? state.activeHostId : HostProfile.localId);
+
+    // Launch active host decryption first, followed by all remaining remote
+    // hosts in parallel via Future.wait so N hosts decrypt in ~1 Keystore RTT.
+    final orderedIndices = <int>[
+      for (var i = 0; i < storedRemotes.length; i++)
+        if (storedRemotes[i].id == activeHostId) i,
+      for (var i = 0; i < storedRemotes.length; i++)
+        if (storedRemotes[i].id != activeHostId) i,
+    ];
 
     try {
-      for (final host in storedRemotes) {
-        final unhydrated = unhydratedSnapshot[host.id] ?? const <String>{};
-        bool isPlaintextField(String field, String? value) =>
-            value != null && value.isNotEmpty && !unhydrated.contains(field);
-        if (isPlaintextField(_fieldToken, host.token) ||
-            isPlaintextField(_fieldRemoteToken, host.remoteToken) ||
-            isPlaintextField(_fieldSshPassword, host.sshPassword) ||
-            isPlaintextField(_fieldSshPrivateKey, host.sshPrivateKey)) {
+      final hydratedByIndex = List<_HydratedHostResult?>.filled(storedRemotes.length, null);
+      await Future.wait<void>(<Future<void>>[
+        for (final index in orderedIndices)
+          _hydrateSingleHost(
+            storedRemotes[index],
+            storage,
+            unhydrated: unhydratedSnapshot[storedRemotes[index].id] ?? const <String>{},
+            existingPreserved: _preservedEncryptedSecrets[storedRemotes[index].id],
+          ).then((result) {
+            hydratedByIndex[index] = result;
+          }),
+      ]);
+      if (!ref.mounted || gen != _generation) return;
+
+      var needsMigration = false;
+      final decryptedRemotes = <HostProfile>[];
+      final preservedByHost = <String, _PreservedEncryptedSecrets>{};
+      final hydratedCiphertexts = _CiphertextCache();
+
+      for (var i = 0; i < storedRemotes.length; i++) {
+        final result = hydratedByIndex[i]!;
+        decryptedRemotes.add(result.profile);
+        if (result.needsMigration) {
           needsMigration = true;
         }
-        if (unhydrated.isEmpty) {
-          final existingPreserved = _preservedEncryptedSecrets[host.id];
-          if (existingPreserved != null && !existingPreserved.isEmpty) {
-            preservedByHost[host.id] = existingPreserved;
-          }
-          decryptedRemotes.add(host);
-          continue;
+        final preserved = result.preserved;
+        if (preserved != null && !preserved.isEmpty) {
+          preservedByHost[result.profile.id] = preserved;
         }
-        final storedToken = host.token;
-        final storedRemoteToken = host.remoteToken;
-        final storedSshPassword = host.sshPassword;
-        final storedSshPrivateKey = host.sshPrivateKey;
-
-        final encToken = unhydrated.contains(_fieldToken) && FeatherSecureStorage.isEncrypted(storedToken);
-        final encSshPassword =
-            unhydrated.contains(_fieldSshPassword) && FeatherSecureStorage.isEncrypted(storedSshPassword);
-        final encSshPrivateKey =
-            unhydrated.contains(_fieldSshPrivateKey) && FeatherSecureStorage.isEncrypted(storedSshPrivateKey);
-        final encRemoteToken =
-            unhydrated.contains(_fieldRemoteToken) && FeatherSecureStorage.isEncrypted(storedRemoteToken);
-
-        final results = await Future.wait<String?>(<Future<String?>>[
-          encToken ? storage.decryptNullable(storedToken) : Future<String?>.value(storedToken),
-          encSshPassword ? storage.decryptNullable(storedSshPassword) : Future<String?>.value(storedSshPassword),
-          encSshPrivateKey ? storage.decryptNullable(storedSshPrivateKey) : Future<String?>.value(storedSshPrivateKey),
-          encRemoteToken ? storage.decryptNullable(storedRemoteToken) : Future<String?>.value(storedRemoteToken),
-        ]);
-        if (!ref.mounted || gen != _generation) return;
-
-        final decToken = results[0];
-        final decSshPassword = results[1];
-        final decSshPrivateKey = results[2];
-        final decRemoteToken = results[3];
-
-        final failedToken = encToken && decToken == null;
-        final failedSshPassword = encSshPassword && decSshPassword == null;
-        final failedSshPrivateKey = encSshPrivateKey && decSshPrivateKey == null;
-        final failedRemoteToken = encRemoteToken && decRemoteToken == null;
-
-        final existingPreserved = _preservedEncryptedSecrets[host.id];
-        final preserved = _PreservedEncryptedSecrets(
-          token: failedToken ? storedToken : existingPreserved?.token,
-          remoteToken: failedRemoteToken ? storedRemoteToken : existingPreserved?.remoteToken,
-          sshPassword: failedSshPassword ? storedSshPassword : existingPreserved?.sshPassword,
-          sshPrivateKey: failedSshPrivateKey ? storedSshPrivateKey : existingPreserved?.sshPrivateKey,
-        );
-        if (!preserved.isEmpty) {
-          preservedByHost[host.id] = preserved;
-        }
-
-        // Leave failed-decrypt secrets empty (null) in memory only; their
-        // original enc:v1:... ciphertexts stay intact in _preservedEncryptedSecrets
-        // and on disk.
-        decryptedRemotes.add(
-          HostProfile(
-            id: host.id,
-            name: host.name,
-            kind: host.kind,
-            url: host.url,
-            token: failedToken ? null : decToken,
-            sshHost: host.sshHost,
-            sshPort: host.sshPort,
-            sshUsername: host.sshUsername,
-            sshPassword: failedSshPassword ? null : decSshPassword,
-            sshPrivateKey: failedSshPrivateKey ? null : decSshPrivateKey,
-            remotePort: host.remotePort,
-            remoteToken: failedRemoteToken ? null : decRemoteToken,
-          ),
-        );
+        hydratedCiphertexts.addAll(result.cachedCiphertexts);
       }
 
-      if (!ref.mounted || gen != _generation) return;
       _unhydratedSecretFields.clear();
       _preservedEncryptedSecrets
         ..clear()
         ..addAll(preservedByHost);
+      _ciphertextCache.addAll(hydratedCiphertexts);
       state = HostsState(
         hosts: List<HostProfile>.unmodifiable([HostProfile.local, ...decryptedRemotes]),
         activeHostId: state.activeHostId,
@@ -615,13 +636,19 @@ class HostsController extends Notifier<HostsState> {
       if (needsMigration) {
         final persistGen = ++_persistGen;
         try {
+          final updatedCache = _CiphertextCache();
           final encryptedRemotes = await _encryptRemotes(
             decryptedRemotes,
             storage,
             preservedById: _preservedEncryptedSecrets,
             unhydratedById: _unhydratedSecretFields,
+            ciphertextCache: _CiphertextCache.of(_ciphertextCache),
+            outCiphertextCache: updatedCache,
           );
           if (!ref.mounted || persistGen != _persistGen) return;
+          _ciphertextCache
+            ..clear()
+            ..addAll(updatedCache);
           final encoded = jsonEncode([for (final host in encryptedRemotes) host.toJson()]);
           await ref.read(sharedPreferencesProvider).setString(_hostsPrefsKey, encoded);
         } on Object {
@@ -689,26 +716,127 @@ class HostsController extends Notifier<HostsState> {
     }
   }
 
+  static Future<_HydratedHostResult> _hydrateSingleHost(
+    HostProfile host,
+    FeatherSecureStorage storage, {
+    required Set<String> unhydrated,
+    _PreservedEncryptedSecrets? existingPreserved,
+  }) async {
+    bool isPlaintextField(String field, String? value) =>
+        value != null && value.isNotEmpty && !unhydrated.contains(field);
+    final needsMigration =
+        isPlaintextField(_fieldToken, host.token) ||
+        isPlaintextField(_fieldRemoteToken, host.remoteToken) ||
+        isPlaintextField(_fieldSshPassword, host.sshPassword) ||
+        isPlaintextField(_fieldSshPrivateKey, host.sshPrivateKey);
+
+    if (unhydrated.isEmpty) {
+      return _HydratedHostResult(
+        profile: host,
+        needsMigration: needsMigration,
+        preserved: existingPreserved,
+      );
+    }
+
+    final storedToken = host.token;
+    final storedRemoteToken = host.remoteToken;
+    final storedSshPassword = host.sshPassword;
+    final storedSshPrivateKey = host.sshPrivateKey;
+
+    final encToken = unhydrated.contains(_fieldToken) && FeatherSecureStorage.isEncrypted(storedToken);
+    final encSshPassword =
+        unhydrated.contains(_fieldSshPassword) && FeatherSecureStorage.isEncrypted(storedSshPassword);
+    final encSshPrivateKey =
+        unhydrated.contains(_fieldSshPrivateKey) && FeatherSecureStorage.isEncrypted(storedSshPrivateKey);
+    final encRemoteToken =
+        unhydrated.contains(_fieldRemoteToken) && FeatherSecureStorage.isEncrypted(storedRemoteToken);
+
+    final results = await Future.wait<String?>(<Future<String?>>[
+      encToken ? storage.decryptNullable(storedToken) : Future<String?>.value(storedToken),
+      encSshPassword ? storage.decryptNullable(storedSshPassword) : Future<String?>.value(storedSshPassword),
+      encSshPrivateKey ? storage.decryptNullable(storedSshPrivateKey) : Future<String?>.value(storedSshPrivateKey),
+      encRemoteToken ? storage.decryptNullable(storedRemoteToken) : Future<String?>.value(storedRemoteToken),
+    ]);
+
+    final decToken = results[0];
+    final decSshPassword = results[1];
+    final decSshPrivateKey = results[2];
+    final decRemoteToken = results[3];
+
+    final failedToken = encToken && decToken == null;
+    final failedSshPassword = encSshPassword && decSshPassword == null;
+    final failedSshPrivateKey = encSshPrivateKey && decSshPrivateKey == null;
+    final failedRemoteToken = encRemoteToken && decRemoteToken == null;
+
+    final cached = _CiphertextCache();
+    void cacheDecrypted(String field, bool wasEncrypted, String? decrypted, String? stored) {
+      if (wasEncrypted &&
+          decrypted != null &&
+          decrypted.isNotEmpty &&
+          stored != null &&
+          FeatherSecureStorage.isEncrypted(stored)) {
+        cached[(host.id, field)] = (plaintext: decrypted, ciphertext: stored);
+      }
+    }
+
+    cacheDecrypted(_fieldToken, encToken, decToken, storedToken);
+    cacheDecrypted(_fieldSshPassword, encSshPassword, decSshPassword, storedSshPassword);
+    cacheDecrypted(_fieldSshPrivateKey, encSshPrivateKey, decSshPrivateKey, storedSshPrivateKey);
+    cacheDecrypted(_fieldRemoteToken, encRemoteToken, decRemoteToken, storedRemoteToken);
+
+    final preserved = _PreservedEncryptedSecrets(
+      token: failedToken ? storedToken : existingPreserved?.token,
+      remoteToken: failedRemoteToken ? storedRemoteToken : existingPreserved?.remoteToken,
+      sshPassword: failedSshPassword ? storedSshPassword : existingPreserved?.sshPassword,
+      sshPrivateKey: failedSshPrivateKey ? storedSshPrivateKey : existingPreserved?.sshPrivateKey,
+    );
+
+    // Leave failed-decrypt secrets empty (null) in memory only; their
+    // original enc:v1:... ciphertexts stay intact in _preservedEncryptedSecrets
+    // and on disk.
+    return _HydratedHostResult(
+      profile: HostProfile(
+        id: host.id,
+        name: host.name,
+        kind: host.kind,
+        url: host.url,
+        token: failedToken ? null : decToken,
+        sshHost: host.sshHost,
+        sshPort: host.sshPort,
+        sshUsername: host.sshUsername,
+        sshPassword: failedSshPassword ? null : decSshPassword,
+        sshPrivateKey: failedSshPrivateKey ? null : decSshPrivateKey,
+        remotePort: host.remotePort,
+        remoteToken: failedRemoteToken ? null : decRemoteToken,
+      ),
+      needsMigration: needsMigration,
+      preserved: preserved.isEmpty ? null : preserved,
+      cachedCiphertexts: cached,
+    );
+  }
+
   Future<void> _migratePlaintextSecretsIfSupported(List<HostProfile> remotes, int gen) async {
     final storage = ref.read(secureStorageProvider);
-    var anyEncrypted = false;
-    final encryptedRemotes = <HostProfile>[];
+    final updatedCache = _CiphertextCache();
 
     try {
-      for (final host in remotes) {
-        if (!host.hasPlaintextSecrets) {
-          encryptedRemotes.add(host);
-          continue;
-        }
-        final encryptedHost = await _encryptHostProfile(host, storage);
-        if (!ref.mounted || gen != _generation) return;
-        if (encryptedHost.hasEncryptedSecrets) {
-          anyEncrypted = true;
-        }
-        encryptedRemotes.add(encryptedHost);
-      }
+      final encryptedRemotes = await Future.wait<HostProfile>(<Future<HostProfile>>[
+        for (final host in remotes)
+          host.hasPlaintextSecrets
+              ? _encryptHostProfile(
+                  host,
+                  storage,
+                  ciphertextCache: _CiphertextCache.of(_ciphertextCache),
+                  outCiphertextCache: updatedCache,
+                )
+              : Future<HostProfile>.value(host),
+      ]);
+      if (!ref.mounted || gen != _generation) return;
 
-      if (!anyEncrypted || !ref.mounted || gen != _generation) return;
+      final anyEncrypted = encryptedRemotes.any((host) => host.hasEncryptedSecrets);
+      if (!anyEncrypted) return;
+
+      _ciphertextCache.addAll(updatedCache);
       final encoded = jsonEncode([for (final host in encryptedRemotes) host.toJson()]);
       await ref.read(sharedPreferencesProvider).setString(_hostsPrefsKey, encoded);
     } on Object {
@@ -721,19 +849,20 @@ class HostsController extends Notifier<HostsState> {
     FeatherSecureStorage storage, {
     required Map<String, _PreservedEncryptedSecrets> preservedById,
     required Map<String, Set<String>> unhydratedById,
+    _CiphertextCache ciphertextCache = const {},
+    _CiphertextCache? outCiphertextCache,
   }) async {
-    final encryptedRemotes = <HostProfile>[];
-    for (final host in remotes) {
-      encryptedRemotes.add(
-        await _encryptHostProfile(
+    return Future.wait<HostProfile>(<Future<HostProfile>>[
+      for (final host in remotes)
+        _encryptHostProfile(
           host,
           storage,
           preserved: preservedById[host.id],
           unhydratedFields: unhydratedById[host.id] ?? const <String>{},
+          ciphertextCache: ciphertextCache,
+          outCiphertextCache: outCiphertextCache,
         ),
-      );
-    }
-    return encryptedRemotes;
+    ]);
   }
 
   static Set<String> _encryptedFieldNames(HostProfile host) {
@@ -868,15 +997,29 @@ class HostsController extends Notifier<HostsState> {
     FeatherSecureStorage storage, {
     _PreservedEncryptedSecrets? preserved,
     Set<String> unhydratedFields = const <String>{},
+    _CiphertextCache ciphertextCache = const {},
+    _CiphertextCache? outCiphertextCache,
   }) async {
-    Future<String?> encryptField(String field, String? value, String? preservedValue) {
+    Future<String?> encryptField(String field, String? value, String? preservedValue) async {
       if (unhydratedFields.contains(field) && FeatherSecureStorage.isEncrypted(value)) {
-        return Future<String?>.value(value);
+        return value;
       }
       if (value == null || value.isEmpty) {
-        return Future<String?>.value(preservedValue ?? value);
+        return preservedValue ?? value;
       }
-      return storage.encryptSecret(value);
+      final cacheKey = (host.id, field);
+      final cached = ciphertextCache[cacheKey];
+      if (cached != null &&
+          cached.plaintext == value &&
+          FeatherSecureStorage.isEncrypted(cached.ciphertext)) {
+        outCiphertextCache?[cacheKey] = cached;
+        return cached.ciphertext;
+      }
+      final encrypted = await storage.encryptSecret(value);
+      if (FeatherSecureStorage.isEncrypted(encrypted)) {
+        outCiphertextCache?[cacheKey] = (plaintext: value, ciphertext: encrypted);
+      }
+      return encrypted;
     }
 
     final results = await Future.wait<String?>(<Future<String?>>[

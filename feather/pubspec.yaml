@@ -1,7 +1,7 @@
 name: dsh_feather
 description: "DSH Feather — lightweight mobile client & on-device harness inspired by DeepSeek Harness."
 publish_to: 'none'
-version: 2.6.0+1
+version: 2.7.0+1
 
 environment:
   sdk: ^3.13.0

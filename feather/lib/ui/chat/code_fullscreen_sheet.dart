@@ -44,8 +44,11 @@ class CodeFullscreenSheet extends StatefulWidget {
 }
 
 class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
+  static const int _kChunkLineCount = 40;
+  static const int _kChunkCacheCapacity = 24;
+
   final ScrollController _verticalController = ScrollController();
-  final ScrollController _horizontalController = ScrollController();
+  final _SyncedHorizontalScrollGroup _horizontalSync = _SyncedHorizontalScrollGroup();
 
   double _fontSize = CodeFullscreenSheet.defaultFontSize;
   bool _softWrap = false;
@@ -54,13 +57,18 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
 
   late String _trimmedCode;
   late String _languageLabel;
+  String? _resolvedLang;
   late int _lineCount;
-  late String _lineNumbersText;
+  List<({int start, int end, int firstLine, int lineCount})> _chunks = const [];
 
-  TextSpan? _cachedSpan;
-  Brightness? _cachedBrightness;
-  double? _cachedFontSize;
-  Color? _cachedInkColor;
+  final Map<int, TextSpan> _chunkTokenCache = <int, TextSpan>{};
+  final Map<int, String> _chunkLineNumbersCache = <int, String>{};
+  Brightness? _cachedChunkBrightness;
+
+  double? _cachedGutterWidth;
+  double? _cachedGutterFontSize;
+  double? _cachedGutterTextScale;
+  int? _cachedGutterDigits;
 
   @override
   void initState() {
@@ -73,7 +81,10 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.code != widget.code || oldWidget.language != widget.language) {
       _prepareCodeMetadata();
-      _cachedSpan = null;
+      _chunkTokenCache.clear();
+      _chunkLineNumbersCache.clear();
+      _cachedChunkBrightness = null;
+      _horizontalSync.resetOffset();
     }
   }
 
@@ -81,7 +92,7 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
   void dispose() {
     _copyResetTimer?.cancel();
     _verticalController.dispose();
-    _horizontalController.dispose();
+    _horizontalSync.dispose();
     super.dispose();
   }
 
@@ -90,36 +101,129 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
     _trimmedCode = raw.endsWith('\n') ? raw.substring(0, raw.length - 1) : raw;
     final trimmedLang = widget.language.trim();
     _languageLabel = trimmedLang.isEmpty ? 'text' : trimmedLang;
-    _lineCount = _trimmedCode.isEmpty ? 1 : '\n'.allMatches(_trimmedCode).length + 1;
-    _lineNumbersText = List<String>.generate(_lineCount, (i) => '${i + 1}').join('\n');
+    _resolvedLang = FeatherMarkdownView.resolveLanguage(_languageLabel);
+
+    final code = _trimmedCode;
+    final len = code.length;
+    if (len == 0) {
+      _lineCount = 1;
+      _chunks = const [(start: 0, end: 0, firstLine: 1, lineCount: 1)];
+      return;
+    }
+
+    // Index 40-line chunk boundaries in a single indexOf('\n') pass without
+    // allocating a per-line String array or full line-number string upfront.
+    final chunks = <({int start, int end, int firstLine, int lineCount})>[];
+    var pos = 0;
+    var chunkStart = 0;
+    var chunkFirstLine = 1;
+    var linesInChunk = 0;
+    var totalLines = 0;
+    while (true) {
+      final nl = code.indexOf('\n', pos);
+      linesInChunk++;
+      totalLines++;
+      if (nl < 0) {
+        chunks.add((start: chunkStart, end: len, firstLine: chunkFirstLine, lineCount: linesInChunk));
+        break;
+      }
+      if (linesInChunk == _kChunkLineCount) {
+        chunks.add((start: chunkStart, end: nl, firstLine: chunkFirstLine, lineCount: linesInChunk));
+        chunkStart = nl + 1;
+        chunkFirstLine = totalLines + 1;
+        linesInChunk = 0;
+      }
+      pos = nl + 1;
+    }
+    _lineCount = totalLines;
+    _chunks = chunks;
   }
 
-  TextSpan _highlightedSpan(Brightness brightness, Color inkColor) {
-    if (_cachedSpan != null &&
-        _cachedBrightness == brightness &&
-        _cachedFontSize == _fontSize &&
-        _cachedInkColor == inkColor) {
-      return _cachedSpan!;
+  double _measureGutterDigitsWidth(TextStyle lineNumberStyle, TextScaler textScaler) {
+    final digits = _lineCount.toString().length;
+    final scaleFactor = textScaler.scale(14.0) / 14.0;
+    if (_cachedGutterWidth != null &&
+        _cachedGutterFontSize == _fontSize &&
+        _cachedGutterTextScale == scaleFactor &&
+        _cachedGutterDigits == digits) {
+      return _cachedGutterWidth!;
+    }
+    final painter = TextPainter(
+      text: TextSpan(text: '8' * digits, style: lineNumberStyle),
+      textDirection: TextDirection.ltr,
+      textScaler: textScaler,
+      maxLines: 1,
+    )..layout();
+    final measuredWidth = painter.width;
+    painter.dispose();
+    _cachedGutterFontSize = _fontSize;
+    _cachedGutterTextScale = scaleFactor;
+    _cachedGutterDigits = digits;
+    return _cachedGutterWidth = measuredWidth;
+  }
+
+  String _lineNumbersForChunk(int chunkIndex) {
+    final cached = _chunkLineNumbersCache.remove(chunkIndex);
+    if (cached != null) {
+      _chunkLineNumbersCache[chunkIndex] = cached;
+      return cached;
+    }
+    final chunk = _chunks[chunkIndex];
+    final buf = StringBuffer();
+    for (var i = 0; i < chunk.lineCount; i++) {
+      if (i > 0) buf.write('\n');
+      buf.write(chunk.firstLine + i);
+    }
+    final built = buf.toString();
+    _chunkLineNumbersCache[chunkIndex] = built;
+    if (_chunkLineNumbersCache.length > _kChunkCacheCapacity) {
+      _chunkLineNumbersCache.remove(_chunkLineNumbersCache.keys.first);
+    }
+    return built;
+  }
+
+  TextSpan _spanForChunk(int chunkIndex, Brightness brightness, TextStyle baseStyle) {
+    final resolvedLang = _resolvedLang;
+    final canHighlight = resolvedLang != null && _trimmedCode.length <= FeatherSyntaxCache.maxHighlightChars;
+
+    // Single-chunk files share FeatherSyntaxCache directly with inline blocks.
+    if (_chunks.length == 1) {
+      if (!canHighlight) {
+        return TextSpan(text: _trimmedCode, style: baseStyle);
+      }
+      return FeatherSyntaxCache.highlightWithStyle(
+        lang: resolvedLang,
+        brightness: brightness,
+        code: _trimmedCode,
+        baseStyle: baseStyle,
+      );
     }
 
-    _cachedBrightness = brightness;
-    _cachedFontSize = _fontSize;
-    _cachedInkColor = inkColor;
-
-    final baseStyle = FeatherStyle.mono(
-      fontSize: _fontSize,
-      height: 1.55,
-      color: inkColor,
-    );
-    final resolvedLang = FeatherMarkdownView.resolveLanguage(_languageLabel);
-    if (resolvedLang == null || _trimmedCode.length > FeatherSyntaxCache.maxHighlightChars) {
-      return _cachedSpan = TextSpan(text: _trimmedCode, style: baseStyle);
+    if (_cachedChunkBrightness != brightness) {
+      _chunkTokenCache.clear();
+      _cachedChunkBrightness = brightness;
     }
-    return _cachedSpan = FeatherSyntaxCache.highlightWithStyle(
-      lang: resolvedLang,
-      brightness: brightness,
-      code: _trimmedCode,
-      baseStyle: baseStyle,
+
+    TextSpan? tokenSpan = _chunkTokenCache.remove(chunkIndex);
+    if (tokenSpan == null) {
+      final chunk = _chunks[chunkIndex];
+      final chunkText = _trimmedCode.substring(chunk.start, chunk.end);
+      tokenSpan = canHighlight
+          ? FeatherSyntaxCache.highlightTokenSpanUncached(
+              lang: resolvedLang,
+              brightness: brightness,
+              code: chunkText,
+            )
+          : TextSpan(text: chunkText);
+    }
+    _chunkTokenCache[chunkIndex] = tokenSpan;
+    if (_chunkTokenCache.length > _kChunkCacheCapacity) {
+      _chunkTokenCache.remove(_chunkTokenCache.keys.first);
+    }
+    return TextSpan(
+      text: tokenSpan.text,
+      children: tokenSpan.children,
+      style: baseStyle,
     );
   }
 
@@ -156,7 +260,11 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
   Widget build(BuildContext context) {
     final c = context.featherColors;
     final brightness = Theme.of(context).brightness;
-    final span = _highlightedSpan(brightness, c.ink);
+    final codeBaseStyle = FeatherStyle.mono(
+      fontSize: _fontSize,
+      height: 1.55,
+      color: c.ink,
+    );
     final lineNumberStyle = FeatherStyle.mono(
       fontSize: _fontSize,
       height: 1.55,
@@ -167,6 +275,8 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
       lineNumberStyle,
       forceStrutHeight: true,
     );
+    final textScaler = MediaQuery.textScalerOf(context);
+    final gutterDigitsWidth = _softWrap ? 0.0 : _measureGutterDigitsWidth(lineNumberStyle, textScaler);
     final canZoomOut = _fontSize > CodeFullscreenSheet.minFontSize;
     final canZoomIn = _fontSize < CodeFullscreenSheet.maxFontSize;
     final lineLabel = '$_lineCount ${_lineCount == 1 ? 'line' : 'lines'}';
@@ -396,52 +506,41 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
                   child: Scrollbar(
                     controller: _verticalController,
                     thumbVisibility: true,
-                    child: SingleChildScrollView(
-                      controller: _verticalController,
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      child: _softWrap
-                          ? Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 14),
-                              child: SelectionArea(
-                                child: Text.rich(
+                    child: _softWrap
+                        ? SelectionArea(
+                            child: ListView.builder(
+                              controller: _verticalController,
+                              padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 14),
+                              itemCount: _chunks.length,
+                              itemBuilder: (context, index) {
+                                final span = _spanForChunk(index, brightness, codeBaseStyle);
+                                return Text.rich(
                                   span,
                                   softWrap: true,
                                   strutStyle: strutStyle,
-                                ),
-                              ),
-                            )
-                          : Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.only(left: 12, right: 10),
-                                  decoration: BoxDecoration(
-                                    border: Border(right: BorderSide(color: c.border, width: 1)),
-                                  ),
-                                  child: Text(
-                                    _lineNumbersText,
-                                    textAlign: TextAlign.right,
-                                    style: lineNumberStyle,
-                                    strutStyle: strutStyle,
-                                  ),
-                                ),
-                                Expanded(
-                                  child: SingleChildScrollView(
-                                    controller: _horizontalController,
-                                    scrollDirection: Axis.horizontal,
-                                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                                    child: SelectionArea(
-                                      child: Text.rich(
-                                        span,
-                                        softWrap: false,
-                                        strutStyle: strutStyle,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
+                                );
+                              },
                             ),
-                    ),
+                          )
+                        : ListView.builder(
+                            controller: _verticalController,
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            itemCount: _chunks.length,
+                            itemBuilder: (context, index) {
+                              final span = _spanForChunk(index, brightness, codeBaseStyle);
+                              final lineNumbers = _lineNumbersForChunk(index);
+                              return _CodeChunkRow(
+                                key: ValueKey<int>(index),
+                                syncGroup: _horizontalSync,
+                                lineNumbers: lineNumbers,
+                                lineNumberStyle: lineNumberStyle,
+                                gutterDigitsWidth: gutterDigitsWidth,
+                                borderColor: c.border,
+                                span: span,
+                                strutStyle: strutStyle,
+                              );
+                            },
+                          ),
                   ),
                 ),
               ),
@@ -449,6 +548,151 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
           ),
         );
       },
+    );
+  }
+}
+
+class _SyncedHorizontalScrollGroup {
+  final Set<ScrollController> _controllers = <ScrollController>{};
+  final Map<ScrollController, VoidCallback> _listeners = <ScrollController, VoidCallback>{};
+  double _offset = 0.0;
+  bool _syncing = false;
+
+  ScrollController attach() {
+    final controller = ScrollController(initialScrollOffset: _offset);
+    void listener() => _onScroll(controller);
+    controller.addListener(listener);
+    _controllers.add(controller);
+    _listeners[controller] = listener;
+    return controller;
+  }
+
+  void detach(ScrollController controller) {
+    final listener = _listeners.remove(controller);
+    if (listener != null) {
+      controller.removeListener(listener);
+    }
+    _controllers.remove(controller);
+    controller.dispose();
+  }
+
+  void resetOffset() {
+    _offset = 0.0;
+  }
+
+  void dispose() {
+    for (final entry in _listeners.entries) {
+      entry.key.removeListener(entry.value);
+    }
+    _listeners.clear();
+    _controllers.clear();
+  }
+
+  void _onScroll(ScrollController source) {
+    if (_syncing || !source.hasClients) return;
+    final next = source.offset;
+    if ((next - _offset).abs() < 0.5) return;
+    _offset = next;
+    _syncing = true;
+    try {
+      for (final other in _controllers) {
+        if (identical(other, source) || !other.hasClients) continue;
+        final pos = other.position;
+        if (!pos.hasContentDimensions) continue;
+        final clamped = next.clamp(pos.minScrollExtent, pos.maxScrollExtent);
+        if ((pos.pixels - clamped).abs() > 0.5) {
+          other.jumpTo(clamped);
+        }
+      }
+    } finally {
+      _syncing = false;
+    }
+  }
+}
+
+class _CodeChunkRow extends StatefulWidget {
+  const _CodeChunkRow({
+    super.key,
+    required this.syncGroup,
+    required this.lineNumbers,
+    required this.lineNumberStyle,
+    required this.gutterDigitsWidth,
+    required this.borderColor,
+    required this.span,
+    required this.strutStyle,
+  });
+
+  final _SyncedHorizontalScrollGroup syncGroup;
+  final String lineNumbers;
+  final TextStyle lineNumberStyle;
+  final double gutterDigitsWidth;
+  final Color borderColor;
+  final TextSpan span;
+  final StrutStyle strutStyle;
+
+  @override
+  State<_CodeChunkRow> createState() => _CodeChunkRowState();
+}
+
+class _CodeChunkRowState extends State<_CodeChunkRow> {
+  late ScrollController _horizontalController;
+
+  @override
+  void initState() {
+    super.initState();
+    _horizontalController = widget.syncGroup.attach();
+  }
+
+  @override
+  void didUpdateWidget(_CodeChunkRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.syncGroup, widget.syncGroup)) {
+      oldWidget.syncGroup.detach(_horizontalController);
+      _horizontalController = widget.syncGroup.attach();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.syncGroup.detach(_horizontalController);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          padding: const EdgeInsets.only(left: 12, right: 10),
+          decoration: BoxDecoration(
+            border: Border(right: BorderSide(color: widget.borderColor, width: 1)),
+          ),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minWidth: widget.gutterDigitsWidth),
+            child: Text(
+              widget.lineNumbers,
+              textAlign: TextAlign.right,
+              style: widget.lineNumberStyle,
+              strutStyle: widget.strutStyle,
+            ),
+          ),
+        ),
+        Expanded(
+          child: SingleChildScrollView(
+            controller: _horizontalController,
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            child: SelectionArea(
+              child: Text.rich(
+                widget.span,
+                softWrap: false,
+                strutStyle: widget.strutStyle,
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

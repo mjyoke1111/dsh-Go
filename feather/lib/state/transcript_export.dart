@@ -253,6 +253,100 @@ bool _isClosingFence(String trimmedLeft, String fenceChar, int minLength) {
   return true;
 }
 
+/// Counts fenced code blocks in [markdown] using a zero-allocation index scan
+/// that matches `_extractFencedCodeBlocks(markdown).length` identically.
+int _countFencedCodeBlocks(String markdown) {
+  final len = markdown.length;
+  if (len == 0) return 0;
+
+  var count = 0;
+  var activeFenceChar = 0;
+  var activeFenceLen = 0;
+  var hasBodyLine = false;
+
+  var pos = 0;
+  var hasMore = true;
+  while (hasMore) {
+    final lineStart = pos;
+    var lineEnd = pos;
+    while (lineEnd < len) {
+      final unit = markdown.codeUnitAt(lineEnd);
+      if (unit == 0x0A || unit == 0x0D) break;
+      lineEnd++;
+    }
+    if (lineEnd < len) {
+      if (markdown.codeUnitAt(lineEnd) == 0x0D &&
+          lineEnd + 1 < len &&
+          markdown.codeUnitAt(lineEnd + 1) == 0x0A) {
+        pos = lineEnd + 2;
+      } else {
+        pos = lineEnd + 1;
+      }
+      hasMore = true;
+    } else {
+      hasMore = false;
+    }
+
+    var spaces = 0;
+    while (spaces < 3 && lineStart + spaces < lineEnd && markdown.codeUnitAt(lineStart + spaces) == 0x20) {
+      spaces++;
+    }
+    final i = lineStart + spaces;
+
+    if (activeFenceChar == 0) {
+      if (i >= lineEnd) continue;
+      final ch = markdown.codeUnitAt(i);
+      if (ch != 0x60 && ch != 0x7E) continue;
+      var fenceLen = 0;
+      while (i + fenceLen < lineEnd && markdown.codeUnitAt(i + fenceLen) == ch) {
+        fenceLen++;
+      }
+      if (fenceLen < 3) continue;
+      if (ch == 0x60) {
+        var hasBacktickInInfo = false;
+        for (var j = i + fenceLen; j < lineEnd; j++) {
+          if (markdown.codeUnitAt(j) == 0x60) {
+            hasBacktickInInfo = true;
+            break;
+          }
+        }
+        if (hasBacktickInInfo) continue;
+      }
+      activeFenceChar = ch;
+      activeFenceLen = fenceLen;
+      hasBodyLine = false;
+    } else {
+      var closeLen = 0;
+      while (i + closeLen < lineEnd && markdown.codeUnitAt(i + closeLen) == activeFenceChar) {
+        closeLen++;
+      }
+      var isClosing = closeLen >= activeFenceLen;
+      if (isClosing) {
+        for (var j = i + closeLen; j < lineEnd; j++) {
+          final unit = markdown.codeUnitAt(j);
+          if (unit != 0x20 && unit != 0x09) {
+            isClosing = false;
+            break;
+          }
+        }
+      }
+      if (isClosing) {
+        count++;
+        activeFenceChar = 0;
+        activeFenceLen = 0;
+        hasBodyLine = false;
+      } else {
+        hasBodyLine = true;
+      }
+    }
+  }
+
+  if (activeFenceChar != 0 && hasBodyLine) {
+    count++;
+  }
+  return count;
+}
+
 /// Computes aggregate turn, tool, code-block, reasoning, and token usage stats
 /// across [items].
 SessionTranscriptStats computeSessionStats(List<ChatItem> items) {
@@ -276,7 +370,7 @@ SessionTranscriptStats computeSessionStats(List<ChatItem> items) {
         if (item.reasoning.trim().isNotEmpty) {
           reasoningBlocks++;
         }
-        codeBlocks += _extractFencedCodeBlocks(item.text).length;
+        codeBlocks += _countFencedCodeBlocks(item.text);
         final usage = item.usage;
         if (usage != null) {
           if (usage.inputTokens > 0) {
@@ -322,12 +416,16 @@ SessionTranscriptStats computeSessionStats(List<ChatItem> items) {
 /// Formats [items] into pretty-printed JSON containing schema version, UTC
 /// ISO-8601 `exportedAt` timestamp, aggregate `stats`, and clean serialized
 /// turns, tools, and notices.
+///
+/// Pass precomputed [stats] when already available to avoid scanning [items]
+/// twice.
 String formatTranscriptJson(
   List<ChatItem> items, {
   String? title,
   String? sessionId,
+  SessionTranscriptStats? stats,
 }) {
-  final stats = computeSessionStats(items);
+  final resolvedStats = stats ?? computeSessionStats(items);
   final trimmedTitle = title?.trim();
   final normalizedTitle = trimmedTitle != null && trimmedTitle.isNotEmpty ? trimmedTitle : null;
   final trimmedSessionId = sessionId?.trim();
@@ -339,7 +437,7 @@ String formatTranscriptJson(
     'exportedAt': DateTime.now().toUtc().toIso8601String(),
     'sessionId': ?normalizedSessionId,
     'title': ?normalizedTitle,
-    'stats': stats.toJson(),
+    'stats': resolvedStats.toJson(),
     'items': <Map<String, Object?>>[for (final item in items) _serializeChatItem(item)],
   };
   return const JsonEncoder.withIndent('  ').convert(payload);

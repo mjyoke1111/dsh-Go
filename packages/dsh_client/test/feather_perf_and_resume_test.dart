@@ -383,9 +383,9 @@ void main() {
       final t1Initial = before[1] as ToolChatItem;
       final t2Initial = before[2] as ToolChatItem;
 
-      // Mutating a returned durable list must not corrupt internal _built storage.
-      before.removeLast();
-      expect(before, hasLength(2));
+      // Published durable snapshots are unmodifiable and protect internal _built storage.
+      expect(() => before.removeLast(), throwsUnsupportedError);
+      expect(before, hasLength(3));
 
       // Pending approval marks only t2 dirty.
       const approval = ApprovalRequest(eventId: 'ev1', sessionId: 's1', toolName: 'bash', callId: 't2');

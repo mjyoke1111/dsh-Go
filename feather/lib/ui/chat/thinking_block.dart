@@ -35,24 +35,16 @@ class ThinkingBlock extends StatefulWidget {
   State<ThinkingBlock> createState() => _ThinkingBlockState();
 }
 
-class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProviderStateMixin {
+class _ThinkingBlockState extends State<ThinkingBlock> {
   bool? _userExpanded;
   Object? _restoredStorageKey;
   bool _copied = false;
   Timer? _copyTimer;
-  late final AnimationController _pulse;
-  late final Animation<double> _pulseOpacity;
+  String? _cachedRawReasoning;
+  String _cachedTrimmedReasoning = '';
 
   bool get _isActivelyThinking => widget.streaming && !widget.hasAnswerText;
   bool get _expanded => _userExpanded ?? _isActivelyThinking;
-
-  @override
-  void initState() {
-    super.initState();
-    _pulse = AnimationController(vsync: this, duration: const Duration(milliseconds: 950));
-    _pulseOpacity = Tween<double>(begin: 0.35, end: 1.0).animate(_pulse);
-    if (_isActivelyThinking) _pulse.repeat(reverse: true);
-  }
 
   @override
   void didChangeDependencies() {
@@ -68,19 +60,30 @@ class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProvider
       _userExpanded = null;
       _restoreStoredExpandedState();
     }
-    if (_isActivelyThinking) {
-      if (!_pulse.isAnimating) _pulse.repeat(reverse: true);
-    } else if (_pulse.isAnimating) {
-      _pulse.stop();
-      _pulse.value = 1.0;
-    }
   }
 
   @override
   void dispose() {
     _copyTimer?.cancel();
-    _pulse.dispose();
     super.dispose();
+  }
+
+  static bool _hasNonWhitespace(String s) {
+    final len = s.length;
+    for (var i = 0; i < len; i++) {
+      final c = s.codeUnitAt(i);
+      if (c != 0x20 && c != 0x09 && c != 0x0A && c != 0x0D) return true;
+    }
+    return false;
+  }
+
+  String _settledTrimmedReasoning() {
+    final raw = widget.reasoning;
+    if (identical(raw, _cachedRawReasoning)) {
+      return _cachedTrimmedReasoning;
+    }
+    _cachedRawReasoning = raw;
+    return _cachedTrimmedReasoning = raw.trim();
   }
 
   void _restoreStoredExpandedState() {
@@ -125,12 +128,36 @@ class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProvider
     final c = context.featherColors;
     final expanded = _expanded;
     final active = _isActivelyThinking;
-    final trimmedReasoning = widget.reasoning.trim();
+    final streaming = widget.streaming;
+    final hasReasoning = streaming
+        ? _hasNonWhitespace(widget.reasoning)
+        : _settledTrimmedReasoning().isNotEmpty;
     final reasoningStyle = TextStyle(
       fontSize: 13,
       height: 1.5,
       color: c.inkSecondary,
     );
+
+    final Widget reasoningBody = expanded
+        ? Padding(
+            padding: const EdgeInsets.only(top: 6, left: 4),
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.only(left: 12, top: 2, bottom: 2),
+              decoration: BoxDecoration(
+                border: Border(
+                  left: BorderSide(
+                    color: active ? c.accent : c.border,
+                    width: 2,
+                  ),
+                ),
+              ),
+              child: streaming
+                  ? Text(widget.reasoning, style: reasoningStyle)
+                  : SelectableText(_settledTrimmedReasoning(), style: reasoningStyle),
+            ),
+          )
+        : const SizedBox.shrink();
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
@@ -149,14 +176,7 @@ class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProvider
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         if (active) ...[
-                          FadeTransition(
-                            opacity: _pulseOpacity,
-                            child: Container(
-                              width: 7,
-                              height: 7,
-                              decoration: BoxDecoration(color: c.accent, shape: BoxShape.circle),
-                            ),
-                          ),
+                          _ActivePulseDot(color: c.accent),
                           const SizedBox(width: 7),
                         ] else ...[
                           Icon(Icons.psychology_alt_outlined, size: 15, color: c.inkMuted),
@@ -186,7 +206,7 @@ class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProvider
                   ),
                 ),
               ),
-              if (trimmedReasoning.isNotEmpty) ...[
+              if (hasReasoning) ...[
                 const SizedBox(width: 4),
                 Tooltip(
                   message: _copied ? 'Copied' : 'Copy reasoning',
@@ -220,32 +240,54 @@ class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProvider
               ],
             ],
           ),
-          AnimatedSize(
-            duration: FeatherStyle.animMedium,
-            curve: FeatherStyle.animCurve,
-            alignment: Alignment.topCenter,
-            child: expanded
-                ? Padding(
-                    padding: const EdgeInsets.only(top: 6, left: 4),
-                    child: Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.only(left: 12, top: 2, bottom: 2),
-                      decoration: BoxDecoration(
-                        border: Border(
-                          left: BorderSide(
-                            color: active ? c.accent : c.border,
-                            width: 2,
-                          ),
-                        ),
-                      ),
-                      child: widget.streaming
-                          ? Text(trimmedReasoning, style: reasoningStyle)
-                          : SelectableText(trimmedReasoning, style: reasoningStyle),
-                    ),
-                  )
-                : const SizedBox.shrink(),
-          ),
+          // Avoid restarting AnimatedSize tickers on every streaming line wrap.
+          if (active && expanded)
+            reasoningBody
+          else
+            AnimatedSize(
+              duration: FeatherStyle.animMedium,
+              curve: FeatherStyle.animCurve,
+              alignment: Alignment.topCenter,
+              child: reasoningBody,
+            ),
         ],
+      ),
+    );
+  }
+}
+
+/// Isolated pulsing status dot mounted only while reasoning is actively
+/// streaming so settled [ThinkingBlock] history holds zero [Ticker]s.
+class _ActivePulseDot extends StatefulWidget {
+  const _ActivePulseDot({required this.color});
+
+  final Color color;
+
+  @override
+  State<_ActivePulseDot> createState() => _ActivePulseDotState();
+}
+
+class _ActivePulseDotState extends State<_ActivePulseDot> with SingleTickerProviderStateMixin {
+  late final AnimationController _pulse = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 950),
+  )..repeat(reverse: true);
+  late final Animation<double> _opacity = Tween<double>(begin: 0.35, end: 1.0).animate(_pulse);
+
+  @override
+  void dispose() {
+    _pulse.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _opacity,
+      child: Container(
+        width: 7,
+        height: 7,
+        decoration: BoxDecoration(color: widget.color, shape: BoxShape.circle),
       ),
     );
   }

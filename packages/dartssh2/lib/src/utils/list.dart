@@ -4,11 +4,38 @@ import 'dart:typed_data';
 
 final _secureRandom = Random.secure();
 
+/// Fills [length] bytes of [target] starting at [offset] with cryptographically
+/// secure random bytes, drawing 4 bytes per [Random.secure] call instead of
+/// one byte at a time.
+void fillRandomBytes(Uint8List target, [int offset = 0, int? length]) {
+  final count = length ?? (target.length - offset);
+  if (offset < 0 || count < 0 || offset + count > target.length) {
+    throw RangeError.range(count, 0, target.length - offset, 'length');
+  }
+
+  var i = offset;
+  final end = offset + count;
+  final fullEnd = end - 3;
+  while (i < fullEnd) {
+    final word = _secureRandom.nextInt(0x100000000);
+    target[i] = word & 0xff;
+    target[i + 1] = (word >>> 8) & 0xff;
+    target[i + 2] = (word >>> 16) & 0xff;
+    target[i + 3] = (word >>> 24) & 0xff;
+    i += 4;
+  }
+  if (i < end) {
+    var word = _secureRandom.nextInt(0x100000000);
+    while (i < end) {
+      target[i++] = word & 0xff;
+      word >>>= 8;
+    }
+  }
+}
+
 Uint8List randomBytes(int length) {
   final bytes = Uint8List(length);
-  for (var i = 0; i < length; i++) {
-    bytes[i] = _secureRandom.nextInt(256);
-  }
+  fillRandomBytes(bytes, 0, length);
   return bytes;
 }
 

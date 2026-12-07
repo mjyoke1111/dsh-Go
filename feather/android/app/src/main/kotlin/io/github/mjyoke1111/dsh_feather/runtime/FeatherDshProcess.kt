@@ -103,6 +103,26 @@ internal class FeatherLogRedactor {
         )
         private val URL_PASSWORD = Regex("""(?<![A-Za-z0-9_])([a-z][a-z0-9+.-]{1,15}://[^\s/:@?#]{1,128}:)([^\s/@?#]+)@""")
 
+        private fun mayContainProviderToken(text: String): Boolean =
+            text.contains("sk-") ||
+                text.contains("glpat-") ||
+                text.contains("github_pat_") ||
+                text.contains("npm_") ||
+                text.contains("hf_") ||
+                text.contains("AIza") ||
+                text.contains("AKIA") ||
+                text.contains("ASIA") ||
+                text.contains("eyJ") ||
+                (
+                    text.contains("gh") && (
+                        text.contains("ghp_") ||
+                            text.contains("gho_") ||
+                            text.contains("ghu_") ||
+                            text.contains("ghs_") ||
+                            text.contains("ghr_")
+                        )
+                    )
+
         fun redactStateless(raw: String): String {
             var text = stripAnsi(raw)
             val wasPreTruncated = text.length > MAX_PRE_REDACT_LENGTH
@@ -121,13 +141,7 @@ internal class FeatherLogRedactor {
                     else "${m.groupValues[3]}$MARK"
                 }
             }
-            if (text.indexOf('-') >= 0 ||
-                text.indexOf('_') >= 0 ||
-                text.contains("AIza") ||
-                text.contains("AKIA") ||
-                text.contains("ASIA") ||
-                text.contains("eyJ")
-            ) {
+            if (mayContainProviderToken(text)) {
                 text = SK_AND_PROVIDERS.replace(text) { m ->
                     val value = m.value
                     when {
@@ -192,6 +206,16 @@ class FeatherDshProcess internal constructor(
     private val destroyRetryTimeoutMs: Long = DESTROY_RETRY_TIMEOUT_MS,
     private val reapTimeoutMs: Long = REAP_TIMEOUT_MS,
     private val loopbackProbe: (Int) -> Boolean = Companion::canConnectLoopback,
+    private val launchPlannerWithMethod: (
+        (
+            guestEnv: Map<String, String>,
+            port: Int,
+            directFailed: Boolean,
+            tawcFailed: Boolean,
+            preferredMethod: FeatherLaunch.LaunchMethod?,
+            onLog: (String) -> Unit,
+        ) -> FeatherLaunch.LaunchPlan
+    )? = null,
 ) {
     constructor(
         context: Context,
@@ -221,6 +245,23 @@ class FeatherDshProcess internal constructor(
                 directFailed = directFailed,
                 tawcFailed = tawcFailed,
                 onLog = onLog,
+            )
+        },
+        launchPlannerWithMethod = { guestEnv, chosenPort, directFailed, tawcFailed, preferredMethod, onLog ->
+            val prootTmp = File(context.cacheDir, "proot-tmp").apply { mkdirs() }
+            FeatherLaunch.prepareLaunch(
+                manifest = manifest,
+                rootfs = rootfs,
+                nativeLibraryDir = context.applicationInfo.nativeLibraryDir,
+                filesDir = context.filesDir,
+                prootTmpDir = prootTmp,
+                guestEnv = guestEnv,
+                port = chosenPort,
+                apiLevel = Build.VERSION.SDK_INT,
+                directFailed = directFailed,
+                tawcFailed = tawcFailed,
+                onLog = onLog,
+                preferredMethod = preferredMethod,
             )
         },
     )
@@ -330,17 +371,21 @@ class FeatherDshProcess internal constructor(
         callerEnv: Map<String, String> = emptyMap(),
         directFailed: Boolean = false,
         tawcFailed: Boolean = false,
+        preferredMethod: FeatherLaunch.LaunchMethod? = null,
     ) {
         check(process == null) { "FeatherDshProcess already started" }
 
         val myGen = rootGenerations.computeIfAbsent(canonicalRootPath) { AtomicLong(0L) }.incrementAndGet()
         rootGen = myGen
 
-        // Skip full /proc scan when the previous stop() succeeded cleanly and pidfile is absent.
+        // Skip full /proc scan when the previous stop() succeeded cleanly (in-memory or persisted marker)
+        // and pidfile is absent.
         val pidFile = File(rootfs, "tmp/dsh-web.pid")
-        val hadCleanStop = cleanStoppedRoots.remove(canonicalRootPath)
+        val cleanStopMarker = cleanStopMarkerFile(rootfs)
+        val hadMemoryCleanStop = cleanStoppedRoots.remove(canonicalRootPath)
+        val hadDiskCleanStop = Files.isRegularFile(cleanStopMarker.toPath(), LinkOption.NOFOLLOW_LINKS)
         val pidFilePresent = Files.exists(pidFile.toPath(), LinkOption.NOFOLLOW_LINKS)
-        if (!hadCleanStop || pidFilePresent) {
+        if ((!hadMemoryCleanStop && !hadDiskCleanStop) || pidFilePresent) {
             reapOwnedProcesses(myGen)
         }
         pidFile.delete()
@@ -365,7 +410,14 @@ class FeatherDshProcess internal constructor(
             explicit = explicitEnv,
         )
 
-        val plan = launchPlanner(guestEnv, chosenPort, directFailed, tawcFailed, ::recordUnredactedLog)
+        val plan = launchPlannerWithMethod?.invoke(
+            guestEnv,
+            chosenPort,
+            directFailed,
+            tawcFailed,
+            preferredMethod,
+            ::recordUnredactedLog,
+        ) ?: launchPlanner(guestEnv, chosenPort, directFailed, tawcFailed, ::recordUnredactedLog)
         launchMethod = plan.method
 
         val builder = ProcessBuilder(plan.argv).directory(plan.cwd)
@@ -383,6 +435,9 @@ class FeatherDshProcess internal constructor(
             listener.onExit(this, 0, expected = true, readySeen = false)
             return
         }
+
+        // Delete clean-stop marker right before spawning so an abrupt crash/kill forces a /proc scan next boot.
+        runCatching { Files.deleteIfExists(cleanStopMarker.toPath()) }
 
         val started = try {
             builder.start()
@@ -434,6 +489,7 @@ class FeatherDshProcess internal constructor(
                         currentPidFile.delete()
                         if (reapedCleanly && expectedExit && !Files.exists(currentPidFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                             cleanStoppedRoots.add(canonicalRootPath)
+                            writeCleanStopMarker(myGen)
                         }
                     }
                 }
@@ -558,6 +614,7 @@ class FeatherDshProcess internal constructor(
                         pidFile.delete()
                         if (reapedCleanly && !active.isAlive && !Files.exists(pidFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                             cleanStoppedRoots.add(canonicalRootPath)
+                            writeCleanStopMarker(myGen)
                         }
                     }
                     if (myChildPid != null) {
@@ -610,7 +667,7 @@ class FeatherDshProcess internal constructor(
         thread(name = "feather-dsh-ready-$parsedPort", isDaemon = true) {
             try {
                 val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(portReadyTimeoutMs)
-                var delayMs = 15L
+                var delayMs = 5L
                 while (deadlineNanos - System.nanoTime() > 0L && !stopping && !readyReported && currentProc.isAlive) {
                     if (loopbackProbe(parsedPort)) {
                         val shouldNotify = synchronized(this@FeatherDshProcess) {
@@ -634,7 +691,7 @@ class FeatherDshProcess internal constructor(
                         Thread.currentThread().interrupt()
                         break
                     }
-                    delayMs = minOf(delayMs * 2L, 100L)
+                    delayMs = minOf(delayMs * 2L, 80L)
                 }
                 activeReadyProbes.remove(probeKey)
                 if (!stopping && !readyReported && process === currentProc && currentProc.isAlive &&
@@ -670,6 +727,26 @@ class FeatherDshProcess internal constructor(
     private fun isCurrentRootGeneration(expectedGen: Long): Boolean =
         expectedGen == 0L || rootGenerations[canonicalRootPath]?.get() == expectedGen
 
+    private fun writeCleanStopMarker(expectedGen: Long) {
+        if (!isCurrentRootGeneration(expectedGen)) return
+        runCatching {
+            val tmpDir = File(rootfs, "tmp")
+            val tmpPath = tmpDir.toPath()
+            if (Files.isSymbolicLink(tmpPath) || !Files.isDirectory(tmpPath, LinkOption.NOFOLLOW_LINKS)) {
+                return
+            }
+            val marker = cleanStopMarkerFile(rootfs)
+            val markerPath = marker.toPath()
+            if (Files.isSymbolicLink(markerPath)) {
+                Files.deleteIfExists(markerPath)
+            }
+            marker.writeText("v1\n", Charsets.UTF_8)
+            if (!isCurrentRootGeneration(expectedGen)) {
+                Files.deleteIfExists(markerPath)
+            }
+        }
+    }
+
     private fun readOwnedGuestPid(): Int? = runCatching {
         val pid = File(rootfs, "tmp/dsh-web.pid").takeIf { it.isFile }?.readText(Charsets.UTF_8)?.trim()?.toIntOrNull()
             ?: return@runCatching null
@@ -686,10 +763,11 @@ class FeatherDshProcess internal constructor(
         val myPid = procOps.myPid()
         if (myUid < 0 || myPid < 0) return emptyList()
         val canonicalRoot = canonicalRootPath
-        val entries = File("/proc").listFiles() ?: return emptyList()
+        val entries = File("/proc").list() ?: return emptyList()
         val matched = ArrayList<Int>()
-        for (entry in entries) {
-            val pid = entry.name.toIntOrNull() ?: continue
+        for (name in entries) {
+            val pid = parsePositivePidAscii(name)
+            if (pid < 0) continue
             if (pid == myPid) continue
             if (pid.toLong() != selfChildPid && activeProcessPids.contains(pid.toLong())) continue
             if (procUid(pid) != myUid) continue
@@ -737,10 +815,11 @@ class FeatherDshProcess internal constructor(
         roots: Set<String>,
         selfChildPid: Long?,
     ): List<Pair<Int, Boolean>> {
-        val procDirs = File("/proc").listFiles() ?: return emptyList()
+        val procNames = File("/proc").list() ?: return emptyList()
         val found = ArrayList<Pair<Int, Boolean>>()
-        for (dir in procDirs) {
-            val pid = dir.name.toIntOrNull() ?: continue
+        for (name in procNames) {
+            val pid = parsePositivePidAscii(name)
+            if (pid < 0) continue
             if (pid == myPid) continue
             if (pid.toLong() != selfChildPid && activeProcessPids.contains(pid.toLong())) continue
             if (procUid(pid) != myUid) continue
@@ -779,6 +858,7 @@ class FeatherDshProcess internal constructor(
 
     companion object {
         const val MAX_LOG_LINES = 500
+        internal const val CLEAN_STOP_MARKER_NAME = ".dsh-clean-stop"
         private const val TOKEN_TIMEOUT_MS = 180_000L
         private const val PORT_READY_TIMEOUT_MS = 90_000L
         private const val GRACEFUL_STOP_TIMEOUT_MS = 5_000L
@@ -796,6 +876,24 @@ class FeatherDshProcess internal constructor(
 
         private val TOKEN_URL = Regex("""https?://(?:127\.0\.0\.1|localhost):(\d+)[^\s'"]*[?&#]token=([A-Za-z0-9._~%-]+)""")
         private val SECRET_ARG_KEY = Regex("(?i)(key|token|secret|password)")
+
+        internal fun cleanStopMarkerFile(rootfs: File): File = File(rootfs, "tmp/$CLEAN_STOP_MARKER_NAME")
+
+        internal fun clearCleanStoppedRootsForTest() {
+            cleanStoppedRoots.clear()
+        }
+
+        internal fun parsePositivePidAscii(name: String): Int {
+            val len = name.length
+            if (len == 0 || len > 9) return -1
+            var value = 0
+            for (i in 0 until len) {
+                val d = name[i] - '0'
+                if (d < 0 || d > 9) return -1
+                value = value * 10 + d
+            }
+            return if (value > 0) value else -1
+        }
 
         private fun extractProcessPid(process: Process): Long? = runCatching {
             Process::class.java.getMethod("pid").invoke(process) as? Long

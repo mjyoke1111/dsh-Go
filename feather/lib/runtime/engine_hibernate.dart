@@ -232,9 +232,9 @@ class EngineHibernateController extends Notifier<bool> {
     var initialIsLocal = true;
 
     try {
-      initialEnabled = ref.read(settingsProvider).autoHibernate;
+      initialEnabled = ref.read(autoHibernatePreferenceProvider);
       ref.listen<bool>(
-        settingsProvider.select((s) => s.autoHibernate),
+        autoHibernatePreferenceProvider,
         (_, next) => _scheduler.setEnabled(next),
       );
     } on Object {

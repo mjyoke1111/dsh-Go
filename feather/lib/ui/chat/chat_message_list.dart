@@ -77,7 +77,7 @@ class _VisibleIndexTracker {
 }
 
 class _ChatMessageListState extends ConsumerState<ChatMessageList> {
-  static const int _kMaxSearchScrollPasses = 4;
+  static const int _kMaxSearchScrollPasses = 8;
 
   final ScrollController _scrollController = ScrollController();
   final ValueNotifier<bool> _showScrollToBottom = ValueNotifier<bool>(false);
@@ -107,7 +107,7 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
     _lastPendingCount = initial.pendingMessages.length;
     _lastWasEmpty =
         initial.settledItems.isEmpty &&
-        initial.liveStreamingItem == null &&
+        initial.liveTailItems.isEmpty &&
         initial.pendingMessages.isEmpty;
     if (!_lastWasEmpty) {
       _scrollToBottomIfNear(immediate: true, force: true);
@@ -145,18 +145,19 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
   }
 
   void _syncSearchAnchorKeys() {
+    final activeKey = widget.activeSearchMatchKey;
     final jumpKey = widget.jumpTargetKey;
-    if (widget.searchMatchKeys.isEmpty && jumpKey == null) {
+    if (activeKey == null && jumpKey == null) {
       if (_searchAnchorKeys.isNotEmpty) {
         _searchAnchorKeys.clear();
       }
       return;
     }
     _searchAnchorKeys.removeWhere(
-      (k, _) => !widget.searchMatchKeys.contains(k) && k != jumpKey,
+      (k, _) => k != activeKey && k != jumpKey,
     );
-    for (final key in widget.searchMatchKeys) {
-      _searchAnchorKeys.putIfAbsent(key, GlobalKey.new);
+    if (activeKey != null) {
+      _searchAnchorKeys.putIfAbsent(activeKey, GlobalKey.new);
     }
     if (jumpKey != null) {
       _searchAnchorKeys.putIfAbsent(jumpKey, GlobalKey.new);
@@ -320,26 +321,27 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
 
   @override
   Widget build(BuildContext context) {
-    ref.listen<(String?, int, String?, AssistantChatItem?, int, bool, bool)>(
+    ref.listen<(String?, int, String?, List<ChatItem>, int, bool, bool)>(
       chatProvider.select(
         (s) => (
           s.sessionId,
           s.settledItems.length,
           s.settledItems.firstOrNull?.key,
-          s.liveStreamingItem,
+          s.liveTailItems,
           s.pendingMessages.length,
           s.running,
           s.loadingHistory,
         ),
       ),
       (previous, next) {
-        final (sessionId, settledCount, firstSettledKey, liveItem, pendingCount, running, loadingHistory) = next;
-        final isEmpty = settledCount == 0 && liveItem == null && pendingCount == 0;
+        final (sessionId, settledCount, firstSettledKey, liveTail, pendingCount, running, loadingHistory) = next;
+        final hasLiveTail = liveTail.isNotEmpty;
+        final isEmpty = settledCount == 0 && !hasLiveTail && pendingCount == 0;
         final prevSessionId = previous != null ? previous.$1 : _lastSessionId;
         final prevSettledCount = previous != null ? previous.$2 : _lastSettledCount;
         final prevFirstSettledKey = previous != null ? previous.$3 : _lastFirstSettledKey;
         final prevWasEmpty = previous != null
-            ? (previous.$2 == 0 && previous.$4 == null && previous.$5 == 0)
+            ? (previous.$2 == 0 && previous.$4.isEmpty && previous.$5 == 0)
             : _lastWasEmpty;
         final prevLoadingHistory = previous != null && previous.$7;
         final sessionChanged = sessionId != prevSessionId;
@@ -386,15 +388,15 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
           _scrollToBottomIfNear(immediate: true, force: true);
         } else if (addedPending) {
           _scrollToBottomIfNear(immediate: false, force: true);
-        } else if (countChanged || liveItem != null || running) {
-          _scrollToBottomIfNear(immediate: liveItem != null || running);
+        } else if (countChanged || hasLiveTail || running) {
+          _scrollToBottomIfNear(immediate: hasLiveTail || running);
         }
       },
     );
 
     final isEmpty = ref.watch(
       chatProvider.select(
-        (s) => s.settledItems.isEmpty && s.liveStreamingItem == null && s.pendingMessages.isEmpty,
+        (s) => s.settledItems.isEmpty && s.liveTailItems.isEmpty && s.pendingMessages.isEmpty,
       ),
     );
 
@@ -550,7 +552,7 @@ class _SettledItemsSliverState extends ConsumerState<_SettledItemsSliver> {
   @override
   Widget build(BuildContext context) {
     final (settledItems, hasLiveStreaming, running) = ref.watch(
-      chatProvider.select((s) => (s.settledItems, s.liveStreamingItem != null, s.running)),
+      chatProvider.select((s) => (s.settledItems, s.liveTailItems.isNotEmpty, s.running)),
     );
     _syncIndexCache(settledItems);
 
@@ -567,6 +569,7 @@ class _SettledItemsSliverState extends ConsumerState<_SettledItemsSliver> {
           final isActiveMatch = widget.activeSearchMatchKey == keyStr;
           final anchorKey = widget.searchAnchorKeys[keyStr];
           final itemView = ChatItemView(
+            key: ValueKey<String>('item-view:$keyStr'),
             item: item,
             isLastAssistant: !hasLiveStreaming && keyStr == lastAssistantKey,
             running: running,
@@ -577,18 +580,18 @@ class _SettledItemsSliverState extends ConsumerState<_SettledItemsSliver> {
             onBranchFromItem: widget.onBranchFromItem,
           );
 
+          // Keep wrapper tree shape invariant so toggling search/jump anchors
+          // never unmounts or remounts FeatherMarkdownView/ToolCard/ThinkingBlock.
           return RepaintBoundary(
             key: ValueKey<String>(keyStr),
-            child: anchorKey == null
-                ? itemView
-                : Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      SizedBox(key: anchorKey, height: 0),
-                      itemView,
-                    ],
-                  ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SizedBox(key: anchorKey, height: 0),
+                itemView,
+              ],
+            ),
           );
         },
         childCount: settledItems.length,
@@ -617,12 +620,21 @@ class _LiveTailSliver extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final (liveItem, pendingMessages) = ref.watch(
-      chatProvider.select((s) => (s.liveStreamingItem, s.pendingMessages)),
+    final (liveTailItems, pendingMessages) = ref.watch(
+      chatProvider.select((s) => (s.liveTailItems, s.pendingMessages)),
     );
 
-    if (liveItem == null && pendingMessages.isEmpty) {
+    if (liveTailItems.isEmpty && pendingMessages.isEmpty) {
       return const SliverToBoxAdapter(child: SizedBox.shrink());
+    }
+
+    String? lastLiveAssistantKey;
+    for (var i = liveTailItems.length - 1; i >= 0; i--) {
+      final item = liveTailItems[i];
+      if (item is AssistantChatItem) {
+        lastLiveAssistantKey = item.key;
+        break;
+      }
     }
 
     return SliverToBoxAdapter(
@@ -630,10 +642,13 @@ class _LiveTailSliver extends ConsumerWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (liveItem != null)
+          for (final liveItem in liveTailItems)
             RepaintBoundary(
               key: ValueKey<String>(liveItem.key),
-              child: _wrapLiveWithAnchor(liveItem),
+              child: _wrapLiveWithAnchor(
+                liveItem,
+                isLastAssistant: liveItem is AssistantChatItem && liveItem.key == lastLiveAssistantKey,
+              ),
             ),
           for (final msg in pendingMessages)
             RepaintBoundary(
@@ -645,19 +660,19 @@ class _LiveTailSliver extends ConsumerWidget {
     );
   }
 
-  Widget _wrapLiveWithAnchor(AssistantChatItem liveItem) {
+  Widget _wrapLiveWithAnchor(ChatItem liveItem, {required bool isLastAssistant}) {
     final keyStr = liveItem.key;
     final isMatch = searchMatchKeys.contains(keyStr);
     final isActiveMatch = activeSearchMatchKey == keyStr;
     final anchorKey = searchAnchorKeys[keyStr];
     final view = ChatItemView(
+      key: ValueKey<String>('item-view:$keyStr'),
       item: liveItem,
-      isLastAssistant: true,
+      isLastAssistant: isLastAssistant,
       running: true,
       isSearchMatch: isMatch,
       isActiveSearchMatch: isActiveMatch,
     );
-    if (anchorKey == null) return view;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,

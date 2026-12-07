@@ -5,8 +5,11 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.Paths
+import java.security.InvalidKeyException
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.KeyGenerator
+import javax.crypto.spec.SecretKeySpec
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -226,6 +229,37 @@ class FeatherLaunchTest {
                 nativeLibraryDir = "/data/app/libs-v2",
             )
         }
+
+        // Cold restart simulation: clearing in-memory cache still hits persisted `.prepared.v1` disk fingerprint
+        // and skips re-reading the corrupted ripgrep ELF binary.
+        val fpFile = File(rootfs, "opt/dsh-app/direct/${FeatherLaunch.PREPARED_FINGERPRINT_FILE}")
+        assertTrue("Expected .prepared.v1 disk fingerprint file", fpFile.isFile)
+        FeatherLaunch.clearPreparedDirectCache()
+        val plan3 = FeatherLaunch.prepareDirect(
+            rootfs = rootfs,
+            abi = "arm64-v8a",
+            argv = argv,
+            hostEnv = hostEnv,
+            port = 3080,
+            runtimeVersion = "r15-v1",
+            nativeLibraryDir = nativeLibDir,
+        )
+        assertEquals(plan1.argv, plan3.argv)
+
+        // Explicit rootfs cache invalidation removes `.prepared.v1` and forces full regeneration.
+        FeatherLaunch.clearPreparedDirectCache(rootfs)
+        assertFalse(fpFile.exists())
+        assertThrows(IllegalArgumentException::class.java) {
+            FeatherLaunch.prepareDirect(
+                rootfs = rootfs,
+                abi = "arm64-v8a",
+                argv = argv,
+                hostEnv = hostEnv,
+                port = 3080,
+                runtimeVersion = "r15-v1",
+                nativeLibraryDir = nativeLibDir,
+            )
+        }
     }
 
     @Test
@@ -312,6 +346,41 @@ class FeatherLaunchTest {
         assertThrows(FeatherSecureStore.KeystoreException::class.java) {
             broken.decrypt(enc1)
         }
+
+        // Key caching: keyProvider is invoked only once across repeated encrypt/decrypt calls.
+        val cachedCalls = AtomicInteger(0)
+        val cachedEngine = FeatherSecureStore.Engine {
+            cachedCalls.incrementAndGet()
+            key
+        }
+        repeat(5) {
+            val c = cachedEngine.encrypt(secret)
+            assertEquals(secret, cachedEngine.decrypt(c))
+        }
+        assertEquals("SecretKey must be cached across encrypt/decrypt calls", 1, cachedCalls.get())
+
+        // InvalidKeyException triggers automatic cache eviction + 1 transparent reload retry.
+        val retryCalls = AtomicInteger(0)
+        val badAesKey = SecretKeySpec(byteArrayOf(0x01), "AES") // 1-byte AES key -> InvalidKeyException in Cipher.init
+        val retryEngine = FeatherSecureStore.Engine {
+            if (retryCalls.incrementAndGet() == 1) badAesKey else key
+        }
+        val retriedCipher = retryEngine.encrypt(secret)
+        assertEquals("Expected 1 reload retry after InvalidKeyException", 2, retryCalls.get())
+        assertEquals(secret, retryEngine.decrypt(retriedCipher))
+        assertEquals("Reloaded key must remain cached for subsequent decrypt", 2, retryCalls.get())
+
+        // Persistent InvalidKeyException fails closed after at most 1 retry (no infinite loop).
+        val alwaysInvalidCalls = AtomicInteger(0)
+        val alwaysInvalidEngine = FeatherSecureStore.Engine {
+            alwaysInvalidCalls.incrementAndGet()
+            badAesKey
+        }
+        val err = assertThrows(FeatherSecureStore.KeystoreException::class.java) {
+            alwaysInvalidEngine.encrypt(secret)
+        }
+        assertTrue(err.cause is InvalidKeyException)
+        assertEquals(2, alwaysInvalidCalls.get())
     }
 
     private fun createValidDirectRootfs(rootfs: File): File {

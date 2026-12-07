@@ -392,25 +392,40 @@ void main() {
       expect(encryptedLiteral, startsWith(FeatherSecureStorage.encryptedPrefix));
     });
 
-    test('removeHost fails closed on sibling Keystore error without mutating state or disk', () async {
+    test('removeHost fails closed on uncached sibling Keystore error without mutating state or disk', () async {
       const channel = MethodChannel(kFeatherRuntimeMethodChannel);
       final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
-      var failKeystore = false;
       messenger.setMockMethodCallHandler(channel, (MethodCall call) async {
         if (call.method == kFeatherMethodEncryptSecret) {
-          if (failKeystore) {
-            throw PlatformException(code: 'keystore_unavailable', message: 'Keystore locked on remove');
-          }
-          final raw = (call.arguments as Map<Object?, Object?>)['plaintext']! as String;
-          return '${FeatherSecureStorage.encryptedPrefix}${base64Url.encode(utf8.encode(raw))}';
+          throw PlatformException(code: 'keystore_unavailable', message: 'Keystore locked on remove');
         }
         return null;
       });
 
       const storage = FeatherSecureStorage();
-      SharedPreferences.setMockInitialValues(const <String, Object>{});
+      // Seed legacy plaintext siblings so sibling-keep has no cached ciphertext and MUST encrypt on persist.
+      final initialEncoded = jsonEncode(<Map<String, Object?>>[
+        const HostProfile(
+          id: 'sibling-keep',
+          name: 'Sibling Keep',
+          kind: HostKind.directHttp,
+          url: 'https://keep.example.test',
+          token: 'sibling-token',
+        ).toJson(),
+        const HostProfile(
+          id: 'remove-target',
+          name: 'Remove Target',
+          kind: HostKind.directHttp,
+          url: 'https://remove.example.test',
+          token: 'target-token',
+        ).toJson(),
+      ]);
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'feather.hosts.v1': initialEncoded,
+        'feather.active_host_id.v1': 'remove-target',
+      });
       final prefs = await SharedPreferences.getInstance();
       final container = ProviderContainer(
         overrides: [
@@ -421,29 +436,9 @@ void main() {
       addTearDown(container.dispose);
 
       final notifier = container.read(hostsProvider.notifier);
-      await notifier.saveHost(
-        const HostProfile(
-          id: 'sibling-keep',
-          name: 'Sibling Keep',
-          kind: HostKind.directHttp,
-          url: 'https://keep.example.test',
-          token: 'sibling-token',
-        ),
-      );
-      await notifier.saveHost(
-        const HostProfile(
-          id: 'remove-target',
-          name: 'Remove Target',
-          kind: HostKind.directHttp,
-          url: 'https://remove.example.test',
-          token: 'target-token',
-        ),
-      );
-      await notifier.selectHost('remove-target');
       final beforeRemoveIds = container.read(hostsProvider).hosts.map((h) => h.id).toList();
       final beforeRemoveRaw = prefs.getString('feather.hosts.v1');
 
-      failKeystore = true;
       await expectLater(
         () => notifier.removeHost('remove-target'),
         throwsA(isA<PlatformException>()),
@@ -1042,9 +1037,9 @@ void main() {
     });
   });
 
-  group('UpdateCheckerController v2.6.0 & rate-limit handling', () {
-    test('exposes kFeatherAppVersion 2.6.0 and per_page=30, ignores non-ratelimit 403, clamps past reset', () async {
-      expect(kFeatherAppVersion, '2.6.0');
+  group('UpdateCheckerController v2.7.0 & rate-limit handling', () {
+    test('exposes kFeatherAppVersion 2.7.0 and per_page=30, ignores non-ratelimit 403, clamps past reset', () async {
+      expect(kFeatherAppVersion, '2.7.0');
       expect(kFeatherReleasesApiUrl, contains('per_page=30'));
 
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);

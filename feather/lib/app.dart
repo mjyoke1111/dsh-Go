@@ -44,11 +44,14 @@ class _FeatherAppState extends ConsumerState<FeatherApp> with WidgetsBindingObse
     if (state == AppLifecycleState.resumed) {
       unawaited(ref.read(connectionProvider.notifier).onAppResumed());
     } else if (state == AppLifecycleState.paused) {
+      ref.read(connectionProvider.notifier).onAppPaused();
       unawaited(ref.read(draftsProvider.notifier).flushNow());
       unawaited(ref.read(chatProvider.notifier).flushCacheNow());
       unawaited(ref.read(sessionsProvider.notifier).flushCacheNow());
       PaintingBinding.instance.imageCache.clear();
+      FeatherSyntaxCache.clear();
     } else if (state == AppLifecycleState.hidden || state == AppLifecycleState.detached) {
+      ref.read(connectionProvider.notifier).onAppPaused();
       PaintingBinding.instance.imageCache.clear();
     }
   }
@@ -63,7 +66,7 @@ class _FeatherAppState extends ConsumerState<FeatherApp> with WidgetsBindingObse
 
   @override
   Widget build(BuildContext context) {
-    final themeMode = ref.watch(settingsProvider.select((s) => s.themeMode));
+    final themeMode = ref.watch(themeModeProvider);
 
     return MaterialApp(
       title: 'DSH Feather',

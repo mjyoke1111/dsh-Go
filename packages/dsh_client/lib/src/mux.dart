@@ -29,6 +29,7 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:math';
 
 import 'carrier.dart';
@@ -566,7 +567,7 @@ class MuxStream {
   final String endpoint;
   final Map<String, Object?> _payload;
   late final StreamController<Object?> _controller;
-  final List<Map<String, Object?>> _uplink = [];
+  final Queue<Map<String, Object?>> _uplink = Queue<Map<String, Object?>>();
   DshMuxLink? _carrier;
   bool _opened = false;
   bool _terminal = false;
@@ -603,6 +604,7 @@ class MuxStream {
   Future<void> cancel() async {
     if (isClosed) return;
     _cancelled = true;
+    _uplink.clear();
     _mux._pendingOpens.remove(this);
     _mux._streams.remove(streamId);
     try {
@@ -630,7 +632,7 @@ class MuxStream {
         _uplink.clear();
         return;
       }
-      final frame = _uplink.removeAt(0);
+      final frame = _uplink.removeFirst();
       if (_mux._hasExternalTracer) _mux._traceOut(frame);
       try {
         if (frame['type'] == 'item') {
@@ -667,6 +669,7 @@ class MuxStream {
   void _fail(Object error) {
     if (isClosed) return;
     _terminal = true;
+    _uplink.clear();
     _controller.addError(error);
     unawaited(_controller.close());
   }

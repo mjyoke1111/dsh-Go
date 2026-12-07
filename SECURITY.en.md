@@ -8,8 +8,8 @@ Never post exploit details, API keys, launch tokens, SSH private keys, real user
 
 | Version | Security Support |
 | --- | --- |
-| `v2.6.x` (Latest) | ✅ Supported |
-| `v2.0.x` – `v2.5.x` | ⚠️ Please upgrade to `v2.6.x` (in-place via persistent keystore) |
+| `v2.7.x` (Latest) | ✅ Supported |
+| `v2.0.x` – `v2.6.x` | ⚠️ Please upgrade to `v2.7.x` (in-place via persistent keystore) |
 | Legacy `v1.x` / `app/` | ❌ Unsupported |
 
 ## Reporting a Vulnerability Privately

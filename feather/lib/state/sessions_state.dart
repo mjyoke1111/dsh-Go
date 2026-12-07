@@ -6,12 +6,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../runtime/runtime_controller.dart';
-import 'chat_state.dart' show loadCachedPreviewSnippets, removeCachedPreviewSnippet;
+import 'chat_state.dart'
+    show loadCachedPreviewSnippets, removeCachedPreviewSnippet, removeCachedPreviewSnippets;
 import 'connection_state.dart';
 import 'hosts_state.dart';
 import 'shared_prefs_provider.dart';
 
 const String _kSessionsCacheKeyPrefix = 'feather.cache.sessions.v1.';
+const String _kLastActiveSessionKeyPrefix = 'feather.last_active_session.v1.';
 const String _kPinnedSessionsKeyPrefix = 'feather.pinned_sessions.v1.';
 const int _kMaxCachedSessions = 40;
 const Duration _kCacheSaveDebounce = Duration(milliseconds: 450);
@@ -20,6 +22,7 @@ const Duration _kCacheSaveDebounce = Duration(milliseconds: 450);
 enum SessionFilter { all, pinned, running }
 
 String _sessionsCacheKey(String hostId) => '$_kSessionsCacheKeyPrefix$hostId';
+String _lastActiveSessionKey(String hostId) => '$_kLastActiveSessionKeyPrefix$hostId';
 String _pinnedSessionsKey(String hostId) => '$_kPinnedSessionsKeyPrefix$hostId';
 
 Set<String> _readPinnedSessions(SharedPreferences? prefs, String hostId) {
@@ -157,20 +160,31 @@ Future<void> _writeSessionsCache(
   }
 }
 
-Future<void> _updateCachedLastActiveSessionId(
+String? _readLastActiveSessionId(SharedPreferences? prefs, String hostId) {
+  if (prefs == null || hostId.isEmpty) return null;
+  final key = _lastActiveSessionKey(hostId);
+  if (prefs.containsKey(key)) {
+    final raw = prefs.getString(key)?.trim();
+    return (raw != null && raw.isNotEmpty) ? raw : null;
+  }
+  // Backwards-compatible fallback to legacy field stored inside the sessions blob.
+  return _readSessionsCache(prefs, hostId).lastActiveSessionId;
+}
+
+Future<void> _writeLastActiveSessionId(
   SharedPreferences? prefs,
   String hostId,
   String? sessionId,
 ) async {
   if (prefs == null || hostId.isEmpty) return;
-  final existing = _readSessionsCache(prefs, hostId);
-  if (existing.lastActiveSessionId == sessionId) return;
-  await _writeSessionsCache(
-    prefs,
-    hostId,
-    sessions: existing.sessions,
-    lastActiveSessionId: sessionId,
-  );
+  final key = _lastActiveSessionKey(hostId);
+  final normalized = sessionId?.trim() ?? '';
+  if (prefs.containsKey(key) && prefs.getString(key) == normalized) return;
+  try {
+    await prefs.setString(key, normalized);
+  } on Object {
+    // Persistence is best-effort.
+  }
 }
 
 /// Immutable snapshot of the active host's session list and search filter.
@@ -405,7 +419,7 @@ class ActiveSessionIdController extends Notifier<String?> {
     final prefs = _tryReadSharedPrefs(ref);
     final hostId = _tryReadActiveHostId(ref);
     _ownerHostId = hostId;
-    return _readSessionsCache(prefs, hostId).lastActiveSessionId;
+    return _readLastActiveSessionId(prefs, hostId);
   }
 
   void select(String? sessionId, {String? hostId}) {
@@ -415,7 +429,7 @@ class ActiveSessionIdController extends Notifier<String?> {
     _ownerHostId = effectiveHostId;
     state = sessionId;
     final prefs = _tryReadSharedPrefs(ref);
-    unawaited(_updateCachedLastActiveSessionId(prefs, effectiveHostId, sessionId));
+    unawaited(_writeLastActiveSessionId(prefs, effectiveHostId, sessionId));
   }
 
   /// Synchronizes selection ownership to [hostId] using its cached last active
@@ -424,7 +438,7 @@ class ActiveSessionIdController extends Notifier<String?> {
     if (_ownerHostId == hostId) return;
     _ownerHostId = hostId;
     final prefs = _tryReadSharedPrefs(ref);
-    final nextSessionId = _readSessionsCache(prefs, hostId).lastActiveSessionId;
+    final nextSessionId = _readLastActiveSessionId(prefs, hostId);
     if (state != nextSessionId) {
       state = nextSessionId;
     }
@@ -471,7 +485,7 @@ class SessionsController extends Notifier<SessionsState> {
     _prefs = _tryReadSharedPrefs(ref);
     final cached = _readSessionsCache(_prefs, _boundHostId);
     _lastCachedSessions = cached.sessions;
-    _lastActiveSessionId = ref.read(activeSessionIdProvider) ?? cached.lastActiveSessionId;
+    _lastActiveSessionId = ref.read(activeSessionIdProvider) ?? _readLastActiveSessionId(_prefs, _boundHostId);
 
     ref.listen<({String hostId, DshClient? client, bool isUnauthorized})>(
       connectionProvider.select(
@@ -488,7 +502,7 @@ class SessionsController extends Notifier<SessionsState> {
           _boundHostId = next.hostId;
           final nextCache = _readSessionsCache(_prefs, next.hostId);
           _lastCachedSessions = nextCache.sessions;
-          _lastActiveSessionId = nextCache.lastActiveSessionId;
+          _lastActiveSessionId = _readLastActiveSessionId(_prefs, next.hostId);
           ref.read(activeSessionIdProvider.notifier).syncToHost(next.hostId);
         }
 
@@ -508,7 +522,6 @@ class SessionsController extends Notifier<SessionsState> {
     ref.listen<String?>(activeSessionIdProvider, (previous, next) {
       if (previous == next) return;
       _lastActiveSessionId = next;
-      _scheduleCacheSave();
     });
 
     ref.onDispose(() {
@@ -689,8 +702,8 @@ class SessionsController extends Notifier<SessionsState> {
         for (final id in _archivedIds)
           if (!previousArchived.contains(id)) id,
       };
-      for (final id in toClean) {
-        unawaited(removeCachedPreviewSnippet(_prefs, _boundHostId, id));
+      if (toClean.isNotEmpty) {
+        unawaited(removeCachedPreviewSnippets(_prefs, _boundHostId, toClean));
       }
     }
 
@@ -973,6 +986,14 @@ class SessionsController extends Notifier<SessionsState> {
         projections: existing.projections.withValue('title', title, existing.projections.asOfSeq + 1),
       ),
     );
+  }
+
+  /// Locally upserts a known [SessionSummary] (e.g. immediately after local
+  /// session creation or fork) without issuing a full `listSessions()` RPC.
+  void upsertLocalSession(SessionSummary summary, {String? hostId}) {
+    if (hostId != null && hostId != _boundHostId) return;
+    if (summary.isSubagent || _archivedIds.contains(summary.sessionId)) return;
+    _upsertSession(summary);
   }
 
   void _upsertSession(SessionSummary summary) {

@@ -24,6 +24,7 @@ import 'package:dartssh2/src/ssh_kex_utils.dart';
 import 'package:dartssh2/src/ssh_packet.dart';
 import 'package:dartssh2/src/utils/int.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
+import 'package:dartssh2/src/utils/fast_aes_gcm.dart';
 import 'package:dartssh2/src/utils/list.dart';
 import 'package:dartssh2/src/utils/openssh_chacha20_poly1305.dart';
 import 'package:dartssh2/src/message/msg_ext_info.dart';
@@ -330,11 +331,27 @@ class SSHTransport {
   /// OpenSSH ChaCha20-Poly1305 context for packets received from the other side.
   OpenSSHChaCha20Poly1305? _remoteChaChaCipher;
 
-  /// Reusable AES-GCM cipher for outgoing AEAD packets.
-  GCMBlockCipher? _localAeadCipher;
+  /// Cached decrypted packet length for an incomplete incoming
+  /// ChaCha20-Poly1305 packet so fragmented TCP segments do not re-decrypt the
+  /// 4-byte length header on every segment arrival.
+  int? _pendingChaChaPacketLength;
+  int? _pendingChaChaPacketSN;
 
-  /// Reusable AES-GCM cipher for incoming AEAD packets.
-  GCMBlockCipher? _remoteAeadCipher;
+  /// Reusable pre-keyed AES-GCM cipher for outgoing AEAD packets.
+  FastAesGcmCipher? _localAeadCipher;
+  Uint8List? _localAeadCipherKey;
+
+  /// Reusable pre-keyed AES-GCM cipher for incoming AEAD packets.
+  FastAesGcmCipher? _remoteAeadCipher;
+  Uint8List? _remoteAeadCipherKey;
+
+  /// Reusable 12-byte scratch buffers for AEAD nonce derivation.
+  final Uint8List _localAeadNonce = Uint8List(12);
+  late final ByteData _localAeadNonceView =
+      ByteData.sublistView(_localAeadNonce);
+  final Uint8List _remoteAeadNonce = Uint8List(12);
+  late final ByteData _remoteAeadNonceView =
+      ByteData.sublistView(_remoteAeadNonce);
 
   /// The cipher key derived for encrypting outgoing data.
   Uint8List? _localCipherKey;
@@ -417,8 +434,16 @@ class SSHTransport {
   List<String>? get serverSigAlgs => _serverSigAlgs;
   List<String>? _serverSigAlgs;
 
+  /// Maximum total payload bytes buffered while waiting for a key exchange to
+  /// finish. Prevents unbounded memory growth (OOM) if a peer stalls rekey
+  /// indefinitely while the application continues sending data.
+  static const int maxRekeyPendingBytes = 16 * 1024 * 1024;
+
   /// Packets queued during key exchange that will be sent after NEW_KEYS
   final List<Uint8List> _rekeyPendingPackets = [];
+
+  /// Total payload bytes currently buffered in [_rekeyPendingPackets].
+  int _rekeyPendingBytes = 0;
 
   /// Completes when the key exchange a [rekey] call is waiting on reaches
   /// SSH_MSG_NEWKEYS, or with an error if the connection ends first.
@@ -439,7 +464,16 @@ class SSHTransport {
     }
 
     if (_kexInProgress && !_shouldBypassRekeyBuffer(data)) {
+      if (_rekeyPendingBytes + data.length > maxRekeyPendingBytes) {
+        final error = SSHStateError(
+          'Rekey pending buffer exceeded $maxRekeyPendingBytes bytes; '
+          'peer did not complete key exchange in time',
+        );
+        closeWithError(error);
+        throw error;
+      }
       _rekeyPendingPackets.add(Uint8List.fromList(data));
+      _rekeyPendingBytes += data.length;
       return;
     }
 
@@ -513,10 +547,10 @@ class SSHTransport {
       payloadToEncrypt.setRange(1, 1 + data.length, data); // Copy data
 
       // Add random padding (RFC 4253 §6 requires it).
-      payloadToEncrypt.setRange(
+      fillRandomBytes(
+        payloadToEncrypt,
         1 + data.length,
-        packetLength,
-        randomBytes(adjustedPaddingLength),
+        adjustedPaddingLength,
       );
 
       // Verify that the payload length is a multiple of the block size
@@ -582,48 +616,59 @@ class SSHTransport {
       OpenSSHChaCha20Poly1305.blockSize,
     );
     final packetLength = 1 + data.length + paddingLength;
-    final packet = Uint8List(4 + packetLength);
-    ByteData.sublistView(packet, 0, 4).setUint32(0, packetLength);
-    packet[4] = paddingLength;
-    packet.setRange(5, 5 + data.length, data);
-    packet.setRange(
-      5 + data.length,
-      packet.length,
-      randomBytes(paddingLength),
-    );
+    final plaintextLength = 4 + packetLength;
+    final out = Uint8List(plaintextLength + OpenSSHChaCha20Poly1305.tagSize);
+    out[0] = (packetLength >>> 24) & 0xff;
+    out[1] = (packetLength >>> 16) & 0xff;
+    out[2] = (packetLength >>> 8) & 0xff;
+    out[3] = packetLength & 0xff;
+    out[4] = paddingLength;
+    out.setRange(5, 5 + data.length, data);
+    fillRandomBytes(out, 5 + data.length, paddingLength);
 
-    _writeSocket(cipher.encryptPacket(packet, _localPacketSN.value));
+    cipher.encryptPacketInPlace(out, plaintextLength, _localPacketSN.value);
+    _writeSocket(out);
   }
 
   /// Sends a packet encrypted using AEAD (e.g. AES-GCM).
   ///
-  /// Constructs the packet length and padding, generates random padding bytes,
-  /// encrypts the payload with GCM, and writes the packet to the socket.
+  /// Constructs the packet length and padding directly into the final output
+  /// buffer, generates random padding bytes, encrypts in place with the
+  /// pre-keyed [FastAesGcmCipher], and writes the packet to the socket.
   void _sendAeadPacket(Uint8List data, SSHCipherType cipherType) {
     final paddingLength =
         _alignedPaddingLength(data.length, cipherType.blockSize);
     final packetLength = 1 + data.length + paddingLength;
+    final tagLength = cipherType.aeadTagSize;
 
-    final aad = Uint8List(4)..buffer.asByteData().setUint32(0, packetLength);
+    final out = Uint8List(4 + packetLength + tagLength);
+    out[0] = (packetLength >>> 24) & 0xff;
+    out[1] = (packetLength >>> 16) & 0xff;
+    out[2] = (packetLength >>> 8) & 0xff;
+    out[3] = packetLength & 0xff;
+    out[4] = paddingLength;
+    out.setRange(5, 5 + data.length, data);
+    // RFC 4253 §6 requires the padding to consist of random bytes.
+    fillRandomBytes(out, 5 + data.length, paddingLength);
 
-    final plaintext = Uint8List(packetLength)
-      ..[0] = paddingLength
-      ..setRange(1, 1 + data.length, data)
-      // RFC 4253 §6 requires the padding to consist of random bytes.
-      ..setRange(1 + data.length, packetLength, randomBytes(paddingLength));
-
-    final encrypted = _processAead(
-      key: _localCipherKey!,
-      iv: _localIV!,
-      sequence: _localAeadPacketCount++,
-      aad: aad,
-      input: plaintext,
-      forEncryption: true,
+    final cipher = _getLocalAeadCipher(_localCipherKey!);
+    _writeNonceForSequence(
+      _localIV!,
+      _localAeadPacketCount++,
+      _localAeadNonce,
+      _localAeadNonceView,
     );
-
-    final out = Uint8List(4 + encrypted.length)
-      ..setRange(0, 4, aad)
-      ..setRange(4, 4 + encrypted.length, encrypted);
+    cipher.encryptInto(
+      nonce: _localAeadNonce,
+      aad: out,
+      aadOffset: 0,
+      aadLength: 4,
+      input: out,
+      inputOffset: 4,
+      inputLength: packetLength,
+      output: out,
+      outputOffset: 4,
+    );
 
     _writeSocket(out);
   }
@@ -634,42 +679,50 @@ class SSHTransport {
     return paddingLength < 4 ? paddingLength + align : paddingLength;
   }
 
-  /// Encrypts or decrypts [input] using the AES-GCM AEAD block cipher.
-  Uint8List _processAead({
-    required Uint8List key,
-    required Uint8List iv,
-    required int sequence,
-    required Uint8List aad,
-    required Uint8List input,
-    required bool forEncryption,
-  }) {
-    final cipher = forEncryption
-        ? (_localAeadCipher ??= GCMBlockCipher(AESEngine()))
-        : (_remoteAeadCipher ??= GCMBlockCipher(AESEngine()));
-    final nonce = _nonceForSequence(iv, sequence);
-    cipher.init(
-      forEncryption,
-      AEADParameters(KeyParameter(key), 128, nonce, aad),
-    );
-    return cipher.process(input);
+  FastAesGcmCipher _getLocalAeadCipher(Uint8List key) {
+    final existing = _localAeadCipher;
+    if (existing != null && identical(_localAeadCipherKey, key)) {
+      return existing;
+    }
+    _localAeadCipherKey = key;
+    return _localAeadCipher = FastAesGcmCipher(key);
   }
 
-  /// Generates the AEAD nonce for a given [iv] and packet [sequence] number.
-  ///
-  /// XORs or appends the sequence number to the IV as specified by the cipher.
-  Uint8List _nonceForSequence(Uint8List iv, int sequence) {
+  FastAesGcmCipher _getRemoteAeadCipher(Uint8List key) {
+    final existing = _remoteAeadCipher;
+    if (existing != null && identical(_remoteAeadCipherKey, key)) {
+      return existing;
+    }
+    _remoteAeadCipherKey = key;
+    return _remoteAeadCipher = FastAesGcmCipher(key);
+  }
+
+  void _writeNonceForSequence(
+    Uint8List iv,
+    int sequence,
+    Uint8List out,
+    ByteData outView,
+  ) {
     if (iv.length != 12) {
       throw ArgumentError.value(iv, 'iv', 'AEAD IV must be 12 bytes long');
     }
 
-    final nonce = Uint8List.fromList(iv);
-    final view = ByteData.sublistView(nonce);
+    out.setRange(0, 12, iv);
     // Two 32-bit words with carry rather than getUint64/setUint64 (which
     // throw when compiled to JavaScript): see utils/int.dart. This also
     // sidesteps combining the counter into a single int, which matters
     // here because the counter is derived from key material and routinely
     // has its top bit set.
-    view.addToUint64Split(4, sequence);
+    outView.addToUint64Split(4, sequence);
+  }
+
+  /// Generates the AEAD nonce for a given [iv] and packet [sequence] number.
+  ///
+  /// Retained for mirror-based AEAD unit tests (`ssh_transport_aead_test.dart`).
+  // ignore: unused_element
+  Uint8List _nonceForSequence(Uint8List iv, int sequence) {
+    final nonce = Uint8List(12);
+    _writeNonceForSequence(iv, sequence, nonce, ByteData.sublistView(nonce));
     return nonce;
   }
 
@@ -679,6 +732,10 @@ class SSHTransport {
     if (isClosed) return;
     _socketSubscription?.cancel();
     _socketSubscription = null;
+    _pendingChaChaPacketLength = null;
+    _pendingChaChaPacketSN = null;
+    _rekeyPendingPackets.clear();
+    _rekeyPendingBytes = 0;
     _closeCompression();
     _doneCompleter.complete();
     _failPendingRekey(
@@ -699,6 +756,10 @@ class SSHTransport {
     if (isClosed) return;
     _socketSubscription?.cancel();
     _socketSubscription = null;
+    _pendingChaChaPacketLength = null;
+    _pendingChaChaPacketSN = null;
+    _rekeyPendingPackets.clear();
+    _rekeyPendingBytes = 0;
     _closeCompression();
     _doneCompleter.completeError(error, stackTrace ?? StackTrace.current);
     _failPendingRekey(error, stackTrace ?? StackTrace.current);
@@ -935,30 +996,42 @@ class SSHTransport {
     }
 
     final cipher = _remoteChaChaCipher!;
-    final packetLength = cipher.decryptPacketLength(
-      _buffer.view(0, OpenSSHChaCha20Poly1305.encryptedLengthSize),
-      _remotePacketSN.value,
-    );
-    _verifyPacketLength(packetLength);
-    if (packetLength % OpenSSHChaCha20Poly1305.blockSize != 0) {
-      throw SSHPacketError(
-        'Invalid packet alignment: $packetLength is not a multiple of '
-        '${OpenSSHChaCha20Poly1305.blockSize}',
+    final sequenceNumber = _remotePacketSN.value;
+    final int packetLength;
+    if (_pendingChaChaPacketLength != null &&
+        _pendingChaChaPacketSN == sequenceNumber) {
+      packetLength = _pendingChaChaPacketLength!;
+    } else {
+      packetLength = cipher.decryptPacketLength(
+        _buffer.view(0, OpenSSHChaCha20Poly1305.encryptedLengthSize),
+        sequenceNumber,
       );
+      _verifyPacketLength(packetLength);
+      if (packetLength % OpenSSHChaCha20Poly1305.blockSize != 0) {
+        throw SSHPacketError(
+          'Invalid packet alignment: $packetLength is not a multiple of '
+          '${OpenSSHChaCha20Poly1305.blockSize}',
+        );
+      }
     }
 
     final encryptedPacketLength = OpenSSHChaCha20Poly1305.encryptedLengthSize +
         packetLength +
         OpenSSHChaCha20Poly1305.tagSize;
     if (_buffer.length < encryptedPacketLength) {
+      _pendingChaChaPacketLength = packetLength;
+      _pendingChaChaPacketSN = sequenceNumber;
       return null;
     }
+
+    _pendingChaChaPacketLength = null;
+    _pendingChaChaPacketSN = null;
 
     late Uint8List packet;
     try {
       packet = cipher.decryptPacket(
         _buffer.view(0, encryptedPacketLength),
-        _remotePacketSN.value,
+        sequenceNumber,
       );
     } on InvalidCipherTextException {
       throw SSHPacketError('AEAD authentication failed');
@@ -1176,19 +1249,24 @@ class SSHTransport {
     }
 
     // Views are safe here: aad and encryptedInput (ciphertext || tag) are
-    // contiguous in _buffer and only read synchronously by _processAead below.
+    // contiguous in _buffer and only read synchronously by cipher.decrypt below.
     final aad = _buffer.consumeView(4);
     final encryptedInput = _buffer.consumeView(packetLength + tagLength);
 
+    final cipher = _getRemoteAeadCipher(_remoteCipherKey!);
+    _writeNonceForSequence(
+      _remoteIV!,
+      _remoteAeadPacketCount++,
+      _remoteAeadNonce,
+      _remoteAeadNonceView,
+    );
+
     late Uint8List plaintext;
     try {
-      plaintext = _processAead(
-        key: _remoteCipherKey!,
-        iv: _remoteIV!,
-        sequence: _remoteAeadPacketCount++,
+      plaintext = cipher.decrypt(
+        nonce: _remoteAeadNonce,
         aad: aad,
-        input: encryptedInput,
-        forEncryption: false,
+        ciphertextAndTag: encryptedInput,
       );
     } on InvalidCipherTextException {
       throw SSHPacketError('AEAD authentication failed');
@@ -1311,6 +1389,7 @@ class SSHTransport {
       _localMacType = null;
       _localChaChaCipher = chachaCipher;
       _localAeadCipher = null;
+      _localAeadCipherKey = null;
       _localCipherKey = null;
       _localIV = null;
       _encryptCipher = null;
@@ -1332,7 +1411,8 @@ class SSHTransport {
       _localCipherType = cipherType;
       _localMacType = null;
       _localChaChaCipher = null;
-      _localAeadCipher = GCMBlockCipher(AESEngine());
+      _localAeadCipher = FastAesGcmCipher(cipherKey);
+      _localAeadCipherKey = cipherKey;
       _localCipherKey = cipherKey;
       _localIV = iv;
       _encryptCipher = null;
@@ -1360,6 +1440,7 @@ class SSHTransport {
     _localMacType = macType;
     _localChaChaCipher = null;
     _localAeadCipher = null;
+    _localAeadCipherKey = null;
     _localCipherKey = cipherKey;
     _localIV = iv;
     _encryptCipher = encryptCipher;
@@ -1372,6 +1453,9 @@ class SSHTransport {
     final cipherType = isClient ? _serverCipherType : _clientCipherType;
     if (cipherType == null) throw StateError('No cipher type selected');
 
+    _pendingChaChaPacketLength = null;
+    _pendingChaChaPacketSN = null;
+
     if (cipherType == SSHCipherType.chacha20poly1305) {
       final key = _deriveKey(
         isClient ? SSHDeriveKeyType.serverKey : SSHDeriveKeyType.clientKey,
@@ -1383,6 +1467,7 @@ class SSHTransport {
       _remoteMacType = null;
       _remoteChaChaCipher = chachaCipher;
       _remoteAeadCipher = null;
+      _remoteAeadCipherKey = null;
       _remoteCipherKey = null;
       _remoteIV = null;
       _decryptCipher = null;
@@ -1404,7 +1489,8 @@ class SSHTransport {
       _remoteCipherType = cipherType;
       _remoteMacType = null;
       _remoteChaChaCipher = null;
-      _remoteAeadCipher = GCMBlockCipher(AESEngine());
+      _remoteAeadCipher = FastAesGcmCipher(cipherKey);
+      _remoteAeadCipherKey = cipherKey;
       _remoteCipherKey = cipherKey;
       _remoteIV = iv;
       _decryptCipher = null;
@@ -1432,6 +1518,7 @@ class SSHTransport {
     _remoteMacType = macType;
     _remoteChaChaCipher = null;
     _remoteAeadCipher = null;
+    _remoteAeadCipherKey = null;
     _remoteCipherKey = cipherKey;
     _remoteIV = iv;
     _decryptCipher = decryptCipher;
@@ -2095,7 +2182,9 @@ class SSHTransport {
     // Flush any pending packets
     final pending = List<Uint8List>.from(_rekeyPendingPackets);
     _rekeyPendingPackets.clear();
+    _rekeyPendingBytes = 0;
     for (final packet in pending) {
+      if (isClosed) break;
       sendPacket(packet);
     }
 

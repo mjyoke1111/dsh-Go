@@ -10,10 +10,29 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__aarch64__) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#define FEATHER_ARM64_CRYPTO_CAPABLE 1
+#include <arm_neon.h>
+#include <sys/auxv.h>
+#ifndef HWCAP_SHA2
+#define HWCAP_SHA2 (1UL << 6)
+#endif
+#if defined(__clang__)
+#define FEATHER_TARGET_CRYPTO __attribute__((target("crypto"), noinline))
+#elif defined(__GNUC__)
+#define FEATHER_TARGET_CRYPTO __attribute__((target("+crypto"), noinline))
+#else
+#define FEATHER_TARGET_CRYPTO
+#endif
+#else
+#define FEATHER_ARM64_CRYPTO_CAPABLE 0
+#endif
 
 /* =========================================================================
  * Minimal Zstandard Streaming Decoder ABI (implemented in zstddeclib.c)
@@ -48,7 +67,7 @@ extern size_t ZSTD_DStreamOutSize(void);
 
 #define TAR_BLOCK_SIZE            512u
 #define SPARSE_PAGE_SIZE          4096u
-#define IO_CHUNK_SIZE             (256u * 1024u)
+#define IO_CHUNK_SIZE             (512u * 1024u)
 #define SMALL_FILE_THRESHOLD      (256u * 1024u)
 #define WRITER_BUDGET_BYTES       (16u * 1024u * 1024u)
 #define WRITER_MIN_BUDGET_UNIT    4096u
@@ -64,6 +83,10 @@ extern size_t ZSTD_DStreamOutSize(void);
 #define MAX_DELETE_DEPTH          256
 #define RESOLVE_ARENA_SIZE        (32u * 1024u)
 #define MAX_POOLED_PER_BUCKET     64u
+#define DIRFD_CACHE_MAX_DEFAULT   64u
+#define DIRFD_CACHE_MIN           8u
+#define DIRFD_HASH_BUCKETS        128u
+#define DIR_FLAG_NEWLY_CREATED    1u
 
 #define NUM_BUF_BUCKETS           4u
 static const size_t kBucketSizes[NUM_BUF_BUCKETS] = {
@@ -94,6 +117,14 @@ static int open_retry(const char *path, int flags, mode_t mode) {
     int fd;
     do {
         fd = open(path, flags, mode);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+static int openat_retry(int dirfd, const char *path, int flags, mode_t mode) {
+    int fd;
+    do {
+        fd = openat(dirfd, path, flags, mode);
     } while (fd < 0 && errno == EINTR);
     return fd;
 }
@@ -258,6 +289,101 @@ static void sha256_compress(uint32_t state[8], const uint8_t block[64]) {
     state[7] += h;
 }
 
+#if FEATHER_ARM64_CRYPTO_CAPABLE
+static int sha256_arm64_hw_supported(void) {
+    /* 0 = uninitialized, 1 = unsupported, 2 = supported */
+    static int cached = 0;
+    int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (val != 0) {
+        return val == 2;
+    }
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    int res = ((hwcap & (unsigned long)HWCAP_SHA2) != 0UL) ? 2 : 1;
+    __atomic_store_n(&cached, res, __ATOMIC_RELAXED);
+    return res == 2;
+}
+
+FEATHER_TARGET_CRYPTO
+static void sha256_compress_blocks_arm64(uint32_t state[8], const uint8_t *p, size_t nblocks) {
+    uint32x4_t abcd = vld1q_u32(&state[0]);
+    uint32x4_t efgh = vld1q_u32(&state[4]);
+
+    while (nblocks-- > 0u) {
+        uint32x4_t abcd_save = abcd;
+        uint32x4_t efgh_save = efgh;
+
+        uint32x4_t msg0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 0u)));
+        uint32x4_t msg1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16u)));
+        uint32x4_t msg2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 32u)));
+        uint32x4_t msg3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 48u)));
+        p += 64u;
+
+        uint32x4_t tmp, wk;
+
+#define FEATHER_SHA256_ROUND4(msg, k_idx) do {                \
+        wk = vaddq_u32((msg), vld1q_u32(&kSha256K[(k_idx)])); \
+        tmp = abcd;                                           \
+        abcd = vsha256hq_u32(abcd, efgh, wk);                 \
+        efgh = vsha256h2q_u32(efgh, tmp, wk);                 \
+    } while (0)
+
+#define FEATHER_SHA256_SCHED(m0, m1, m2, m3) do {             \
+        (m0) = vsha256su0q_u32((m0), (m1));                   \
+        (m0) = vsha256su1q_u32((m0), (m2), (m3));             \
+    } while (0)
+
+        /* Rounds 0..15 + schedule 16..31 */
+        FEATHER_SHA256_ROUND4(msg0, 0u);  FEATHER_SHA256_SCHED(msg0, msg1, msg2, msg3);
+        FEATHER_SHA256_ROUND4(msg1, 4u);  FEATHER_SHA256_SCHED(msg1, msg2, msg3, msg0);
+        FEATHER_SHA256_ROUND4(msg2, 8u);  FEATHER_SHA256_SCHED(msg2, msg3, msg0, msg1);
+        FEATHER_SHA256_ROUND4(msg3, 12u); FEATHER_SHA256_SCHED(msg3, msg0, msg1, msg2);
+
+        /* Rounds 16..31 + schedule 32..47 */
+        FEATHER_SHA256_ROUND4(msg0, 16u); FEATHER_SHA256_SCHED(msg0, msg1, msg2, msg3);
+        FEATHER_SHA256_ROUND4(msg1, 20u); FEATHER_SHA256_SCHED(msg1, msg2, msg3, msg0);
+        FEATHER_SHA256_ROUND4(msg2, 24u); FEATHER_SHA256_SCHED(msg2, msg3, msg0, msg1);
+        FEATHER_SHA256_ROUND4(msg3, 28u); FEATHER_SHA256_SCHED(msg3, msg0, msg1, msg2);
+
+        /* Rounds 32..47 + schedule 48..63 */
+        FEATHER_SHA256_ROUND4(msg0, 32u); FEATHER_SHA256_SCHED(msg0, msg1, msg2, msg3);
+        FEATHER_SHA256_ROUND4(msg1, 36u); FEATHER_SHA256_SCHED(msg1, msg2, msg3, msg0);
+        FEATHER_SHA256_ROUND4(msg2, 40u); FEATHER_SHA256_SCHED(msg2, msg3, msg0, msg1);
+        FEATHER_SHA256_ROUND4(msg3, 44u); FEATHER_SHA256_SCHED(msg3, msg0, msg1, msg2);
+
+        /* Rounds 48..63 */
+        FEATHER_SHA256_ROUND4(msg0, 48u);
+        FEATHER_SHA256_ROUND4(msg1, 52u);
+        FEATHER_SHA256_ROUND4(msg2, 56u);
+        FEATHER_SHA256_ROUND4(msg3, 60u);
+
+#undef FEATHER_SHA256_ROUND4
+#undef FEATHER_SHA256_SCHED
+
+        abcd = vaddq_u32(abcd, abcd_save);
+        efgh = vaddq_u32(efgh, efgh_save);
+    }
+
+    vst1q_u32(&state[0], abcd);
+    vst1q_u32(&state[4], efgh);
+}
+#endif
+
+static void sha256_compress_blocks(uint32_t state[8], const uint8_t *p, size_t nblocks) {
+    if (nblocks == 0u) {
+        return;
+    }
+#if FEATHER_ARM64_CRYPTO_CAPABLE
+    if (sha256_arm64_hw_supported()) {
+        sha256_compress_blocks_arm64(state, p, nblocks);
+        return;
+    }
+#endif
+    while (nblocks-- > 0u) {
+        sha256_compress(state, p);
+        p += 64u;
+    }
+}
+
 void feather_sha256_init(feather_sha256_ctx_t *ctx) {
     if (ctx == NULL) {
         return;
@@ -289,16 +415,17 @@ void feather_sha256_update(feather_sha256_ctx_t *ctx, const void *data, size_t l
             return;
         }
         memcpy(ctx->block + ctx->block_len, p, need);
-        sha256_compress(ctx->state, ctx->block);
+        sha256_compress_blocks(ctx->state, ctx->block, 1u);
         ctx->block_len = 0u;
         p += need;
         len -= need;
     }
 
-    while (len >= 64u) {
-        sha256_compress(ctx->state, p);
-        p += 64u;
-        len -= 64u;
+    if (len >= 64u) {
+        size_t nblocks = len / 64u;
+        sha256_compress_blocks(ctx->state, p, nblocks);
+        p += nblocks * 64u;
+        len -= nblocks * 64u;
     }
 
     if (len > 0u) {
@@ -318,7 +445,7 @@ void feather_sha256_final(feather_sha256_ctx_t *ctx, uint8_t digest_out[32]) {
         if (ctx->block_len < 64u) {
             memset(ctx->block + ctx->block_len, 0, 64u - ctx->block_len);
         }
-        sha256_compress(ctx->state, ctx->block);
+        sha256_compress_blocks(ctx->state, ctx->block, 1u);
         ctx->block_len = 0u;
     }
     if (ctx->block_len < 56u) {
@@ -326,7 +453,7 @@ void feather_sha256_final(feather_sha256_ctx_t *ctx, uint8_t digest_out[32]) {
     }
     sha256_store_be32(ctx->block + 56u, (uint32_t)(bit_len >> 32u));
     sha256_store_be32(ctx->block + 60u, (uint32_t)(bit_len & 0xFFFFFFFFu));
-    sha256_compress(ctx->state, ctx->block);
+    sha256_compress_blocks(ctx->state, ctx->block, 1u);
 
     for (size_t i = 0; i < 8u; i++) {
         sha256_store_be32(digest_out + i * 4u, ctx->state[i]);
@@ -403,6 +530,7 @@ typedef struct {
     char *key;
     uint64_t hash;
     size_t len;
+    uint8_t flags;
 } strset_slot_t;
 
 typedef struct {
@@ -482,7 +610,7 @@ static int strset_rehash(strset_t *set, size_t new_cap) {
     return 0;
 }
 
-static int strset_contains(const strset_t *set, const char *key, size_t len) {
+static int strset_get_flags(const strset_t *set, const char *key, size_t len, uint8_t *flags_out) {
     if (set->count == 0 || set->cap == 0) {
         return 0;
     }
@@ -498,14 +626,21 @@ static int strset_contains(const strset_t *set, const char *key, size_t len) {
             slot->hash == h &&
             slot->len == len &&
             memcmp(slot->key, key, len) == 0) {
+            if (flags_out != NULL) {
+                *flags_out = slot->flags;
+            }
             return 1;
         }
         idx = (idx + 1u) & mask;
     }
 }
 
+static int strset_contains(const strset_t *set, const char *key, size_t len) {
+    return strset_get_flags(set, key, len, NULL);
+}
+
 /* Returns 1 if newly inserted, 0 if already present, -1 on OOM. */
-static int strset_add(strset_t *set, const char *key, size_t len) {
+static int strset_add_flags(strset_t *set, const char *key, size_t len, uint8_t flags) {
     if (set->cap == 0) {
         if (strset_init(set, 64u) != 0) {
             return -1;
@@ -541,6 +676,7 @@ static int strset_add(strset_t *set, const char *key, size_t len) {
             set->slots[dst].key = dup;
             set->slots[dst].hash = h;
             set->slots[dst].len = len;
+            set->slots[dst].flags = flags;
             set->count++;
             return 1;
         }
@@ -553,6 +689,10 @@ static int strset_add(strset_t *set, const char *key, size_t len) {
         }
         idx = (idx + 1u) & mask;
     }
+}
+
+static int strset_add(strset_t *set, const char *key, size_t len) {
+    return strset_add_flags(set, key, len, 0u);
 }
 
 static void strset_evict_prefix(strset_t *set, const char *prefix, size_t prefix_len) {
@@ -571,10 +711,266 @@ static void strset_evict_prefix(strset_t *set, const char *prefix, size_t prefix
             slot->key = STRSET_TOMBSTONE;
             slot->len = 0;
             slot->hash = 0;
+            slot->flags = 0u;
             set->count--;
             set->tombstones++;
         }
     }
+}
+
+/* =========================================================================
+ * Refcounted Directory FD LRU Cache (openat/mkdirat/symlinkat/fstatat/unlinkat)
+ * ========================================================================= */
+
+typedef struct dirfd_entry {
+    int fd;
+    int refcount;                /* atomic refcount: 1 owned by cache + 1 per in-flight writer job */
+    char *path;
+    size_t path_len;
+    uint64_t hash;
+    struct dirfd_entry *lru_prev;
+    struct dirfd_entry *lru_next;
+    struct dirfd_entry *hash_next;
+} dirfd_entry_t;
+
+typedef struct {
+    dirfd_entry_t *buckets[DIRFD_HASH_BUCKETS];
+    dirfd_entry_t *lru_head;
+    dirfd_entry_t *lru_tail;
+    size_t count;
+    size_t max_entries;
+} dirfd_cache_t;
+
+static inline void dirfd_entry_retain(dirfd_entry_t *e) {
+    if (e != NULL) {
+        __atomic_fetch_add(&e->refcount, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void dirfd_entry_release(dirfd_entry_t *e) {
+    if (e == NULL) {
+        return;
+    }
+    if (__atomic_sub_fetch(&e->refcount, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (e->fd >= 0) {
+            close(e->fd);
+            e->fd = -1;
+        }
+        free(e->path);
+        free(e);
+    }
+}
+
+static void dirfd_cache_init(dirfd_cache_t *cache) {
+    memset(cache, 0, sizeof(*cache));
+    size_t cap = DIRFD_CACHE_MAX_DEFAULT;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        size_t by_rlim = (size_t)(rl.rlim_cur / 8u);
+        if (by_rlim < cap) {
+            cap = by_rlim;
+        }
+    }
+    if (cap < DIRFD_CACHE_MIN) {
+        cap = DIRFD_CACHE_MIN;
+    }
+    cache->max_entries = cap;
+}
+
+static void dirfd_cache_unlink(dirfd_cache_t *cache, dirfd_entry_t *e) {
+    size_t b = (size_t)(e->hash & (DIRFD_HASH_BUCKETS - 1u));
+    dirfd_entry_t **pp = &cache->buckets[b];
+    while (*pp != NULL) {
+        if (*pp == e) {
+            *pp = e->hash_next;
+            break;
+        }
+        pp = &(*pp)->hash_next;
+    }
+    e->hash_next = NULL;
+
+    if (e->lru_prev != NULL) {
+        e->lru_prev->lru_next = e->lru_next;
+    } else if (cache->lru_head == e) {
+        cache->lru_head = e->lru_next;
+    }
+    if (e->lru_next != NULL) {
+        e->lru_next->lru_prev = e->lru_prev;
+    } else if (cache->lru_tail == e) {
+        cache->lru_tail = e->lru_prev;
+    }
+    e->lru_prev = NULL;
+    e->lru_next = NULL;
+    if (cache->count > 0u) {
+        cache->count--;
+    }
+}
+
+static void dirfd_cache_move_to_head(dirfd_cache_t *cache, dirfd_entry_t *e) {
+    if (cache->lru_head == e) {
+        return;
+    }
+    if (e->lru_prev != NULL) {
+        e->lru_prev->lru_next = e->lru_next;
+    }
+    if (e->lru_next != NULL) {
+        e->lru_next->lru_prev = e->lru_prev;
+    } else if (cache->lru_tail == e) {
+        cache->lru_tail = e->lru_prev;
+    }
+    e->lru_prev = NULL;
+    e->lru_next = cache->lru_head;
+    if (cache->lru_head != NULL) {
+        cache->lru_head->lru_prev = e;
+    } else {
+        cache->lru_tail = e;
+    }
+    cache->lru_head = e;
+}
+
+static void dirfd_cache_evict_tail(dirfd_cache_t *cache) {
+    dirfd_entry_t *victim = cache->lru_tail;
+    if (victim == NULL) {
+        return;
+    }
+    dirfd_cache_unlink(cache, victim);
+    dirfd_entry_release(victim);
+}
+
+static dirfd_entry_t *dirfd_cache_lookup(dirfd_cache_t *cache, const char *path, size_t len) {
+    if (cache->count == 0u || path == NULL || len == 0u) {
+        return NULL;
+    }
+    uint64_t h = fnv1a_hash(path, len);
+    size_t b = (size_t)(h & (DIRFD_HASH_BUCKETS - 1u));
+    for (dirfd_entry_t *cur = cache->buckets[b]; cur != NULL; cur = cur->hash_next) {
+        if (cur->hash == h && cur->path_len == len && memcmp(cur->path, path, len) == 0) {
+            dirfd_cache_move_to_head(cache, cur);
+            return cur;
+        }
+    }
+    return NULL;
+}
+
+static dirfd_entry_t *dirfd_cache_get_or_open(dirfd_cache_t *cache, const char *path, size_t len) {
+    if (cache->max_entries == 0u || path == NULL || len == 0u || len >= FEATHER_PATH_MAX) {
+        return NULL;
+    }
+    dirfd_entry_t *hit = dirfd_cache_lookup(cache, path, len);
+    if (hit != NULL) {
+        return hit;
+    }
+
+    char path_buf[FEATHER_PATH_MAX];
+    const char *open_path = path;
+    if (path[len] != '\0') {
+        memcpy(path_buf, path, len);
+        path_buf[len] = '\0';
+        open_path = path_buf;
+    }
+
+    int fd = open_retry(open_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0 && (errno == EMFILE || errno == ENFILE) && cache->count > 0u) {
+        size_t evict_n = (cache->count + 1u) / 2u;
+        for (size_t i = 0u; i < evict_n; i++) {
+            dirfd_cache_evict_tail(cache);
+        }
+        fd = open_retry(open_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    }
+    if (fd < 0) {
+        return NULL;
+    }
+
+    dirfd_entry_t *e = (dirfd_entry_t *)calloc(1u, sizeof(dirfd_entry_t));
+    char *dup = (char *)malloc(len + 1u);
+    if (e == NULL || dup == NULL) {
+        free(e);
+        free(dup);
+        close(fd);
+        return NULL;
+    }
+    memcpy(dup, open_path, len);
+    dup[len] = '\0';
+
+    if (cache->count >= cache->max_entries) {
+        dirfd_cache_evict_tail(cache);
+    }
+
+    uint64_t h = fnv1a_hash(dup, len);
+    size_t b = (size_t)(h & (DIRFD_HASH_BUCKETS - 1u));
+    e->fd = fd;
+    e->refcount = 1;
+    e->path = dup;
+    e->path_len = len;
+    e->hash = h;
+    e->hash_next = cache->buckets[b];
+    cache->buckets[b] = e;
+    e->lru_prev = NULL;
+    e->lru_next = cache->lru_head;
+    if (cache->lru_head != NULL) {
+        cache->lru_head->lru_prev = e;
+    } else {
+        cache->lru_tail = e;
+    }
+    cache->lru_head = e;
+    cache->count++;
+    return e;
+}
+
+static void dirfd_cache_evict_prefix(dirfd_cache_t *cache, const char *prefix, size_t prefix_len) {
+    if (cache->count == 0u || prefix == NULL || prefix_len == 0u) {
+        return;
+    }
+    dirfd_entry_t *cur = cache->lru_head;
+    while (cur != NULL) {
+        dirfd_entry_t *next = cur->lru_next;
+        if ((cur->path_len == prefix_len && memcmp(cur->path, prefix, prefix_len) == 0) ||
+            (cur->path_len > prefix_len && cur->path[prefix_len] == '/' &&
+             memcmp(cur->path, prefix, prefix_len) == 0)) {
+            dirfd_cache_unlink(cache, cur);
+            dirfd_entry_release(cur);
+        }
+        cur = next;
+    }
+}
+
+static void dirfd_cache_destroy(dirfd_cache_t *cache) {
+    dirfd_entry_t *cur = cache->lru_head;
+    while (cur != NULL) {
+        dirfd_entry_t *next = cur->lru_next;
+        cur->lru_prev = NULL;
+        cur->lru_next = NULL;
+        cur->hash_next = NULL;
+        dirfd_entry_release(cur);
+        cur = next;
+    }
+    memset(cache->buckets, 0, sizeof(cache->buckets));
+    cache->lru_head = NULL;
+    cache->lru_tail = NULL;
+    cache->count = 0u;
+}
+
+static int split_parent_leaf(
+    const char *path,
+    size_t path_len,
+    size_t *parent_len_out,
+    const char **leaf_out,
+    size_t *leaf_len_out
+) {
+    for (size_t i = path_len; i > 0u; i--) {
+        if (path[i - 1u] == '/') {
+            size_t plen = i - 1u;
+            size_t llen = path_len - i;
+            if (plen == 0u || llen == 0u) {
+                return 0;
+            }
+            *parent_len_out = plen;
+            *leaf_out = path + i;
+            *leaf_len_out = llen;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* =========================================================================
@@ -641,7 +1037,8 @@ typedef struct pooled_buf {
 
 typedef struct writer_job {
     struct writer_job *next;
-    char *path;
+    dirfd_entry_t *dirfd_entry; /* optional refcounted parent dirfd (NULL -> path is full path) */
+    char *path;                 /* leaf name if dirfd_entry != NULL, else full canonical path */
     uint8_t *data;
     size_t size;
     size_t buf_cap;
@@ -664,9 +1061,13 @@ typedef struct {
     writer_job_t *tail;
     size_t queued_bytes;
     size_t pending_jobs;
+    int waiting_workers;
+    int waiting_space;
+    int waiting_drained;
     int shutdown; /* 0=running, 1=graceful drain, 2=immediate abort */
+    int abort;    /* atomic flag set on immediate abort / error */
 
-    int error_code;
+    int error_code; /* published with __ATOMIC_RELEASE under mu, read with __ATOMIC_ACQUIRE */
     char error_msg[256];
 
     pooled_buf_t *buckets[NUM_BUF_BUCKETS];
@@ -708,6 +1109,7 @@ static void pool_return_buf_locked(writer_pool_t *pool, uint8_t *buf, size_t cap
 }
 
 static int write_small_file_posix(
+    int dirfd,
     const char *path,
     const uint8_t *data,
     size_t size,
@@ -715,7 +1117,9 @@ static int write_small_file_posix(
     char *err_buf,
     size_t err_buf_len
 ) {
-    int fd = open_retry(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
+    int fd = (dirfd >= 0)
+        ? openat_retry(dirfd, path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode & 0777)
+        : open_retry(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
     if (fd < 0) {
         set_error(err_buf, err_buf_len, "open('%s') failed: %s", path, strerror(errno));
         return FEATHER_EXTRACT_ERR_IO;
@@ -745,10 +1149,13 @@ static void *writer_worker_main(void *arg) {
     writer_pool_t *pool = (writer_pool_t *)arg;
     for (;;) {
         pthread_mutex_lock(&pool->mu);
-        while (pool->head == NULL && pool->shutdown == 0) {
+        while (pool->head == NULL && pool->shutdown == 0 &&
+               __atomic_load_n(&pool->abort, __ATOMIC_ACQUIRE) == 0) {
+            pool->waiting_workers++;
             pthread_cond_wait(&pool->cv_not_empty, &pool->mu);
+            pool->waiting_workers--;
         }
-        if (pool->shutdown == 2) {
+        if (pool->shutdown == 2 || __atomic_load_n(&pool->abort, __ATOMIC_ACQUIRE) != 0) {
             pthread_mutex_unlock(&pool->mu);
             break;
         }
@@ -765,12 +1172,15 @@ static void *writer_worker_main(void *arg) {
 
         char local_err[256];
         local_err[0] = '\0';
-        int rc = write_small_file_posix(job->path, job->data, job->size, job->mode, local_err, sizeof(local_err));
+        int dfd = (job->dirfd_entry != NULL) ? job->dirfd_entry->fd : -1;
+        int rc = write_small_file_posix(dfd, job->path, job->data, job->size, job->mode, local_err, sizeof(local_err));
+        dirfd_entry_release(job->dirfd_entry);
 
         pthread_mutex_lock(&pool->mu);
         if (rc != FEATHER_EXTRACT_OK && pool->error_code == 0) {
-            pool->error_code = rc;
             snprintf(pool->error_msg, sizeof(pool->error_msg), "%s", local_err);
+            __atomic_store_n(&pool->error_code, rc, __ATOMIC_RELEASE);
+            __atomic_store_n(&pool->abort, 1, __ATOMIC_RELEASE);
             pool->shutdown = 2;
             pthread_cond_broadcast(&pool->cv_not_empty);
             pthread_cond_broadcast(&pool->cv_space);
@@ -779,8 +1189,10 @@ static void *writer_worker_main(void *arg) {
         pool_return_buf_locked(pool, job->data, job->buf_cap);
         pool->queued_bytes -= job->budget_cost;
         pool->pending_jobs--;
-        pthread_cond_signal(&pool->cv_space);
-        if (pool->pending_jobs == 0) {
+        if (pool->waiting_space > 0) {
+            pthread_cond_signal(&pool->cv_space);
+        }
+        if (pool->pending_jobs == 0 && pool->waiting_drained > 0) {
             pthread_cond_broadcast(&pool->cv_drained);
         }
         pthread_mutex_unlock(&pool->mu);
@@ -855,16 +1267,33 @@ static int writer_pool_ensure_started(writer_pool_t *pool, char *err_buf, size_t
 }
 
 static int writer_pool_check_error(writer_pool_t *pool, char *err_buf, size_t err_buf_len) {
-    if (!pool->sync_initialized) {
+    int rc = __atomic_load_n(&pool->error_code, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(rc == 0, 1)) {
         return FEATHER_EXTRACT_OK;
     }
+    if (!pool->sync_initialized) {
+        return rc;
+    }
     pthread_mutex_lock(&pool->mu);
-    int rc = pool->error_code;
+    rc = pool->error_code;
     if (rc != 0) {
         set_error(err_buf, err_buf_len, "%s", pool->error_msg);
     }
     pthread_mutex_unlock(&pool->mu);
     return rc;
+}
+
+static void writer_pool_abort(writer_pool_t *pool) {
+    __atomic_store_n(&pool->abort, 1, __ATOMIC_RELEASE);
+    if (!pool->sync_initialized) {
+        return;
+    }
+    pthread_mutex_lock(&pool->mu);
+    pool->shutdown = 2;
+    pthread_cond_broadcast(&pool->cv_not_empty);
+    pthread_cond_broadcast(&pool->cv_space);
+    pthread_cond_broadcast(&pool->cv_drained);
+    pthread_mutex_unlock(&pool->mu);
 }
 
 static int writer_pool_acquire_buf(
@@ -894,7 +1323,9 @@ static int writer_pool_acquire_buf(
            pool->pending_jobs > 0 &&
            pool->error_code == 0 &&
            pool->shutdown == 0) {
+        pool->waiting_space++;
         pthread_cond_wait(&pool->cv_space, &pool->mu);
+        pool->waiting_space--;
     }
     if (pool->error_code != 0) {
         rc = pool->error_code;
@@ -918,7 +1349,9 @@ static int writer_pool_acquire_buf(
         if (buf == NULL) {
             pthread_mutex_lock(&pool->mu);
             pool->queued_bytes -= cost;
-            pthread_cond_signal(&pool->cv_space);
+            if (pool->waiting_space > 0) {
+                pthread_cond_signal(&pool->cv_space);
+            }
             pthread_mutex_unlock(&pool->mu);
             set_error(err_buf, err_buf_len, "Out of memory allocating small-file buffer (%zu bytes)", cap);
             return FEATHER_EXTRACT_ERR_OOM;
@@ -943,12 +1376,15 @@ static void writer_pool_cancel_reservation(writer_pool_t *pool, uint8_t *buf, si
     } else {
         pool->queued_bytes = 0;
     }
-    pthread_cond_signal(&pool->cv_space);
+    if (pool->waiting_space > 0) {
+        pthread_cond_signal(&pool->cv_space);
+    }
     pthread_mutex_unlock(&pool->mu);
 }
 
 static int writer_pool_submit(
     writer_pool_t *pool,
+    dirfd_entry_t *owned_dirfd,
     char *owned_path,
     uint8_t *buf,
     size_t size,
@@ -960,12 +1396,14 @@ static int writer_pool_submit(
 ) {
     writer_job_t *job = (writer_job_t *)malloc(sizeof(writer_job_t));
     if (job == NULL) {
+        dirfd_entry_release(owned_dirfd);
         free(owned_path);
         writer_pool_cancel_reservation(pool, buf, cap, cost);
         set_error(err_buf, err_buf_len, "Out of memory allocating writer job");
         return FEATHER_EXTRACT_ERR_OOM;
     }
     job->next = NULL;
+    job->dirfd_entry = owned_dirfd;
     job->path = owned_path;
     job->data = buf;
     job->size = size;
@@ -979,8 +1417,11 @@ static int writer_pool_submit(
         set_error(err_buf, err_buf_len, "%s", pool->error_msg);
         pool_return_buf_locked(pool, buf, cap);
         pool->queued_bytes -= cost;
-        pthread_cond_signal(&pool->cv_space);
+        if (pool->waiting_space > 0) {
+            pthread_cond_signal(&pool->cv_space);
+        }
         pthread_mutex_unlock(&pool->mu);
+        dirfd_entry_release(owned_dirfd);
         free(owned_path);
         free(job);
         return rc;
@@ -992,7 +1433,9 @@ static int writer_pool_submit(
     }
     pool->tail = job;
     pool->pending_jobs++;
-    pthread_cond_signal(&pool->cv_not_empty);
+    if (pool->waiting_workers > 0) {
+        pthread_cond_signal(&pool->cv_not_empty);
+    }
     pthread_mutex_unlock(&pool->mu);
     return FEATHER_EXTRACT_OK;
 }
@@ -1003,7 +1446,9 @@ static int writer_pool_flush(writer_pool_t *pool, char *err_buf, size_t err_buf_
     }
     pthread_mutex_lock(&pool->mu);
     while (pool->pending_jobs > 0 && pool->error_code == 0 && pool->shutdown == 0) {
+        pool->waiting_drained++;
         pthread_cond_wait(&pool->cv_drained, &pool->mu);
+        pool->waiting_drained--;
     }
     int rc = pool->error_code;
     if (rc != 0) {
@@ -1014,6 +1459,9 @@ static int writer_pool_flush(writer_pool_t *pool, char *err_buf, size_t err_buf_
 }
 
 static void writer_pool_destroy(writer_pool_t *pool, int abort_now) {
+    if (abort_now) {
+        __atomic_store_n(&pool->abort, 1, __ATOMIC_RELEASE);
+    }
     if (pool->sync_initialized) {
         pthread_mutex_lock(&pool->mu);
         pool->shutdown = abort_now ? 2 : 1;
@@ -1030,6 +1478,7 @@ static void writer_pool_destroy(writer_pool_t *pool, int abort_now) {
         writer_job_t *job = pool->head;
         while (job != NULL) {
             writer_job_t *next = job->next;
+            dirfd_entry_release(job->dirfd_entry);
             free(job->path);
             free(job->data);
             free(job);
@@ -1087,6 +1536,7 @@ typedef struct {
     strset_t created_dirs;
     strset_t written_paths;
     deferred_dir_list_t deferred_dirs;
+    dirfd_cache_t dirfd_cache;
 
     writer_pool_t pool;
 
@@ -1119,6 +1569,7 @@ typedef struct {
     uint64_t ext_pad;
 
     /* Currently reading small file payload */
+    dirfd_entry_t *cur_small_dirfd;
     char *cur_small_path;
     uint8_t *cur_small_buf;
     size_t cur_small_size;
@@ -1262,14 +1713,17 @@ static int verify_tar_checksum(const uint8_t *hdr) {
     if (parse_tar_number(hdr + 148, 8, &expected) != 0 || expected < 0) {
         return 0;
     }
-    int64_t unsigned_sum = 0;
-    int64_t signed_sum = 0;
-    for (size_t i = 0; i < TAR_BLOCK_SIZE; i++) {
-        uint8_t b = (i >= 148u && i < 156u) ? (uint8_t)' ' : hdr[i];
-        unsigned_sum += (int64_t)b;
-        signed_sum += (int64_t)(int8_t)b;
+    uint32_t unsigned_sum = 8u * (uint32_t)' ';
+    int32_t signed_sum = 8 * (int32_t)' ';
+    for (size_t i = 0u; i < 148u; i++) {
+        unsigned_sum += (uint32_t)hdr[i];
+        signed_sum += (int32_t)(int8_t)hdr[i];
     }
-    return (expected == unsigned_sum || expected == signed_sum);
+    for (size_t i = 156u; i < TAR_BLOCK_SIZE; i++) {
+        unsigned_sum += (uint32_t)hdr[i];
+        signed_sum += (int32_t)(int8_t)hdr[i];
+    }
+    return (expected == (int64_t)unsigned_sum || expected == (int64_t)signed_sum);
 }
 
 static size_t tar_cstr_len(const uint8_t *buf, size_t max_len) {
@@ -1383,6 +1837,7 @@ static int parse_pax_records(extract_ctx_t *ctx, const uint8_t *data, size_t siz
 static void evict_path_prefix(extract_ctx_t *ctx, const char *path, size_t len) {
     strset_evict_prefix(&ctx->verified_parents, path, len);
     strset_evict_prefix(&ctx->created_dirs, path, len);
+    dirfd_cache_evict_prefix(&ctx->dirfd_cache, path, len);
 }
 
 /* Deletes file, symlink, or directory tree strictly without following symlinks. */
@@ -1482,8 +1937,19 @@ static int delete_path_safely(const char *path, int depth) {
 }
 
 static int delete_if_exists_always(extract_ctx_t *ctx, const char *path, size_t path_len) {
+    size_t parent_len = 0u;
+    const char *leaf = NULL;
+    size_t leaf_len = 0u;
+    dirfd_entry_t *parent_entry = NULL;
+    if (split_parent_leaf(path, path_len, &parent_len, &leaf, &leaf_len)) {
+        parent_entry = dirfd_cache_lookup(&ctx->dirfd_cache, path, parent_len);
+    }
+
     struct stat st;
-    if (lstat(path, &st) != 0) {
+    int stat_rc = (parent_entry != NULL)
+        ? fstatat(parent_entry->fd, leaf, &st, AT_SYMLINK_NOFOLLOW)
+        : lstat(path, &st);
+    if (stat_rc != 0) {
         if (errno == ENOENT) {
             return FEATHER_EXTRACT_OK;
         }
@@ -1495,6 +1961,8 @@ static int delete_if_exists_always(extract_ctx_t *ctx, const char *path, size_t 
         if (rc != FEATHER_EXTRACT_OK) {
             return rc;
         }
+        /* Evict cached dirFDs under this directory before removing it. */
+        dirfd_cache_evict_prefix(&ctx->dirfd_cache, path, path_len);
         if (delete_path_safely(path, 0) != 0) {
             set_error(ctx->err_buf, ctx->err_buf_len, "Failed to remove directory '%s': %s", path, strerror(errno));
             return FEATHER_EXTRACT_ERR_IO;
@@ -1502,7 +1970,8 @@ static int delete_if_exists_always(extract_ctx_t *ctx, const char *path, size_t 
         evict_path_prefix(ctx, path, path_len);
         strset_evict_prefix(&ctx->written_paths, path, path_len);
     } else {
-        if (unlink(path) != 0 && errno != ENOENT) {
+        int unl_rc = (parent_entry != NULL) ? unlinkat(parent_entry->fd, leaf, 0) : unlink(path);
+        if (unl_rc != 0 && errno != ENOENT) {
             set_error(ctx->err_buf, ctx->err_buf_len, "unlink('%s') failed: %s", path, strerror(errno));
             return FEATHER_EXTRACT_ERR_IO;
         }
@@ -1802,6 +2271,14 @@ static int resolve_entry_path(
     return 1;
 }
 
+static int is_dir_newly_created(const extract_ctx_t *ctx, const char *dir_path, size_t dir_len) {
+    uint8_t flags = 0u;
+    if (!strset_get_flags(&ctx->created_dirs, dir_path, dir_len, &flags)) {
+        return 0;
+    }
+    return (flags & DIR_FLAG_NEWLY_CREATED) != 0u;
+}
+
 static int ensure_dir(extract_ctx_t *ctx, const char *dir_path, size_t dir_len) {
     if (dir_len == ctx->root_len && memcmp(dir_path, ctx->root_canonical, ctx->root_len) == 0) {
         return FEATHER_EXTRACT_OK;
@@ -1823,6 +2300,7 @@ static int ensure_dir(extract_ctx_t *ctx, const char *dir_path, size_t dir_len) 
     }
 
     while (pos <= dir_len) {
+        size_t comp_start = pos;
         while (pos < dir_len && buf[pos] != '/') {
             pos++;
         }
@@ -1837,15 +2315,25 @@ static int ensure_dir(extract_ctx_t *ctx, const char *dir_path, size_t dir_len) 
                     return flush_rc;
                 }
             }
-            if (mkdir(buf, 0755) == 0) {
-                if (strset_add(&ctx->created_dirs, buf, pos) < 0 ||
+            dirfd_entry_t *parent_entry = (comp_start > 1u)
+                ? dirfd_cache_lookup(&ctx->dirfd_cache, buf, comp_start - 1u)
+                : NULL;
+            const char *leaf = buf + comp_start;
+            int mk_rc = (parent_entry != NULL)
+                ? mkdirat(parent_entry->fd, leaf, 0755)
+                : mkdir(buf, 0755);
+            if (mk_rc == 0) {
+                if (strset_add_flags(&ctx->created_dirs, buf, pos, DIR_FLAG_NEWLY_CREATED) < 0 ||
                     strset_add(&ctx->written_paths, buf, pos) < 0) {
                     set_error(ctx->err_buf, ctx->err_buf_len, "Out of memory tracking created directory");
                     return FEATHER_EXTRACT_ERR_OOM;
                 }
             } else if (errno == EEXIST) {
                 struct stat st;
-                if (lstat(buf, &st) != 0) {
+                int st_rc = (parent_entry != NULL)
+                    ? fstatat(parent_entry->fd, leaf, &st, AT_SYMLINK_NOFOLLOW)
+                    : lstat(buf, &st);
+                if (st_rc != 0) {
                     set_error(ctx->err_buf, ctx->err_buf_len, "lstat('%s') failed: %s", buf, strerror(errno));
                     return FEATHER_EXTRACT_ERR_IO;
                 }
@@ -1855,7 +2343,9 @@ static int ensure_dir(extract_ctx_t *ctx, const char *dir_path, size_t dir_len) 
                 }
                 if ((st.st_mode & 0700) != 0700) {
                     /* Existing read-only directory (e.g. from Layer 1): temporarily allow owner rwx and restore later. */
-                    int dfd = open_retry(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+                    int dfd = (parent_entry != NULL)
+                        ? openat_retry(parent_entry->fd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
+                        : open_retry(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
                     if (dfd >= 0) {
                         (void)fchmod_retry(dfd, (mode_t)((st.st_mode & 0777) | 0700));
                         close(dfd);
@@ -1865,7 +2355,7 @@ static int ensure_dir(extract_ctx_t *ctx, const char *dir_path, size_t dir_len) 
                         }
                     }
                 }
-                if (strset_add(&ctx->created_dirs, buf, pos) < 0 ||
+                if (strset_add_flags(&ctx->created_dirs, buf, pos, 0u) < 0 ||
                     strset_add(&ctx->written_paths, buf, pos) < 0) {
                     set_error(ctx->err_buf, ctx->err_buf_len, "Out of memory tracking existing directory");
                     return FEATHER_EXTRACT_ERR_OOM;
@@ -1915,11 +2405,20 @@ static int ensure_parent_dir(extract_ctx_t *ctx, const char *target_path, size_t
  * ========================================================================= */
 
 static int large_file_write_aligned_pages(extract_ctx_t *ctx, const uint8_t *data, size_t len) {
-    size_t off = 0;
+    if (len == 0u) {
+        return FEATHER_EXTRACT_OK;
+    }
+    size_t off = 0u;
+    int cur_zero = is_zero_page_4k(data);
     while (off < len) {
-        if (is_zero_page_4k(data + off)) {
-            size_t run = SPARSE_PAGE_SIZE;
-            while (off + run < len && is_zero_page_4k(data + off + run)) {
+        size_t run = SPARSE_PAGE_SIZE;
+        int next_zero = 0;
+        if (cur_zero) {
+            while (off + run < len) {
+                next_zero = is_zero_page_4k(data + off + run);
+                if (!next_zero) {
+                    break;
+                }
                 run += SPARSE_PAGE_SIZE;
             }
             if (lseek(ctx->large_fd, (off_t)run, SEEK_CUR) == (off_t)-1) {
@@ -1927,10 +2426,12 @@ static int large_file_write_aligned_pages(extract_ctx_t *ctx, const uint8_t *dat
                 return FEATHER_EXTRACT_ERR_IO;
             }
             ctx->large_has_trailing_hole = 1;
-            off += run;
         } else {
-            size_t run = SPARSE_PAGE_SIZE;
-            while (off + run < len && !is_zero_page_4k(data + off + run)) {
+            while (off + run < len) {
+                next_zero = is_zero_page_4k(data + off + run);
+                if (next_zero) {
+                    break;
+                }
                 run += SPARSE_PAGE_SIZE;
             }
             if (write_all_retry(ctx->large_fd, data + off, run) != 0) {
@@ -1938,8 +2439,9 @@ static int large_file_write_aligned_pages(extract_ctx_t *ctx, const uint8_t *dat
                 return FEATHER_EXTRACT_ERR_IO;
             }
             ctx->large_has_trailing_hole = 0;
-            off += run;
         }
+        off += run;
+        cur_zero = next_zero;
     }
     return FEATHER_EXTRACT_OK;
 }
@@ -2027,6 +2529,8 @@ static int large_file_finish(extract_ctx_t *ctx) {
 static int copy_hardlink_file(
     extract_ctx_t *ctx,
     const char *src_path,
+    int dst_dirfd,
+    const char *dst_leaf,
     const char *dst_path,
     mode_t mode
 ) {
@@ -2035,7 +2539,9 @@ static int copy_hardlink_file(
         set_error(ctx->err_buf, ctx->err_buf_len, "open hardlink source '%s' failed: %s", src_path, strerror(errno));
         return FEATHER_EXTRACT_ERR_IO;
     }
-    int dst_fd = open_retry(dst_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
+    int dst_fd = (dst_dirfd >= 0 && dst_leaf != NULL)
+        ? openat_retry(dst_dirfd, dst_leaf, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode & 0777)
+        : open_retry(dst_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
     if (dst_fd < 0) {
         int saved = errno;
         close(src_fd);
@@ -2242,14 +2748,29 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
     if (type == '5') {
         /* Directory */
         mode_t eff_mode = (raw_mode == 0) ? (mode_t)0755 : (mode_t)raw_mode;
-        if (!ctx->fresh_root || strset_contains(&ctx->written_paths, target, target_len)) {
+        size_t parent_len = 0u;
+        const char *leaf = NULL;
+        size_t leaf_len = 0u;
+        int has_parent = split_parent_leaf(target, target_len, &parent_len, &leaf, &leaf_len);
+        int parent_newly_created = (has_parent && is_dir_newly_created(ctx, target, parent_len));
+        if ((!ctx->fresh_root && !parent_newly_created) ||
+            strset_contains(&ctx->written_paths, target, target_len)) {
             rc = writer_pool_flush(&ctx->pool, ctx->err_buf, ctx->err_buf_len);
             if (rc != FEATHER_EXTRACT_OK) {
                 return rc;
             }
+            dirfd_entry_t *parent_entry = has_parent
+                ? dirfd_cache_lookup(&ctx->dirfd_cache, target, parent_len)
+                : NULL;
             struct stat st;
-            if (lstat(target, &st) == 0 && !S_ISDIR(st.st_mode)) {
-                if (unlink(target) != 0 && errno != ENOENT) {
+            int st_rc = (parent_entry != NULL)
+                ? fstatat(parent_entry->fd, leaf, &st, AT_SYMLINK_NOFOLLOW)
+                : lstat(target, &st);
+            if (st_rc == 0 && !S_ISDIR(st.st_mode)) {
+                int unl_rc = (parent_entry != NULL)
+                    ? unlinkat(parent_entry->fd, leaf, 0)
+                    : unlink(target);
+                if (unl_rc != 0 && errno != ENOENT) {
                     set_error(ctx->err_buf, ctx->err_buf_len, "unlink('%s') failed: %s", target, strerror(errno));
                     return FEATHER_EXTRACT_ERR_IO;
                 }
@@ -2292,7 +2813,16 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
                 free(link_copy);
                 return rc;
             }
-            if (symlink(link_copy, target) != 0) {
+            size_t parent_len = 0u;
+            const char *leaf = NULL;
+            size_t leaf_len = 0u;
+            dirfd_entry_t *parent_entry = split_parent_leaf(target, target_len, &parent_len, &leaf, &leaf_len)
+                ? dirfd_cache_get_or_open(&ctx->dirfd_cache, target, parent_len)
+                : NULL;
+            int sym_rc = (parent_entry != NULL)
+                ? symlinkat(link_copy, parent_entry->fd, leaf)
+                : symlink(link_copy, target);
+            if (sym_rc != 0) {
                 set_error(ctx->err_buf, ctx->err_buf_len, "symlink('%s' -> '%s') failed: %s", target, link_copy, strerror(errno));
                 free(link_copy);
                 return FEATHER_EXTRACT_ERR_IO;
@@ -2362,7 +2892,20 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
                                 mode_t eff_mode = (raw_mode != 0)
                                     ? (mode_t)raw_mode
                                     : ((src_mode != 0) ? src_mode : (mode_t)0644);
-                                rc = copy_hardlink_file(ctx, real_src, target, eff_mode);
+                                size_t hl_parent_len = 0u;
+                                const char *hl_leaf = NULL;
+                                size_t hl_leaf_len = 0u;
+                                dirfd_entry_t *hl_parent = split_parent_leaf(target, target_len, &hl_parent_len, &hl_leaf, &hl_leaf_len)
+                                    ? dirfd_cache_get_or_open(&ctx->dirfd_cache, target, hl_parent_len)
+                                    : NULL;
+                                rc = copy_hardlink_file(
+                                    ctx,
+                                    real_src,
+                                    (hl_parent != NULL) ? hl_parent->fd : -1,
+                                    hl_leaf,
+                                    target,
+                                    eff_mode
+                                );
                                 if (rc != FEATHER_EXTRACT_OK) {
                                     free(real_src);
                                     free(link_copy);
@@ -2405,18 +2948,27 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
             return rc;
         }
 
+        size_t parent_len = 0u;
+        const char *leaf = NULL;
+        size_t leaf_len = 0u;
+        int has_parent = split_parent_leaf(target, target_len, &parent_len, &leaf, &leaf_len);
+        int parent_newly_created = (has_parent && is_dir_newly_created(ctx, target, parent_len));
+
         int added = strset_add(&ctx->written_paths, target, target_len);
         if (added < 0) {
             set_error(ctx->err_buf, ctx->err_buf_len, "Out of memory recording written file path");
             return FEATHER_EXTRACT_ERR_OOM;
         }
-        if (!ctx->fresh_root || added == 0) {
+        if ((!ctx->fresh_root && !parent_newly_created) || added == 0) {
             /*
              * Flush writer pool only when this path was already touched in the
              * current extraction (added == 0); pre-existing files/symlinks on a
              * non-fresh root (e.g. Schema-2 Layer 2 overlay) can be unlinked
              * safely without serializing parallel small-file workers, while
              * pre-existing directories flush inside delete_if_exists_always().
+             * When parent_newly_created == 1 and added == 1, the parent directory
+             * was created empty in this run and this path has not been seen yet,
+             * so skipping lstat/unlink preserves 100% security parity.
              */
             if (added == 0) {
                 rc = writer_pool_flush(&ctx->pool, ctx->err_buf, ctx->err_buf_len);
@@ -2434,6 +2986,10 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
             }
         }
 
+        dirfd_entry_t *parent_entry = has_parent
+            ? dirfd_cache_get_or_open(&ctx->dirfd_cache, target, parent_len)
+            : NULL;
+
         if ((uint64_t)size <= SMALL_FILE_THRESHOLD) {
             uint8_t *buf = NULL;
             size_t cap = 0;
@@ -2442,16 +2998,24 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
             if (rc != FEATHER_EXTRACT_OK) {
                 return rc;
             }
-            char *owned_path = (char *)malloc(target_len + 1u);
+            const char *job_name = (parent_entry != NULL) ? leaf : target;
+            size_t job_name_len = (parent_entry != NULL) ? leaf_len : target_len;
+            char *owned_path = (char *)malloc(job_name_len + 1u);
             if (owned_path == NULL) {
                 writer_pool_cancel_reservation(&ctx->pool, buf, cap, cost);
                 set_error(ctx->err_buf, ctx->err_buf_len, "Out of memory duplicating file path");
                 return FEATHER_EXTRACT_ERR_OOM;
             }
-            memcpy(owned_path, target, target_len + 1u);
+            memcpy(owned_path, job_name, job_name_len + 1u);
+            if (parent_entry != NULL) {
+                dirfd_entry_retain(parent_entry);
+            }
 
             if (size == 0) {
-                rc = writer_pool_submit(&ctx->pool, owned_path, buf, 0, cap, cost, eff_mode, ctx->err_buf, ctx->err_buf_len);
+                rc = writer_pool_submit(
+                    &ctx->pool, parent_entry, owned_path, buf, 0, cap, cost, eff_mode,
+                    ctx->err_buf, ctx->err_buf_len
+                );
                 if (rc != FEATHER_EXTRACT_OK) {
                     return rc;
                 }
@@ -2460,6 +3024,7 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
                 return FEATHER_EXTRACT_OK;
             }
 
+            ctx->cur_small_dirfd = parent_entry;
             ctx->cur_small_path = owned_path;
             ctx->cur_small_buf = buf;
             ctx->cur_small_size = (size_t)size;
@@ -2473,7 +3038,9 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
         }
 
         /* Large file (> 256 KiB): stream directly with sparse zero-page skip */
-        int fd = open_retry(target, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, eff_mode & 0777);
+        int fd = (parent_entry != NULL)
+            ? openat_retry(parent_entry->fd, leaf, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, eff_mode & 0777)
+            : open_retry(target, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, eff_mode & 0777);
         if (fd < 0) {
             set_error(ctx->err_buf, ctx->err_buf_len, "open('%s') failed: %s", target, strerror(errno));
             return FEATHER_EXTRACT_ERR_IO;
@@ -2601,6 +3168,7 @@ static int tar_feed_chunk(extract_ctx_t *ctx, const uint8_t *data, size_t len) {
                 ctx->cur_small_pos += take;
                 pos += take;
                 if (ctx->cur_small_pos == ctx->cur_small_size) {
+                    dirfd_entry_t *owned_dirfd = ctx->cur_small_dirfd;
                     char *owned_path = ctx->cur_small_path;
                     uint8_t *buf = ctx->cur_small_buf;
                     size_t fsize = ctx->cur_small_size;
@@ -2609,6 +3177,7 @@ static int tar_feed_chunk(extract_ctx_t *ctx, const uint8_t *data, size_t len) {
                     mode_t mode = ctx->cur_small_mode;
                     uint64_t pad = ctx->cur_small_pad;
 
+                    ctx->cur_small_dirfd = NULL;
                     ctx->cur_small_path = NULL;
                     ctx->cur_small_buf = NULL;
                     ctx->cur_small_size = 0;
@@ -2618,7 +3187,7 @@ static int tar_feed_chunk(extract_ctx_t *ctx, const uint8_t *data, size_t len) {
                     ctx->cur_small_pad = 0;
 
                     int rc = writer_pool_submit(
-                        &ctx->pool, owned_path, buf, fsize, cap, cost, mode,
+                        &ctx->pool, owned_dirfd, owned_path, buf, fsize, cap, cost, mode,
                         ctx->err_buf, ctx->err_buf_len
                     );
                     if (rc != FEATHER_EXTRACT_OK) {
@@ -2692,10 +3261,7 @@ static void apply_deferred_dir_modes(extract_ctx_t *ctx) {
         if (track_applied && strset_contains(&applied, item->path, item->len)) {
             continue;
         }
-        struct stat st;
-        if (lstat(item->path, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
-            continue;
-        }
+        /* O_DIRECTORY | O_NOFOLLOW atomically rejects symlinks (ELOOP) and non-dirs (ENOTDIR). */
         int dfd = open_retry(item->path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
         if (dfd >= 0) {
             (void)fchmod_mode_safe(dfd, item->mode);
@@ -2778,6 +3344,7 @@ int feather_extract_zstd_tar(
     ctx.large_fd = -1;
     ctx.err_buf = err_buf;
     ctx.err_buf_len = err_buf_len;
+    dirfd_cache_init(&ctx.dirfd_cache);
     writer_pool_init_struct(&ctx.pool, worker_threads);
 
     feather_sha256_ctx_t sha_ctx;
@@ -2844,6 +3411,9 @@ int feather_extract_zstd_tar(
         status = FEATHER_EXTRACT_ERR_IO;
         goto cleanup;
     }
+#ifdef POSIX_FADV_SEQUENTIAL
+    (void)posix_fadvise(archive_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
 
     struct stat arc_st;
     if (fstat(archive_fd, &arc_st) == 0 && arc_st.st_size > 0) {
@@ -2975,12 +3545,9 @@ int feather_extract_zstd_tar(
         goto cleanup;
     }
 
-    status = writer_pool_flush(&ctx.pool, err_buf, err_buf_len);
-    if (status != FEATHER_EXTRACT_OK) {
-        goto cleanup;
-    }
-
+    /* Early checksum fail-fast BEFORE flushing queued small-file writes to flash */
     if (has_expected_sha256 && !sha256_digest_equal_ct(computed_digest, expected_digest)) {
+        writer_pool_abort(&ctx.pool);
         set_error(
             err_buf,
             err_buf_len,
@@ -2989,6 +3556,11 @@ int feather_extract_zstd_tar(
             ctx.stats.computed_sha256
         );
         status = FEATHER_EXTRACT_ERR_CHECKSUM;
+        goto cleanup;
+    }
+
+    status = writer_pool_flush(&ctx.pool, err_buf, err_buf_len);
+    if (status != FEATHER_EXTRACT_OK) {
         goto cleanup;
     }
 
@@ -3014,7 +3586,9 @@ cleanup:
         close(ctx.large_fd);
         ctx.large_fd = -1;
     }
-    if (ctx.cur_small_buf != NULL || ctx.cur_small_path != NULL) {
+    if (ctx.cur_small_dirfd != NULL || ctx.cur_small_buf != NULL || ctx.cur_small_path != NULL) {
+        dirfd_entry_release(ctx.cur_small_dirfd);
+        ctx.cur_small_dirfd = NULL;
         writer_pool_cancel_reservation(&ctx.pool, ctx.cur_small_buf, ctx.cur_small_cap, ctx.cur_small_cost);
         free(ctx.cur_small_path);
         ctx.cur_small_path = NULL;
@@ -3022,6 +3596,7 @@ cleanup:
     }
 
     writer_pool_destroy(&ctx.pool, status != FEATHER_EXTRACT_OK);
+    dirfd_cache_destroy(&ctx.dirfd_cache);
 
     free(ctx.ext_buf);
     clear_pending_ext(&ctx);
@@ -3038,6 +3613,9 @@ cleanup:
     free(out_buf);
     free(in_buf);
     if (archive_fd >= 0) {
+#ifdef POSIX_FADV_DONTNEED
+        (void)posix_fadvise(archive_fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
         close(archive_fd);
     }
 

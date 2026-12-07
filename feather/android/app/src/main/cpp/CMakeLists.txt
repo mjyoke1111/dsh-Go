@@ -38,11 +38,13 @@ target_link_options(feather_extract PRIVATE
     -Wl,--gc-sections
     -Wl,--as-needed
     -Wl,--strip-all
+    -Wl,--hash-style=gnu
     -Wl,-z,max-page-size=16384
     -Wl,-z,common-page-size=16384
 )
 
 if(ANDROID)
+    target_link_options(feather_extract PRIVATE -Wl,--icf=safe)
     target_link_libraries(feather_extract PRIVATE c)
 else()
     find_package(Threads REQUIRED)

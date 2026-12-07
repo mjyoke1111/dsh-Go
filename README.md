@@ -10,13 +10,13 @@
 
 <p align="center">
   <b>Inspired by DeepSeek Harness</b><br>
-  极致轻量的 Android 移动客户端 — <code>12.54 MB</code> 签名 APK（较上游缩减 <code>-94.4%</code>）、严格 6 项最小权限、<br>
-  按需 <b>Schema-2 分层本机运行时</b> 与 Keystore 加密的 <b>SSH Tunnel / Direct HTTP</b> 远程工作流。
+  极致轻量的 Android 移动客户端 — <code>12.60 MB</code> 签名 APK（较上游缩减 <code>-94.3%</code>）、严格 6 项最小权限、<br>
+  <b>50× SSH AES-GCM</b>、<b>ARMv8 硬件 SHA-256</b> 原生解压器与按需 <b>Schema-2 分层本机运行时</b>。
 </p>
 
 <p align="center">
   <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/mjyoke1111/dsh-Go?style=flat-square&color=415FF2&labelColor=1F2937&label=Release"></a>
-  <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="APK 12.54 MB" src="https://img.shields.io/badge/APK-12.54%20MB%20(-94.4%25)-2563EB?style=flat-square&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="APK 12.60 MB" src="https://img.shields.io/badge/APK-12.60%20MB%20(-94.3%25)-2563EB?style=flat-square&labelColor=1F2937"></a>
   <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="Android 8+ arm64" src="https://img.shields.io/badge/Android-8%2B%20arm64--v8a-0F766E?style=flat-square&logo=android&logoColor=white&labelColor=1F2937"></a>
   <a href="feather/android/app/src/main/AndroidManifest.xml"><img alt="6 Minimal Permissions" src="https://img.shields.io/badge/%E6%9D%83%E9%99%90-6%20%E9%A1%B9%E6%9C%80%E5%B0%8F%E9%9B%86-15803D?style=flat-square&labelColor=1F2937"></a>
   <a href="LICENSE"><img alt="AGPL-3.0" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-AGPL--3.0-0F766E?style=flat-square&labelColor=1F2937"></a>
@@ -41,29 +41,29 @@
 
 ## 为什么选择 DSH Feather v2
 
-| 维度 | 上游基线 (`app/`) | DSH Feather v2 (`feather/` `v2.6.0`) |
+| 维度 | 上游基线 (`app/`) | DSH Feather v2 (`feather/` `v2.7.0`) |
 | --- | --- | --- |
-| **Release APK 体积** | `222.71 MB` | **`12.54 MB`**（`13,153,581 B`，**`-94.4%`**；内置 `57.8 KB` 原生 Zstd+SHA-256 解压器与 ART Baseline Profile） |
+| **Release APK 体积** | `222.71 MB` | **`12.60 MB`**（`13,215,319 B`，**`-94.3%`**；内置 `63.7 KB` ARMv8 硬件 SHA-256 + DirFD 原生解压器与 ART Baseline Profile） |
 | **Android 权限数量** | 含无障碍、悬浮窗、相机、语音、存储等 | **严格 6 项最小权限**（`tools:node="remove"` 阻断传递权限，Play Protect 友好） |
-| **本机 Linux / Node / DSH 运行时** | 全量打包进 APK | **按需下载 Schema-2 分层 `r17`**（首次 `~163 MB`，后续引擎增量升级仅 `~73 MB` / **`-55.5%`** + 原子回滚） |
-| **签名与升级体验** | 开发版临时密钥 | **持久化 RSA-2048 Release Keystore**（v2+v3，跨版本无缝覆盖升级） |
-| **界面与交互** | 拟物玻璃 + 桌宠 + 语音 | **官方 DeepSeek / DSH Desktop 极简平面风格**（WCAG AA 对比度 + `320px` 零溢出验证） |
-| **自动化验证** | 上游全量基线 | **`1,328 / 1,328` 实边界测试全通过**（含真实回环 SSH-2.0 E2E 与宿主机 JNI `.so` 集成测试） |
+| **本机 Linux / Node / DSH 运行时** | 全量打包进 APK | **按需下载 Schema-2 分层 `r17`**（首次 `~163 MB`，零冗余重读，后续引擎增量升级仅 `~73 MB` / **`-55.5%`** + 原子回滚） |
+| **SSH 隧道与传输引擎** | 标准 PointyCastle 加解密 | **自研 `FastAesGcmCipher` 实测提速 `50.2×–54.3×`**（`35–39 MB/s`）、有界 `ChunkBuffer`、TOFU 钉扎与 `TCP_NODELAY` |
+| **界面与稳定性** | 拟物玻璃 + 桌宠 + 语音 | **官方 DeepSeek / DSH Desktop 极简平面**（虚拟化 Diff/代码查看器、全局崩溃边界、脱敏诊断导出、WCAG AA + `320px` 零溢出） |
+| **自动化验证** | 上游全量基线 | **`1,379 / 1,379` 实边界测试全通过**（含真实回环 SSH-2.0 E2E 与宿主机 JNI `.so` 集成测试） |
 
 ### 核心亮点
 
-- **极致轻量的安装包与 Schema-2 分层本机运行时（`r17`）**
-  - APK 仅内置 5 个总计约 `0.25 MB` 的 PRoot / Tawcroot arm64 辅助二进制与 **`57.8 KB` 压缩体积的 16 KB 对齐原生 C/JNI 融合 SHA-256 Zstandard+Tar 解压器**（`libfeather_extract.so`，仅链接 `libc.so`）；开启 Dart `--obfuscate --split-debug-info`、R8 全量裁剪与 ART Baseline Profile（`baseline.prof`）。
-  - 需要本机运行 Agent 时，一键按需拉取固定版本 **Schema-2 分层 [`runtime-arm64-v8a-r17`](https://github.com/mjyoke1111/dsh-Go/releases/tag/runtime-arm64-v8a-r17)**（`base` `89.63 MiB` Ubuntu 24.04 + Node.js `24.22.1`；`engine` `73.26 MiB` DSH `0.2.2-rc.1` + 3 项上游 SSE 修复；首次共 `162.89 MiB` / `~163 MB`，8 MiB 低内存解压窗口）。支持 **4–6 线程 HTTP `Range` 分段续传**与**单遍零额外 I/O 融合 FIPS 180-4 SHA-256 校验**；后续仅升级引擎时自动复用已安装基础层，**仅下载 `~73 MB`（节省 `55.5%` / `91.47 MiB`，解压提速 `2.14×`）**并具备 `.old` 原子备份回滚保护。只连接远程主机时无需下载任何本机运行时。
-- **官方 DeepSeek / DSH Desktop 极简平面与桌面级效率工具**
-  - **克制冷静的平面视觉**：哑光纯纸浅色（`#FFFFFF` / `#F7F8FA`）与深炭黑（`#13151A` / `#1A1D24`）双主题、1px 锐利分隔线、零模糊/阴影、零开屏等待；全量通过 **WCAG AA 对比度**与 **`320×568` + `300px` 软键盘 + `1.3×` 字号**测试。
-  - **桌面级生产力体验**：工具卡片内置 **语法着色 Unified Diff 渲染器**（绿 `+` / 红 `-`、`@@` 块头、`+N / -M` 统计与 `Raw`/`Diff` 切换）、**对话大纲与轮次跳转**（`/outline`）、**会话统计与真实 `.md`/`.json` 文件导出**（`/export`，支持 `FilePicker.saveFile` 与一键复制代码块）、侧栏 **会话置顶与 `All`/`Pinned`/`Running` 筛选**、模型选择器 **近期常用模型 LRU 快速条**、全屏可缩放 + 自动换行代码查看器、全局本地缓存搜索、自定义 Prompt 模板（`/templates`）、实时引擎日志（`/logs`）、`DeepThink` 胶囊、重新生成 / 编辑重发 / 分支对话与硬件键盘快捷键（`Ctrl/Cmd+Enter`、`Esc`）。
-- **加固的 SSH Tunnel 与 Direct HTTP 远程主机**
-  - 内置纯 Dart `dartssh2` SSH 端口转发（密码与加密 PEM 私钥，口令严格隔离永不外泄）及 Direct HTTP/WS 直连，启用端到端 `TCP_NODELAY`、**Android Keystore AES-256-GCM** 凭据加密、**SSH TOFU 主机指纹钉扎与管理**、**2× 加速保活断链检测（~20s）**与 `NetworkCallback` 自动重连。
+- **极致轻量的安装包、ARMv8 硬件 SHA-256 与 Schema-2 分层本机运行时（`r17`）**
+  - APK 仅内置 5 个总计约 `0.25 MB` 的 PRoot / Tawcroot arm64 辅助二进制与 **`63.7 KB` 压缩体积的 16 KB 对齐原生 C/JNI 解压器**（`libfeather_extract.so`，仅链接 `libc.so`）：运行时动态分派 **ARMv8-A 硬件加密指令 SHA-256** + **引用计数 DirFD LRU 缓存** + 6 线程写入池（5k 文件 ASan 压测提速 **`3.15×`**），配合 Dart `--obfuscate --split-debug-info`、R8 全量裁剪与扩展版 ART Baseline Profile（`baseline.prof`）。
+  - 需要本机运行 Agent 时，一键按需拉取固定版本 **Schema-2 分层 [`runtime-arm64-v8a-r17`](https://github.com/mjyoke1111/dsh-Go/releases/tag/runtime-arm64-v8a-r17)**（`base` `89.63 MiB` Ubuntu 24.04 + Node.js `24.22.1`；`engine` `73.26 MiB` DSH `0.2.2-rc.1` + 3 项上游 SSE 修复；首次共 `162.89 MiB` / `~163 MB`，8 MiB 低内存解压窗口）。支持 **HTTP Keep-Alive 复用的 4–6 线程 `Range` 续传**、**逐层下载→解压→清理（峰值闪存占用 `-89.63 MiB`）**与**单遍融合 SHA-256 零冗余重读（省去 `162.89 MiB` Java 二次校验）**；后续仅升级引擎时自动复用基础层，**仅下载 `~73 MB`（节省 `55.5%` / `91.47 MiB`，解压提速 `2.14×`）**并具备 `.old` 原子备份回滚保护。只连接远程主机时无需下载任何本机运行时。
+- **官方 DeepSeek / DSH Desktop 极简平面与虚拟化桌面级效率工具**
+  - **克制冷静的平面视觉与生产级韧性**：哑光纯纸浅色（`#FFFFFF` / `#F7F8FA`）与深炭黑（`#13151A` / `#1A1D24`）双主题、1px 锐利分隔线、零模糊/阴影、移除冷启动 2s 阻塞网关秒开即用；内置全局 `FlutterError`/`PlatformDispatcher` 崩溃边界、`FeatherErrorCard` 降级卡片、20 条自动脱敏错误环形缓冲与 `/perf` 一键 **`Copy Redacted Report`**；全量通过 **WCAG AA 对比度**与 **`320×568` + `300px` 软键盘 + `1.3×` 字号**测试。
+  - **虚拟化桌面级生产力体验**：工具卡片内置 **单遍早退解析 + 虚拟化 `ListView.builder` Unified Diff 渲染器**（无 250 行截断、绿 `+` / 红 `-`、`@@` 块头、`+N / -M` 统计与 `Raw`/`Diff` 切换）、`> 32 KB` 纯文本虚拟化预览、**对话大纲与轮次跳转**（`/outline`）、**会话统计与真实 `.md`/`.json` 文件导出**（`/export`）、侧栏 **会话置顶与 `All`/`Pinned`/`Running` 筛选**、模型选择器 **近期常用模型 LRU 快速条**、40 行分块虚拟化全屏代码查看器（缩放 + 换行）、虚拟化引擎日志（`/logs`）、全局本地缓存搜索、自定义 Prompt 模板（`/templates`）、`DeepThink` 胶囊、重新生成 / 编辑重发 / 分支对话与硬件键盘快捷键（`Ctrl/Cmd+Enter`、`Esc`）。
+- **50× 加速 SSH Tunnel 与 Direct HTTP 远程主机**
+  - 内置纯 Dart `dartssh2` SSH 端口转发（密码与加密 PEM 私钥，口令严格隔离永不外泄）及 Direct HTTP/WS 直连：自研预置键 + 4 KiB Shoup 查表 **`FastAesGcmCipher` 实测提速 `50.2×–54.3×`**（`35–39 MB/s`）、有界 `<= 128 KiB` `ChunkBuffer`、修复 32× `WINDOW_ADJUST` 放大与 512 KiB 隧道背压、端到端 `TCP_NODELAY`、并行化 **Android Keystore AES-256-GCM** 凭据加密、**SSH TOFU 主机指纹钉扎与管理**、**2× 加速保活断链检测（~20s）**与 `NetworkCallback` 自动重连。
   - 主机编辑器内置 **Test Connection** 实时验证，连接控制面板内置 **实时 RTT 延迟胶囊与 `Ping` 探测**。
-- **120Hz 高性能核心与低资源开销**
-  - **120Hz 流式防抖与双 Sliver 零重建**：`16 ms / 32 ms / 120 ms` 自适应防抖 + 已落盘/流式双 Sliver 隔离 + `O(1)` 增量 Markdown 分块与 96 条目懒加载语法缓存；`dsh_client` 5,000 事件重放提速 **`11.1×`**（`288.24 ms` → **`25.96 ms`**）；LRU 内存会话缓存 + `resumeFromSeq` 游标续传 + 首帧 SWR 本地缓存实现 0ms 切换与乐观即显。
-  - 本机引擎支持后台闲置 3 分钟 / 切换远程主机 15 秒自动休眠、按轮次持有 `PARTIAL_WAKE_LOCK`、自适应 V8 堆内存上限（`256 / 384 / 512 MiB`）与 `/perf` 全链路性能诊断页（Schema-2 状态、解压 `MiB/s`、RTT、Node 24 编译缓存与 TOFU 密钥管理）。
+- **120Hz Warp 核心与 O(1) 流式状态机**
+  - **120Hz O(Δ) 流式与零空闲动画开销**：`16 ms / 32 ms / 120 ms` 自适应防抖 + `ChatTranscript.durableItems` / `liveDraftItems` O(1) 双 Sliver 隔离 + `O(Δ)` 增量 Markdown 分块（含链接定义完结复核与 `> 80` 行代码自动折叠）+ 已落盘思维链零 Ticker + O(1) 草稿增量字节计账与 O(1) 会话内搜索；`dsh_client` 5,000 事件重放提速 **`11.1×`**（`288.24 ms` → **`25.96 ms`**）；24 MiB 会话 / 16 MiB 附件字节有界 LRU 缓存 + `resumeFromSeq` 游标续传 + 首帧 SWR 本地缓存实现 0ms 切换与乐观即显。
+  - 本机引擎支持 `.dsh-clean-stop` 快速重启、`5 ms` 初始就绪探测、后台闲置 3 分钟 / 切换远程主机 15 秒自动休眠、按轮次持有 `PARTIAL_WAKE_LOCK`、自适应 V8 堆内存上限（`256 / 384 / 512 MiB`）与 `/perf` 全链路性能诊断页（帧耗时 p95 / 卡顿帧、图片缓存、Schema-2 状态、解压 `MiB/s`、RTT、Node 24 编译缓存、脱敏崩溃日志与 TOFU 密钥管理）。
 
 ---
 
@@ -74,10 +74,10 @@ flowchart LR
   UI["DSH Feather Flutter UI — 120Hz Dual-Sliver / Diff / Outline / Export"] --> State["Riverpod State & SWR Cache — Keystore AES-256-GCM / LRU / Drafts"]
   State --> Client["packages/dsh_client — HTTP+WS Mux / 11x Transcript Reducer"]
   Client -->|"Direct HTTP/WS"| Remote["Remote dsh web Host"]
-  Client -->|"Loopback Forward"| SSH["packages/dartssh2 — SSH-2.0 Tunnel / TOFU / TCP_NODELAY"]
+  Client -->|"Loopback Forward"| SSH["packages/dartssh2 — 50x FastAesGcm / TOFU / TCP_NODELAY"]
   SSH --> Remote
   Client -->|"127.0.0.1 + Token"| Android["Android Runtime Plugin — 6 Permissions / FGS / WakeLock"]
-  Android --> Extractor["libfeather_extract.so — 57.8 KB C/JNI Fused SHA-256 + Zstd + 6T Tar"]
+  Android --> Extractor["libfeather_extract.so — 63.7 KB ARMv8 HW SHA-256 + DirFD + Zstd + 6T Tar"]
   Extractor -->|"On-Demand Schema-2 r17 — base 89.6 MiB + engine 73.3 MiB"| Engine["Local Ubuntu 24.04 + Node 24.22.1 + DSH — Direct / Tawcroot / PRoot"]
 ```
 
@@ -148,16 +148,16 @@ bash tooling/build-feather.sh --strict --out dist/
 
 ## 自动化验证矩阵
 
-`v2.6.0` 发布前全量通过 **1,328 / 1,328** 项实边界自动化测试（`0` 失败、`0` 静态分析警告）：
+`v2.7.0` 发布前全量通过 **1,379 / 1,379** 项实边界自动化测试（`0` 失败、`0` 静态分析警告）：
 
 | 测试套件 | 结果 | 真实边界覆盖 |
 | --- | ---: | --- |
-| **原生 C 提取器（ASan + UBSan + LSan）** | **19 / 19 PASS** | NIST FIPS 180-4 SHA-256 向量、单遍融合校验、Schema-2 覆写层、Tar-Slip/符号链接越界、Fuzz 与 5k 文件压测 |
-| **Android Kotlin JUnit + 真实宿主机 JNI** | **100 / 100 PASS** | 9/9 真实 JVM ↔ JNI ↔ `libfeather_extract.so`、4/4 启动回退与竞态、34/34 Schema-2 增量回滚、7/7 真实 `/bin/sh` 进程监管 |
-| **Flutter (`feather/`) 分析 + E2E + UI** | **120 / 120 PASS** | 真实进程内 **SSH-2.0 + `direct-tcpip` → `MockDshServer` E2E**（TOFU 拦截、PEM 口令隔离）、HTTP/WS E2E、`320×568 @ 1.3×` 暗色与 WCAG AA |
-| **`packages/dsh_client`（28 套件）** | **296 / 296 PASS** | Transcript 预言机/Fuzz、HTTPS Host、Multipart、WebSocket 与 SemVer 会话激活 |
-| **`packages/dartssh2`** | **746 / 746 PASS** | `SSHKeepAlive` 断链检测、AEAD 复用、加密 PEM 往返与全局请求异常回收（25 项上游平台跳过） |
-| **Node 运行时与 `aarch64` `r17` 冒烟** | **47 / 47 PASS** | `boot-cache.mjs`、`direct/dns.mjs`、`direct/modules.mjs` 及 `aarch64` 真机环境 `r17` 解压与启动校验 |
+| **原生 C 提取器（ASan + UBSan + LSan）** | **21 / 21 PASS** | ARMv8 硬件/软件 SHA-256 向量、DirFD LRU 零 FD 泄漏、Schema-2 覆写层、Tar-Slip/符号链接越界、Fuzz 与 5k 文件压测（`3.15×` 提速） |
+| **Android Kotlin JUnit + 真实宿主机 JNI** | **106 / 106 PASS** | 真实 JVM ↔ JNI ↔ `libfeather_extract.so`、启动回退与竞态、Schema-2 逐层下载/增量回滚、`.dsh-clean-stop` 与真实 `/bin/sh` 进程监管 |
+| **Flutter (`feather/`) 分析 + E2E + UI** | **147 / 147 PASS** | 真实进程内 **SSH-2.0 + `direct-tcpip` → `MockDshServer` E2E**、HTTP/WS E2E、崩溃边界脱敏、O(Δ) Markdown、虚拟化 Diff、`320×568 @ 1.3×` 暗色与 WCAG AA |
+| **`packages/dsh_client`（29 套件）** | **300 / 300 PASS** | `durableItems`/`liveDraftItems`、O(1) Mux 队列、Transcript 预言机/Fuzz、HTTPS Host、Multipart、WebSocket 与 SemVer 激活 |
+| **`packages/dartssh2`** | **760 / 760 PASS** | **`FastAesGcmCipher` NIST 向量与 `50.2×–54.3×` 吞吐基准**、有界 `ChunkBuffer`、ChaCha 分包、`WINDOW_ADJUST`、`SSHKeepAlive`（25 项上游平台跳过） |
+| **Node 运行时 (`runtime/tests/`)** | **45 / 45 PASS** | `boot-cache.mjs`、`direct/dns.mjs`、`direct/modules.mjs` 与 `direct/process-environment.mjs`（含 `NODE_COMPILE_CACHE`） |
 
 ---
 

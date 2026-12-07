@@ -26,6 +26,10 @@ final _partNamePattern = RegExp(r'''(?:^|;\s*)name="([^"]*)"''', caseSensitive: 
 /// One `multipart/form-data` body split into its fields (name → bytes).
 Map<String, Uint8List> parseFormData(Uint8List body, String boundary) {
   final delimiter = ascii.encode('--$boundary');
+  final nextDelimiter = Uint8List(2 + delimiter.length)
+    ..[0] = 13
+    ..[1] = 10
+    ..setRange(2, 2 + delimiter.length, delimiter);
   final fields = <String, Uint8List>{};
   var at = _indexOf(body, delimiter, 0);
   if (at < 0) throw const DshProtocolException('multipart body without its boundary');
@@ -36,9 +40,9 @@ Map<String, Uint8List> parseFormData(Uint8List body, String boundary) {
     start = _skipLineBreak(body, start);
     final headerEnd = _indexOf(body, const [13, 10, 13, 10], start);
     if (headerEnd < 0) throw const DshProtocolException('multipart part without headers');
-    final headers = utf8.decode(body.sublist(start, headerEnd), allowMalformed: true);
+    final headers = utf8.decode(Uint8List.sublistView(body, start, headerEnd), allowMalformed: true);
     final contentStart = headerEnd + 4;
-    final next = _indexOf(body, [13, 10, ...delimiter], contentStart);
+    final next = _indexOf(body, nextDelimiter, contentStart);
     if (next < 0) throw const DshProtocolException('multipart part without an end');
     final name = _partNamePattern.firstMatch(headers)?.group(1);
     if (name == null) throw const DshProtocolException('multipart part without a name');
@@ -110,16 +114,28 @@ int _skipLineBreak(Uint8List body, int at) {
 }
 
 int _indexOf(Uint8List haystack, List<int> needle, int from) {
-  if (needle.isEmpty) return from;
-  final first = needle.first;
-  final last = haystack.length - needle.length;
-  outer:
-  for (var i = from; i <= last; i++) {
-    if (haystack[i] != first) continue;
-    for (var j = 1; j < needle.length; j++) {
-      if (haystack[i + j] != needle[j]) continue outer;
+  final needleLength = needle.length;
+  if (needleLength == 0) return from;
+  final last = haystack.length - needleLength;
+  if (from > last) return -1;
+  final first = needle[0];
+  final lastIndex = needleLength - 1;
+  final lastByte = needle[lastIndex];
+  var i = from;
+  while (i <= last) {
+    i = haystack.indexOf(first, i);
+    if (i < 0 || i > last) return -1;
+    if (haystack[i + lastIndex] == lastByte) {
+      var matched = true;
+      for (var j = 1; j < lastIndex; j++) {
+        if (haystack[i + j] != needle[j]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) return i;
     }
-    return i;
+    i++;
   }
   return -1;
 }

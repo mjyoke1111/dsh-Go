@@ -180,6 +180,7 @@ jobs:
             test/websocket_ownership_test.dart
             test/feather_perf_and_resume_test.dart
             test/v25_protocol_hardening_test.dart
+            test/v27_warp_client_test.dart
           )
           dart test --reporter expanded "${core_tests[@]}"
 
@@ -188,7 +189,7 @@ jobs:
         run: |
           set -euo pipefail
           dart pub get
-          dart analyze lib/src/ssh_keepalive.dart lib/src/ssh_client.dart lib/src/ssh_transport.dart test/src/ssh_keepalive_test.dart
+          dart analyze lib/src/ssh_keepalive.dart lib/src/ssh_client.dart lib/src/ssh_transport.dart lib/src/ssh_channel.dart lib/src/forward/ssh_forward.dart lib/src/utils/chunk_buffer.dart lib/src/utils/fast_aes_gcm.dart lib/src/utils/openssh_chacha20_poly1305.dart lib/src/utils/list.dart test/src/ssh_keepalive_test.dart test/src/fast_aead_and_buffer_test.dart
           dart test --reporter compact
 
   kotlin-verify:

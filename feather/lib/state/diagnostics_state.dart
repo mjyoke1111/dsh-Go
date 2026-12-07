@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/painting.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -7,9 +8,13 @@ import '../runtime/runtime_bridge.dart';
 import '../ui/chat/markdown_view.dart' show FeatherSyntaxCache;
 import 'chat_state.dart';
 import 'connection_state.dart';
+import 'crash_log.dart';
 import 'drafts_state.dart';
 import 'shared_prefs_provider.dart';
 import 'ssh_tunnel.dart';
+import 'update_checker.dart' show kFeatherAppVersion;
+
+export 'crash_log.dart' show FeatherCrashEntry;
 
 /// Formats a byte count into a concise human-readable label (`B`, `KB`, `MB`, `GB`).
 String formatDiagnosticsBytes(int bytes) {
@@ -149,8 +154,8 @@ class RuntimeDiagnostics {
   );
 }
 
-/// Combined native runtime metrics, in-memory cache telemetry, and SSH TOFU
-/// known-hosts inventory exposed by [diagnosticsProvider].
+/// Combined native runtime metrics, in-memory cache telemetry, frame metrics,
+/// redacted crash log, and SSH TOFU known-hosts inventory exposed by [diagnosticsProvider].
 class FeatherDiagnosticsState {
   const FeatherDiagnosticsState({
     this.loading = false,
@@ -164,6 +169,12 @@ class FeatherDiagnosticsState {
     this.knownSshHosts = const [],
     this.connectionLatencyMs,
     this.lastActionMessage,
+    this.imageCacheBytes = 0,
+    this.imageCacheCount = 0,
+    this.frameP95Ms,
+    this.jankFrameCount = 0,
+    this.crashCount = 0,
+    this.recentErrors = const [],
   });
 
   final bool loading;
@@ -177,6 +188,12 @@ class FeatherDiagnosticsState {
   final List<KnownSshHost> knownSshHosts;
   final int? connectionLatencyMs;
   final String? lastActionMessage;
+  final int imageCacheBytes;
+  final int imageCacheCount;
+  final double? frameP95Ms;
+  final int jankFrameCount;
+  final int crashCount;
+  final List<FeatherCrashEntry> recentErrors;
 
   /// Syntax highlighting cache hit rate in `0.0..1.0` (`0.0` with zero lookups).
   double get syntaxCacheHitRate {
@@ -200,6 +217,13 @@ class FeatherDiagnosticsState {
     bool clearConnectionLatencyMs = false,
     String? lastActionMessage,
     bool clearLastActionMessage = false,
+    int? imageCacheBytes,
+    int? imageCacheCount,
+    double? frameP95Ms,
+    bool clearFrameP95Ms = false,
+    int? jankFrameCount,
+    int? crashCount,
+    List<FeatherCrashEntry>? recentErrors,
   }) {
     return FeatherDiagnosticsState(
       loading: loading ?? this.loading,
@@ -217,9 +241,18 @@ class FeatherDiagnosticsState {
       lastActionMessage: clearLastActionMessage
           ? null
           : (lastActionMessage ?? this.lastActionMessage),
+      imageCacheBytes: imageCacheBytes ?? this.imageCacheBytes,
+      imageCacheCount: imageCacheCount ?? this.imageCacheCount,
+      frameP95Ms: clearFrameP95Ms ? null : (frameP95Ms ?? this.frameP95Ms),
+      jankFrameCount: jankFrameCount ?? this.jankFrameCount,
+      crashCount: crashCount ?? this.crashCount,
+      recentErrors: recentErrors ?? this.recentErrors,
     );
   }
 }
+
+/// Alias for [FeatherDiagnosticsState] for concise references.
+typedef DiagnosticsState = FeatherDiagnosticsState;
 
 /// Riverpod controller powering `DiagnosticsPage` and `/perf` maintenance actions.
 class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
@@ -291,7 +324,7 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
     }
   }
 
-  /// Clears in-memory LRU transcript cache and `FeatherSyntaxCache`.
+  /// Clears in-memory LRU transcript cache, `FeatherSyntaxCache`, and decoded image cache.
   Future<void> purgeInMemoryCaches() async {
     try {
       ref.read(chatProvider.notifier).clearMemoryCache();
@@ -299,12 +332,128 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
       // Ignore if chatProvider cannot initialize in headless unit tests.
     }
     FeatherSyntaxCache.clear();
+    try {
+      PaintingBinding.instance.imageCache.clear();
+    } on Object {
+      // Ignore in headless unit tests without an initialized Flutter binding.
+    }
     if (!ref.mounted) return;
     state = _snapshotLocal(
       loading: _isBusy,
       native: state.native,
       lastActionMessage: 'Cleared in-memory transcript and syntax caches.',
     );
+  }
+
+  /// Clears all entries from [FeatherCrashLog] and refreshes diagnostics state.
+  void clearCrashLog() {
+    FeatherCrashLog.clear();
+    if (!ref.mounted) return;
+    state = _snapshotLocal(
+      loading: _isBusy,
+      native: state.native,
+      lastActionMessage: 'Cleared recent error log.',
+      allowInitChat: false,
+    );
+  }
+
+  /// Formats a clean, secret-free Markdown diagnostics report suitable for
+  /// clipboard sharing or bug reports.
+  String formatRedactedReport() {
+    final snapshot = _snapshotLocal(
+      loading: state.loading,
+      native: state.native,
+      lastActionMessage: state.lastActionMessage,
+      allowInitChat: false,
+    );
+    final native = snapshot.native;
+    final totalLookups = snapshot.syntaxCacheHits + snapshot.syntaxCacheMisses;
+    final hitPct = totalLookups == 0 ? 0 : (snapshot.syntaxCacheHitRate * 100).round();
+
+    final buf = StringBuffer()
+      ..writeln('# DSH Feather Diagnostics Report')
+      ..writeln('- App Version: $kFeatherAppVersion')
+      ..writeln('- Generated At: ${DateTime.now().toUtc().toIso8601String()}')
+      ..writeln()
+      ..writeln('## Runtime & Extraction');
+
+    if (native != null) {
+      final extractMiBs = native.lastExtractMiBPerSec;
+      final throughput = extractMiBs != null
+          ? '${extractMiBs.toStringAsFixed(1)} MiB/s '
+              '(${native.lastExtractEntries} entries in ${native.lastExtractMs} ms)'
+          : 'n/a';
+      buf
+        ..writeln('- Runtime Version: ${native.runtimeVersion ?? 'unknown'}')
+        ..writeln(
+          '- Runtime Schema: v${native.runtimeSchemaVersion} '
+          '(baseLayerCached: ${native.baseLayerCached})',
+        )
+        ..writeln('- Launch Method: ${native.launchMethod ?? 'unknown'}')
+        ..writeln('- Native Extractor: ${native.nativeExtractorAvailable ? 'available' : 'unavailable'}')
+        ..writeln('- Extractor Throughput: $throughput')
+        ..writeln('- V8 Heap Cap: ${native.v8HeapCapMb != null ? '${native.v8HeapCapMb} MB' : 'default'}')
+        ..writeln('- Rootfs Size: ${formatDiagnosticsBytes(native.rootfsBytes)}')
+        ..writeln(
+          '- Compile Cache: ${formatDiagnosticsBytes(native.compileCacheBytes)} '
+          '(${native.compileCacheFiles} files)',
+        );
+      if (native.nativeLoadError != null && native.nativeLoadError!.trim().isNotEmpty) {
+        buf.writeln('- Native Load Error: ${FeatherCrashLog.redact(native.nativeLoadError!.trim())}');
+      }
+    } else {
+      buf.writeln('- Native Runtime: unavailable');
+    }
+
+    buf
+      ..writeln()
+      ..writeln('## Connection & Caches')
+      ..writeln(
+        '- Connection RTT: '
+        '${snapshot.connectionLatencyMs != null ? '${snapshot.connectionLatencyMs} ms' : 'n/a'}',
+      )
+      ..writeln('- Known SSH Hosts: ${snapshot.knownSshHostCount}')
+      ..writeln('- Memory Transcript Cache: ${snapshot.memoryTranscriptCount} sessions')
+      ..writeln(
+        '- Syntax Cache: ${snapshot.syntaxCacheEntries} entries '
+        '($hitPct% hit rate, ${snapshot.syntaxCacheHits}/$totalLookups)',
+      )
+      ..writeln(
+        '- Image Cache: ${snapshot.imageCacheCount} images '
+        '(${formatDiagnosticsBytes(snapshot.imageCacheBytes)})',
+      )
+      ..writeln('- Saved Drafts: ${snapshot.draftCount}')
+      ..writeln()
+      ..writeln('## UI Frame Timing')
+      ..writeln(
+        '- Frame p95: '
+        '${snapshot.frameP95Ms != null ? '${snapshot.frameP95Ms!.toStringAsFixed(2)} ms' : 'n/a'}',
+      )
+      ..writeln(
+        '- Jank Frames (>16.67 ms): '
+        '${snapshot.jankFrameCount} / ${FeatherFrameMetrics.totalFrames} total',
+      )
+      ..writeln()
+      ..writeln('## Recent Errors (${snapshot.crashCount})');
+
+    if (snapshot.recentErrors.isEmpty) {
+      buf.writeln('- None recorded.');
+    } else {
+      for (final entry in snapshot.recentErrors) {
+        buf.writeln(
+          '- [${entry.timestamp.toUtc().toIso8601String()}] (${entry.source}) ${entry.message}',
+        );
+        final preview = entry.stackPreview;
+        if (preview != null && preview.isNotEmpty) {
+          final lines = preview.split('\n').take(3);
+          for (final line in lines) {
+            buf.writeln('  $line');
+          }
+        }
+      }
+    }
+
+    return FeatherCrashLog.redact(buf.toString().trimRight());
   }
 
   /// Deletes the on-device Node 24 compile cache via native bridge.
@@ -389,6 +538,8 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
   }) {
     final prefs = _tryReadPrefs();
     final knownHosts = prefs == null ? const <KnownSshHost>[] : listKnownSshHosts(prefs);
+    final imageCache = _readImageCacheStats();
+    final recentErrors = FeatherCrashLog.entries;
     return FeatherDiagnosticsState(
       loading: loading,
       native: native,
@@ -401,7 +552,22 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
       knownSshHosts: knownHosts,
       connectionLatencyMs: _readConnectionLatencyMs(),
       lastActionMessage: lastActionMessage,
+      imageCacheBytes: imageCache.bytes,
+      imageCacheCount: imageCache.count,
+      frameP95Ms: FeatherFrameMetrics.p95FrameMs,
+      jankFrameCount: FeatherFrameMetrics.jankFrameCount,
+      crashCount: recentErrors.length,
+      recentErrors: recentErrors,
     );
+  }
+
+  static ({int bytes, int count}) _readImageCacheStats() {
+    try {
+      final cache = PaintingBinding.instance.imageCache;
+      return (bytes: cache.currentSizeBytes, count: cache.currentSize);
+    } on Object {
+      return (bytes: 0, count: 0);
+    }
   }
 
   SharedPreferences? _tryReadPrefs() {

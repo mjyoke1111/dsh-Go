@@ -55,12 +55,17 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
     Duration(seconds: 8),
     Duration(seconds: 15),
   ];
+  static const Duration _slowReconnectInterval = Duration(seconds: 15);
+  static const int _maxSlowReconnectAttempts = 20;
 
   int _generation = 0;
   int _latencyProbeGen = 0;
   int? _inFlightLatencyConnGen;
   Future<int?>? _inFlightLatencyProbe;
   int _tunnelReconnectAttempt = 0;
+  int _slowReconnectAttempt = 0;
+  bool _inSlowReconnectMode = false;
+  bool _isForeground = true;
   bool _manuallyDisconnected = false;
   DshClient? _client;
   FeatherSshTunnel? _tunnel;
@@ -100,7 +105,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
       }
 
       _manuallyDisconnected = false;
-      _tunnelReconnectAttempt = 0;
+      _resetReconnectBackoff();
       unawaited(_connectForHost(nextHost));
     });
 
@@ -117,7 +122,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
 
       if (next.isRunning) {
         _manuallyDisconnected = false;
-        _tunnelReconnectAttempt = 0;
+        _resetReconnectBackoff();
         unawaited(_connectForHost(activeHost));
       } else if (previous?.isRunning ?? false) {
         unawaited(_disconnectInternal(manual: false));
@@ -159,7 +164,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
 
   Future<void> reconnect() {
     _manuallyDisconnected = false;
-    _tunnelReconnectAttempt = 0;
+    _resetReconnectBackoff();
     final host = ref.read(hostsProvider).activeHost;
     return _connectForHost(host);
   }
@@ -169,7 +174,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
   Future<void> _disconnectInternal({required bool manual}) async {
     _manuallyDisconnected = manual;
     _generation++;
-    _tunnelReconnectAttempt = 0;
+    _resetReconnectBackoff();
     _detachAndCloseActiveResources();
     if (!ref.mounted) return;
     final host = ref.read(hostsProvider).activeHost;
@@ -257,11 +262,21 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
   /// Probes active tunnel/mux health when returning to foreground and
   /// immediately reconnects if the transport died while backgrounded.
   Future<void> onAppResumed() async {
+    _isForeground = true;
     if (!ref.mounted || _manuallyDisconnected) return;
     if (state.phase != ConnectionPhase.connecting) {
-      _tunnelReconnectAttempt = 0;
+      _resetReconnectBackoff();
     }
     await _recoverConnectionIfNeeded(forceProbe: true);
+  }
+
+  /// Pauses slow background SSH reconnect polling when the app moves to the
+  /// background so battery is conserved until [onAppResumed] triggers recovery.
+  void onAppPaused() {
+    _isForeground = false;
+    if (_inSlowReconnectMode) {
+      _cancelReconnectTimer();
+    }
   }
 
   void _onNetworkChanged(bool available) {
@@ -269,7 +284,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
     final activeHost = ref.read(hostsProvider).activeHost;
     if (activeHost.isLocal) return;
     if (state.phase != ConnectionPhase.connecting) {
-      _tunnelReconnectAttempt = 0;
+      _resetReconnectBackoff();
     }
     unawaited(_recoverConnectionIfNeeded(forceProbe: true));
   }
@@ -305,13 +320,9 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
     final tunnel = _tunnel;
     final client = _client;
 
-    if (tunnel != null) {
-      final alive = await tunnel.probeAlive();
-      if (!ref.mounted || gen != _generation) return;
-      if (!alive) {
-        await _connectForHost(host);
-        return;
-      }
+    if (tunnel != null && tunnel.isClosed) {
+      await _connectForHost(host);
+      return;
     }
 
     if (client == null) return;
@@ -321,28 +332,103 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
       return;
     }
     if (muxState != DshConnectionState.connected) {
+      if (tunnel != null) {
+        final alive = await tunnel.probeAlive();
+        if (!ref.mounted || gen != _generation) return;
+        if (!alive) {
+          await _connectForHost(host);
+          return;
+        }
+      }
       client.mux.reconnect();
       return;
     }
 
     if (forceProbe && !host.isLocal && client.carrier is DshHttpCarrier) {
+      if (tunnel != null) {
+        // Run SSH keepalive probe & HTTP health check concurrently (1 RTT
+        // instead of 2 serial RTTs) and fail fast if either detects a dead link.
+        final probe = await _probeTunnelAndHealthConcurrently(tunnel, client);
+        if (!ref.mounted || gen != _generation) return;
+        if (!probe.alive ||
+            probe.health == DshHealth.unauthorized ||
+            probe.health == DshHealth.unreachable) {
+          await _connectForHost(host);
+        } else if (probe.health == null) {
+          client.mux.reconnect();
+        }
+        return;
+      }
       try {
         final health = await client.connection.checkHealth(timeout: const Duration(seconds: 3));
         if (!ref.mounted || gen != _generation) return;
         if (health == DshHealth.unauthorized) {
           await _connectForHost(host);
         } else if (health == DshHealth.unreachable) {
-          if (tunnel != null) {
-            await _connectForHost(host);
-          } else {
-            client.mux.reconnect();
-          }
+          client.mux.reconnect();
         }
       } on Object {
         if (!ref.mounted || gen != _generation) return;
         client.mux.reconnect();
       }
+    } else if (tunnel != null) {
+      final alive = await tunnel.probeAlive();
+      if (!ref.mounted || gen != _generation) return;
+      if (!alive) {
+        await _connectForHost(host);
+      }
     }
+  }
+
+  static Future<({bool alive, DshHealth? health})> _probeTunnelAndHealthConcurrently(
+    FeatherSshTunnel tunnel,
+    DshClient client,
+  ) {
+    final outcome = Completer<({bool alive, DshHealth? health})>();
+    bool? aliveResult;
+    DshHealth? healthResult;
+    var healthDone = false;
+
+    void tryComplete() {
+      if (outcome.isCompleted) return;
+      if (aliveResult == false ||
+          (healthDone &&
+              (healthResult == DshHealth.unreachable || healthResult == DshHealth.unauthorized))) {
+        outcome.complete((alive: aliveResult ?? false, health: healthResult));
+        return;
+      }
+      if (aliveResult != null && healthDone) {
+        outcome.complete((alive: aliveResult!, health: healthResult));
+      }
+    }
+
+    unawaited(
+      tunnel.probeAlive(timeout: const Duration(seconds: 3)).then(
+        (alive) {
+          aliveResult = alive;
+          tryComplete();
+        },
+        onError: (Object _) {
+          aliveResult = false;
+          tryComplete();
+        },
+      ),
+    );
+    unawaited(
+      client.connection.checkHealth(timeout: const Duration(seconds: 3)).then(
+        (health) {
+          healthResult = health;
+          healthDone = true;
+          tryComplete();
+        },
+        onError: (Object _) {
+          healthResult = null;
+          healthDone = true;
+          tryComplete();
+        },
+      ),
+    );
+    return outcome.future;
   }
 
   Future<void> _connectForHost(
@@ -351,7 +437,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
   }) async {
     final gen = ++_generation;
     if (!preserveBackoff) {
-      _tunnelReconnectAttempt = 0;
+      _resetReconnectBackoff();
     }
     // Detach local references synchronously and close old resources fire-and-forget
     // so a hung SSH socket never stalls the next connection attempt.
@@ -488,7 +574,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
       final activeTunnel = newTunnel;
       _client = activeClient;
       _tunnel = activeTunnel;
-      _tunnelReconnectAttempt = 0;
+      _resetReconnectBackoff();
 
       _muxStateSub = activeClient.mux.states.listen(
         (muxState) {
@@ -594,34 +680,70 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
     );
   }
 
+  void _resetReconnectBackoff() {
+    _tunnelReconnectAttempt = 0;
+    _slowReconnectAttempt = 0;
+    _inSlowReconnectMode = false;
+  }
+
   /// Schedules the next exponential-backoff SSH tunnel reconnect attempt
-  /// (`1s -> 2s -> 4s -> 8s -> 15s`, capped at 5 attempts). Returns `true` if a
-  /// retry was scheduled, or `false` once attempts are exhausted.
+  /// (`1s -> 2s -> 4s -> 8s -> 15s`), then transitions to a capped slow-retry
+  /// interval (every 15s while foregrounded and not manually disconnected) so
+  /// long server restarts recover automatically without permanently stranding
+  /// the user in [ConnectionPhase.error].
   bool _scheduleTunnelReconnect(HostProfile host, Object? error) {
-    if (_tunnelReconnectAttempt >= _tunnelReconnectDelays.length) {
-      return false;
-    }
-    final attemptIndex = _tunnelReconnectAttempt++;
-    final delay = _tunnelReconnectDelays[attemptIndex];
+    if (_manuallyDisconnected) return false;
     final currentHost = _latestHostMetadata(host);
 
+    if (_tunnelReconnectAttempt < _tunnelReconnectDelays.length) {
+      final attemptIndex = _tunnelReconnectAttempt++;
+      final delay = _tunnelReconnectDelays[attemptIndex];
+      _inSlowReconnectMode = false;
+
+      state = FeatherConnectionState(
+        phase: ConnectionPhase.connecting,
+        host: currentHost,
+        errorMessage:
+            'SSH tunnel dropped — reconnecting (${attemptIndex + 1}/${_tunnelReconnectDelays.length})...',
+        muxState: DshConnectionState.reconnecting,
+      );
+
+      _armReconnectTimer(host, delay);
+      return true;
+    }
+
+    if (_slowReconnectAttempt >= _maxSlowReconnectAttempts) {
+      _inSlowReconnectMode = false;
+      return false;
+    }
+
+    _slowReconnectAttempt++;
+    _inSlowReconnectMode = true;
+    final baseReason = error != null ? _formatError(error) : 'SSH tunnel closed unexpectedly.';
     state = FeatherConnectionState(
-      phase: ConnectionPhase.connecting,
+      phase: ConnectionPhase.error,
       host: currentHost,
-      errorMessage:
-          'SSH tunnel dropped — reconnecting (${attemptIndex + 1}/${_tunnelReconnectDelays.length})...',
+      errorMessage: _isForeground
+          ? '$baseReason Retrying in ${_slowReconnectInterval.inSeconds}s...'
+          : baseReason,
       muxState: DshConnectionState.reconnecting,
     );
 
+    if (_isForeground) {
+      _armReconnectTimer(host, _slowReconnectInterval);
+    }
+    return true;
+  }
+
+  void _armReconnectTimer(HostProfile host, Duration delay) {
     _cancelReconnectTimer();
     _reconnectTimer = Timer(delay, () {
       _reconnectTimer = null;
-      if (!ref.mounted) return;
+      if (!ref.mounted || _manuallyDisconnected) return;
       final activeHost = ref.read(hostsProvider).activeHost;
       if (!activeHost.sameTransportAs(host)) return;
       unawaited(_connectForHost(activeHost, preserveBackoff: true));
     });
-    return true;
   }
 
   void _cancelReconnectTimer() {

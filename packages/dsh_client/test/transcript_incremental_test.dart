@@ -409,8 +409,7 @@ void main() {
     p.wire(call(1, 'c'));
     p.wire(result(2, 'c'));
     final oldA = p.a.items, oldB = p.b.items;
-    oldA.removeLast();
-    oldB.removeLast();
+    expect(() => oldA.removeLast(), throwsUnsupportedError);
     p.check();
     p.wire(end(3));
     final beforeA = norm(oldA), beforeB = norm(oldB);

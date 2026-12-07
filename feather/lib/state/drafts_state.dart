@@ -19,13 +19,19 @@ class DraftsController extends Notifier<Map<String, String>> {
   static const Duration saveDebounce = Duration(milliseconds: 300);
 
   final LinkedHashMap<String, String> _ordered = LinkedHashMap<String, String>();
+  final Map<String, int> _entryBytes = <String, int>{};
+  int _totalEntryBytes = 0;
   SharedPreferences? _prefs;
   Timer? _saveTimer;
   bool _dirty = false;
 
+  int get _totalJsonBytes => _ordered.isEmpty ? 2 : 2 + _totalEntryBytes + (_ordered.length - 1);
+
   @override
   Map<String, String> build() {
     _ordered.clear();
+    _entryBytes.clear();
+    _totalEntryBytes = 0;
     _saveTimer?.cancel();
     _saveTimer = null;
     _dirty = false;
@@ -75,9 +81,11 @@ class DraftsController extends Notifier<Map<String, String>> {
     }
     if (_ordered[key] == bounded) return;
 
-    // Move updated key to the MRU tail so LRU eviction keeps recent drafts.
-    _ordered.remove(key);
-    _ordered[key] = bounded;
+    // Move updated key to the MRU tail so LRU eviction keeps recent drafts,
+    // updating per-key UTF-8 JSON byte accounting in O(1) without re-encoding
+    // unrelated drafts.
+    _removeEntry(key);
+    _insertEntry(key, bounded);
     _enforceBounds(protectedKey: key);
 
     state = Map<String, String>.unmodifiable(_ordered);
@@ -88,7 +96,7 @@ class DraftsController extends Notifier<Map<String, String>> {
   void clearDraft(String? sessionId, {String? hostId}) {
     final key = _storageKey(sessionId, hostId: hostId);
     if (!_ordered.containsKey(key)) return;
-    _ordered.remove(key);
+    _removeEntry(key);
     state = Map<String, String>.unmodifiable(_ordered);
     _scheduleSave();
   }
@@ -121,12 +129,15 @@ class DraftsController extends Notifier<Map<String, String>> {
         }
         final bounded = _boundDraftValue(key, value);
         if (bounded.isNotEmpty) {
-          _ordered[key] = bounded;
+          _removeEntry(key);
+          _insertEntry(key, bounded);
         }
       }
       _enforceBounds();
     } on Object {
       _ordered.clear();
+      _entryBytes.clear();
+      _totalEntryBytes = 0;
     }
   }
 
@@ -147,10 +158,35 @@ class DraftsController extends Notifier<Map<String, String>> {
       if (_ordered.isEmpty) {
         await prefs.remove(prefsKey);
       } else {
-        await prefs.setString(prefsKey, jsonEncode(_ordered));
+        var encoded = jsonEncode(_ordered);
+        if (utf8.encode(encoded).length > maxTotalBytes) {
+          _enforceExactJsonBounds();
+          if (_ordered.isEmpty) {
+            await prefs.remove(prefsKey);
+            return;
+          }
+          encoded = jsonEncode(_ordered);
+        }
+        await prefs.setString(prefsKey, encoded);
       }
     } on Object {
       // Best-effort persistence; drafts remain in memory.
+    }
+  }
+
+  void _insertEntry(String key, String value) {
+    final bytes = _entryJsonUtf8Bytes(key, value);
+    _ordered[key] = value;
+    _entryBytes[key] = bytes;
+    _totalEntryBytes += bytes;
+  }
+
+  void _removeEntry(String key) {
+    if (_ordered.remove(key) != null) {
+      final prevBytes = _entryBytes.remove(key);
+      if (prevBytes != null) {
+        _totalEntryBytes -= prevBytes;
+      }
     }
   }
 
@@ -158,20 +194,33 @@ class DraftsController extends Notifier<Map<String, String>> {
     while (_ordered.length > maxEntries) {
       final evictKey = _oldestEvictableKey(protectedKey);
       if (evictKey == null) break;
-      _ordered.remove(evictKey);
+      _removeEntry(evictKey);
     }
-    while (_ordered.length > 1 && _encodedUtf8Length(_ordered) > maxTotalBytes) {
+    while (_ordered.length > 1 && _totalJsonBytes > maxTotalBytes) {
       final evictKey = _oldestEvictableKey(protectedKey);
       if (evictKey == null) break;
-      _ordered.remove(evictKey);
+      _removeEntry(evictKey);
+    }
+    if (_ordered.length == 1 && _totalJsonBytes > maxTotalBytes) {
+      final soleKey = _ordered.keys.first;
+      final trimmed = _truncateForJsonLimit(soleKey, _ordered[soleKey]!, maxTotalBytes);
+      _removeEntry(soleKey);
+      if (trimmed.isNotEmpty) {
+        _insertEntry(soleKey, trimmed);
+      }
+    }
+  }
+
+  void _enforceExactJsonBounds() {
+    while (_ordered.length > 1 && _encodedUtf8Length(_ordered) > maxTotalBytes) {
+      _removeEntry(_ordered.keys.first);
     }
     if (_ordered.length == 1 && _encodedUtf8Length(_ordered) > maxTotalBytes) {
       final soleKey = _ordered.keys.first;
       final trimmed = _truncateForJsonLimit(soleKey, _ordered[soleKey]!, maxTotalBytes);
-      if (trimmed.isEmpty) {
-        _ordered.remove(soleKey);
-      } else {
-        _ordered[soleKey] = trimmed;
+      _removeEntry(soleKey);
+      if (trimmed.isNotEmpty) {
+        _insertEntry(soleKey, trimmed);
       }
     }
   }
@@ -188,63 +237,152 @@ class DraftsController extends Notifier<Map<String, String>> {
     return utf8.encode(jsonEncode(map)).length;
   }
 
+  /// Exact UTF-8 byte length of `"key":"value"` as produced by `jsonEncode`.
+  static int _entryJsonUtf8Bytes(String key, String value) =>
+      _jsonStringUtf8Bytes(key) + 1 + _jsonStringUtf8Bytes(value);
+
+  /// Exact UTF-8 byte length of `jsonEncode(value)` without allocating a String
+  /// or `Uint8List`.
+  static int _jsonStringUtf8Bytes(String value) {
+    final len = value.length;
+    var bytes = 2; // opening + closing quotes
+    for (var i = 0; i < len; i++) {
+      final unit = value.codeUnitAt(i);
+      if (unit < 0x80) {
+        if (unit == 0x22 ||
+            unit == 0x5C ||
+            unit == 0x08 ||
+            unit == 0x09 ||
+            unit == 0x0A ||
+            unit == 0x0C ||
+            unit == 0x0D) {
+          bytes += 2;
+        } else if (unit < 0x20) {
+          bytes += 6; // \u00XX
+        } else {
+          bytes += 1;
+        }
+      } else if (unit < 0x800) {
+        bytes += 2;
+      } else if (unit >= 0xD800 && unit <= 0xDBFF) {
+        if (i + 1 < len) {
+          final next = value.codeUnitAt(i + 1);
+          if (next >= 0xDC00 && next <= 0xDFFF) {
+            bytes += 4;
+            i++;
+            continue;
+          }
+        }
+        bytes += 3; // lone surrogate encoded as U+FFFD
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
+  }
+
   static String _boundDraftValue(String key, String text) {
-    final rawBounded = _truncateUtf8(text, maxTotalBytes - 128);
+    // O(1) fast path: worst-case UTF-8 expansion is 3 bytes/codeUnit and
+    // worst-case JSON escape expansion is 6 bytes/codeUnit (\u00XX).
+    const maxRawUtf8 = maxTotalBytes - 128;
+    if (text.length * 3 <= maxRawUtf8 &&
+        (key.length + text.length) * 6 + 7 <= maxTotalBytes) {
+      return text;
+    }
+    final rawBounded = _truncateUtf8(text, maxRawUtf8);
     return _truncateForJsonLimit(key, rawBounded, maxTotalBytes);
   }
 
   static String _truncateForJsonLimit(String key, String value, int maxJsonBytes) {
-    if (_encodedUtf8Length(<String, String>{key: value}) <= maxJsonBytes) {
+    final keyOverhead = 2 + _jsonStringUtf8Bytes(key) + 1; // {"key":...}
+    final maxValueJsonBytes = maxJsonBytes - keyOverhead;
+    if (maxValueJsonBytes < 2) return '';
+    if (_jsonStringUtf8Bytes(value) <= maxValueJsonBytes) {
       return value;
     }
-    var lo = 0;
-    var hi = value.length;
-    while (lo < hi) {
-      final mid = (lo + hi + 1) >> 1;
-      var safeMid = mid;
-      if (safeMid > 0 &&
-          safeMid < value.length &&
-          value.codeUnitAt(safeMid - 1) >= 0xD800 &&
-          value.codeUnitAt(safeMid - 1) <= 0xDBFF) {
-        safeMid--;
-      }
-      if (safeMid <= lo) {
-        // Advance past a surrogate pair only if both units fit.
-        if (mid < value.length &&
-            _encodedUtf8Length(<String, String>{key: value.substring(0, mid + 1)}) <= maxJsonBytes) {
-          lo = mid + 1;
+
+    // Linear scan over UTF-16 code units finds the exact longest valid prefix
+    // fitting in maxValueJsonBytes with zero intermediate allocations.
+    final len = value.length;
+    var used = 2; // opening + closing quotes
+    var end = 0;
+    while (end < len) {
+      final unit = value.codeUnitAt(end);
+      int charBytes;
+      var advance = 1;
+      if (unit < 0x80) {
+        if (unit == 0x22 ||
+            unit == 0x5C ||
+            unit == 0x08 ||
+            unit == 0x09 ||
+            unit == 0x0A ||
+            unit == 0x0C ||
+            unit == 0x0D) {
+          charBytes = 2;
+        } else if (unit < 0x20) {
+          charBytes = 6;
         } else {
-          hi = mid - 1;
+          charBytes = 1;
         }
-        continue;
-      }
-      final candidate = value.substring(0, safeMid);
-      if (_encodedUtf8Length(<String, String>{key: candidate}) <= maxJsonBytes) {
-        lo = safeMid;
+      } else if (unit < 0x800) {
+        charBytes = 2;
+      } else if (unit >= 0xD800 && unit <= 0xDBFF) {
+        if (end + 1 < len) {
+          final next = value.codeUnitAt(end + 1);
+          if (next >= 0xDC00 && next <= 0xDFFF) {
+            charBytes = 4;
+            advance = 2;
+          } else {
+            charBytes = 3;
+          }
+        } else {
+          charBytes = 3;
+        }
       } else {
-        hi = safeMid - 1;
+        charBytes = 3;
       }
+      if (used + charBytes > maxValueJsonBytes) break;
+      used += charBytes;
+      end += advance;
     }
-    if (lo <= 0) return '';
-    var finalEnd = lo;
-    if (finalEnd < value.length &&
-        value.codeUnitAt(finalEnd - 1) >= 0xD800 &&
-        value.codeUnitAt(finalEnd - 1) <= 0xDBFF) {
-      finalEnd--;
-    }
-    return value.substring(0, finalEnd);
+    if (end <= 0) return '';
+    return value.substring(0, end);
   }
 
   static String _truncateUtf8(String value, int maxBytes) {
     if (maxBytes <= 0) return '';
-    final encoded = utf8.encode(value);
-    if (encoded.length <= maxBytes) return value;
-    // Slice conservatively on UTF-8 bytes and decode with malformed replacement stripped.
-    var end = maxBytes;
-    while (end > 0 && (encoded[end] & 0xC0) == 0x80) {
-      end--;
+    final len = value.length;
+    var used = 0;
+    var end = 0;
+    while (end < len) {
+      final unit = value.codeUnitAt(end);
+      int charBytes;
+      var advance = 1;
+      if (unit < 0x80) {
+        charBytes = 1;
+      } else if (unit < 0x800) {
+        charBytes = 2;
+      } else if (unit >= 0xD800 && unit <= 0xDBFF) {
+        if (end + 1 < len) {
+          final next = value.codeUnitAt(end + 1);
+          if (next >= 0xDC00 && next <= 0xDFFF) {
+            charBytes = 4;
+            advance = 2;
+          } else {
+            charBytes = 3;
+          }
+        } else {
+          charBytes = 3;
+        }
+      } else {
+        charBytes = 3;
+      }
+      if (used + charBytes > maxBytes) break;
+      used += charBytes;
+      end += advance;
     }
-    return utf8.decode(encoded.sublist(0, end), allowMalformed: true);
+    if (end >= len) return value;
+    return value.substring(0, end);
   }
 
   static String _normalizeKey(String? sessionId) =>

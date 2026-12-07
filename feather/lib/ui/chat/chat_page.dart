@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../runtime/engine_hibernate.dart';
 import '../../state/chat_state.dart';
+import '../../state/crash_log.dart';
 import '../../state/hosts_state.dart';
 import '../../state/sessions_state.dart';
 import '../drawer/sessions_drawer.dart';
@@ -43,6 +44,11 @@ class _ChatPageState extends ConsumerState<ChatPage> {
   int _activeMatchCursor = 0;
   int _searchScrollNonce = 0;
 
+  List<ChatItem>? _cachedSearchItems;
+  String _cachedSearchQuery = '';
+  List<({String key, int itemIndex})> _cachedSearchMatches = const [];
+  Set<String> _cachedSearchMatchKeys = const <String>{};
+
   String? _jumpTargetKey;
   int _jumpTargetIndex = -1;
   int _jumpTotalItems = 0;
@@ -59,9 +65,10 @@ class _ChatPageState extends ConsumerState<ChatPage> {
 
   void _showSnack(String message) {
     if (!mounted) return;
+    final safeMessage = FeatherCrashLog.redact(message);
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(message)));
+      ..showSnackBar(SnackBar(content: Text(safeMessage)));
   }
 
   void _handleMenuAction(ChatMenuAction action) {
@@ -194,6 +201,10 @@ class _ChatPageState extends ConsumerState<ChatPage> {
   void _closeSearch() {
     if (!_searchOpen && _searchQuery.isEmpty) return;
     _searchController.clear();
+    _cachedSearchItems = null;
+    _cachedSearchQuery = '';
+    _cachedSearchMatches = const [];
+    _cachedSearchMatchKeys = const <String>{};
     setState(() {
       _searchOpen = false;
       _searchQuery = '';
@@ -220,14 +231,15 @@ class _ChatPageState extends ConsumerState<ChatPage> {
 
   static bool _itemMatchesQuery(ChatItem item, String lowerQuery) {
     return switch (item) {
-      final UserChatItem u => u.text.toLowerCase().contains(lowerQuery),
+      final UserChatItem u => u.text.isNotEmpty && u.text.toLowerCase().contains(lowerQuery),
       final AssistantChatItem a =>
-        a.text.toLowerCase().contains(lowerQuery) || a.reasoning.toLowerCase().contains(lowerQuery),
+        (a.text.isNotEmpty && a.text.toLowerCase().contains(lowerQuery)) ||
+            (a.reasoning.isNotEmpty && a.reasoning.toLowerCase().contains(lowerQuery)),
       final ToolChatItem t =>
-        t.name.toLowerCase().contains(lowerQuery) ||
-            t.arguments.toLowerCase().contains(lowerQuery) ||
-            t.resultText.toLowerCase().contains(lowerQuery),
-      final NoticeChatItem n => n.text.toLowerCase().contains(lowerQuery),
+        (t.name.isNotEmpty && t.name.toLowerCase().contains(lowerQuery)) ||
+            (t.arguments.isNotEmpty && t.arguments.toLowerCase().contains(lowerQuery)) ||
+            (t.resultText.isNotEmpty && t.resultText.toLowerCase().contains(lowerQuery)),
+      final NoticeChatItem n => n.text.isNotEmpty && n.text.toLowerCase().contains(lowerQuery),
     };
   }
 
@@ -242,6 +254,26 @@ class _ChatPageState extends ConsumerState<ChatPage> {
       }
     }
     return matches;
+  }
+
+  void _syncMemoizedSearchMatches(List<ChatItem> items, String trimmedQuery) {
+    if (trimmedQuery.isEmpty) {
+      _cachedSearchItems = null;
+      _cachedSearchQuery = '';
+      _cachedSearchMatches = const [];
+      _cachedSearchMatchKeys = const <String>{};
+      return;
+    }
+    if (identical(items, _cachedSearchItems) && trimmedQuery == _cachedSearchQuery) {
+      return;
+    }
+    final matches = _computeSearchMatches(items, trimmedQuery);
+    _cachedSearchItems = items;
+    _cachedSearchQuery = trimmedQuery;
+    _cachedSearchMatches = matches;
+    _cachedSearchMatchKeys = matches.isEmpty
+        ? const <String>{}
+        : Set<String>.unmodifiable({for (final m in matches) m.key});
   }
 
   void _onEditUserMessage(UserChatItem item) {
@@ -283,18 +315,18 @@ class _ChatPageState extends ConsumerState<ChatPage> {
     });
 
     // Only watch `items` when search is actively open with a non-empty query;
-    // otherwise ChatPage never rebuilds on streaming ticks.
+    // otherwise ChatPage never rebuilds on streaming ticks. Memoized on
+    // `(identical(items), trimmedQuery)` so Prev/Next stepping does 0ms work.
     final trimmedSearch = _searchOpen ? _searchQuery.trim() : '';
     final searchItems = trimmedSearch.isNotEmpty
         ? ref.watch(chatProvider.select((s) => s.items))
         : const <ChatItem>[];
-    final matches = trimmedSearch.isNotEmpty
-        ? _computeSearchMatches(searchItems, trimmedSearch)
-        : const <({String key, int itemIndex})>[];
+    _syncMemoizedSearchMatches(searchItems, trimmedSearch);
+    final matches = _cachedSearchMatches;
     final matchCount = matches.length;
     final clampedCursor = matchCount == 0 ? 0 : _activeMatchCursor.clamp(0, matchCount - 1);
     final activeMatch = matchCount > 0 ? matches[clampedCursor] : null;
-    final matchKeySet = matchCount > 0 ? <String>{for (final m in matches) m.key} : const <String>{};
+    final matchKeySet = _cachedSearchMatchKeys;
 
     final (hasTodos, hasPendingOverlay, hasTopBanner) = ref.watch(
       chatProvider.select(

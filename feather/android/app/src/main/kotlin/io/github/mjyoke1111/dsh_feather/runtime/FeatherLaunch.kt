@@ -23,6 +23,7 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributeView
 import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
 import java.security.SecureRandom
 
 /**
@@ -39,6 +40,7 @@ object FeatherLaunch {
     const val DEFAULT_PORT = 3080
 
     private const val DIRECT_OWNED = "opt/dsh-app/direct"
+    internal const val PREPARED_FINGERPRINT_FILE = ".prepared.v1"
     private const val ALIAS_MARKER = ".dsh-go-direct-path-alias"
     private const val TAWC_LINK_PREFIX = "tawcroot:link:"
     private const val TAWC_TEMP_PREFIX = ".dsh-feather-tawc-"
@@ -94,8 +96,13 @@ object FeatherLaunch {
     @Volatile
     private var cachedDirect: DirectPreparedCache? = null
 
-    fun clearPreparedDirectCache() {
+    fun clearPreparedDirectCache(rootfs: File? = null) {
         cachedDirect = null
+        if (rootfs != null) {
+            runCatching {
+                Files.deleteIfExists(File(rootfs, "$DIRECT_OWNED/$PREPARED_FINGERPRINT_FILE").toPath())
+            }
+        }
     }
 
     fun pickPort(): Int {
@@ -175,6 +182,7 @@ object FeatherLaunch {
         directFailed: Boolean = false,
         tawcFailed: Boolean = false,
         onLog: (String) -> Unit = {},
+        preferredMethod: LaunchMethod? = null,
     ): LaunchPlan {
         val canonicalRoot = rootfs.canonicalFile
         val rootPath = canonicalRoot.path
@@ -234,7 +242,7 @@ object FeatherLaunch {
             hasGeneratedConfig(canonicalRoot) &&
             directCompatibilityReason(canonicalRoot) == null
 
-        val preferred = if (warmDirectHit) {
+        val preferred = preferredMethod ?: if (warmDirectHit) {
             LaunchMethod.DIRECT
         } else {
             selectMethod(canonicalRoot, manifest.abi, nativeLibraryDir, apiLevel, directFailed, tawcFailed)
@@ -257,7 +265,7 @@ object FeatherLaunch {
                     skipAvailabilityCheck = true,
                 )
             } catch (e: Exception) {
-                cachedDirect = null
+                clearPreparedDirectCache(canonicalRoot)
                 onLog("[feather] direct launch preparation failed (${e.message ?: e.javaClass.simpleName}); falling back")
             }
         }
@@ -337,6 +345,47 @@ object FeatherLaunch {
         listOf("opt", "opt/dsh-app", DIRECT_OWNED).all {
             Files.isDirectory(File(rootfs, it).toPath(), LinkOption.NOFOLLOW_LINKS)
         } && Files.isRegularFile(File(rootfs, "$DIRECT_OWNED/config.json").toPath(), LinkOption.NOFOLLOW_LINKS)
+
+    private fun directPreparedFingerprint(key: DirectPreparedKey): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        fun feed(value: String?) {
+            if (value == null) {
+                digest.update(byteArrayOf(0))
+            } else {
+                val bytes = value.toByteArray(Charsets.UTF_8)
+                val header = ByteBuffer.allocate(5).order(ByteOrder.BIG_ENDIAN)
+                    .put(1.toByte())
+                    .putInt(bytes.size)
+                    .array()
+                digest.update(header)
+                digest.update(bytes)
+            }
+        }
+        feed("feather-direct-prepared-v1")
+        feed(key.runtimeVersion)
+        feed(key.rootPath)
+        feed(key.nativeLibraryDir)
+        feed(key.abi)
+        feed(key.hostShell)
+        feed(key.guestPath)
+        feed(key.prootArgv.size.toString())
+        for (arg in key.prootArgv) feed(arg)
+        feed(key.prootHostEnv.size.toString())
+        for ((k, v) in key.prootHostEnv) {
+            feed(k)
+            feed(v)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) } + "\n"
+    }
+
+    private fun hasMatchingPreparedFingerprint(root: File, expectedFingerprint: String): Boolean = runCatching {
+        if (!hasGeneratedConfig(root)) return@runCatching false
+        val fpFile = File(root, "$DIRECT_OWNED/$PREPARED_FINGERPRINT_FILE")
+        val fpPath = fpFile.toPath()
+        Files.isRegularFile(fpPath, LinkOption.NOFOLLOW_LINKS) &&
+            fpFile.length() <= 256L &&
+            fpFile.readText(Charsets.UTF_8) == expectedFingerprint
+    }.getOrDefault(false)
 
     private fun markerText(rootfs: File): String = "v1\n${rootfs.canonicalPath}\n"
 
@@ -500,6 +549,8 @@ object FeatherLaunch {
         )
 
         val cached = cachedDirect?.takeIf { it.key == cacheKey && hasGeneratedConfig(root) }
+        val expectedFingerprint = if (cached == null) directPreparedFingerprint(cacheKey) else null
+        val diskHit = cached == null && expectedFingerprint != null && hasMatchingPreparedFingerprint(root, expectedFingerprint)
         val mounts: List<Mount>
         val bin: String
         val loader: String
@@ -517,6 +568,25 @@ object FeatherLaunch {
             libraries = cached.libraries
             node = cached.node
             preload = cached.preload
+        } else if (diskHit) {
+            if (!skipAvailabilityCheck) {
+                check(directCompatibilityReason(root) == null) { "direct engine: proot hard-link store incompatible" }
+            }
+            loader = File(root, loaderPath(abi)).path
+            libraries = libraryDirectories(abi).joinToString(":") { File(root, it).path }
+            node = File(root, "opt/node/bin/node").path
+            preload = File(root, DIRECT_PRELOAD).path
+            bin = File(root, "$DIRECT_OWNED/bin").path
+            mounts = parseMounts(proot, rootPath)
+            cachedDirect = DirectPreparedCache(
+                key = cacheKey,
+                mounts = mounts,
+                bin = bin,
+                loader = loader,
+                libraries = libraries,
+                node = node,
+                preload = preload,
+            )
         } else {
             if (!skipAvailabilityCheck) {
                 val unavailable = directUnavailable(root, abi)
@@ -593,6 +663,7 @@ object FeatherLaunch {
                 "],\"ripgrep\":{\"path\":" + jsonString(rg.path) + ",\"dynamic\":$dynamic}}\n"
             writeAtomic(File(owned, "config.json"), config)
             preservePhysicalAlias(root)
+            writeAtomic(File(owned, PREPARED_FINGERPRINT_FILE), expectedFingerprint ?: directPreparedFingerprint(cacheKey))
 
             cachedDirect = DirectPreparedCache(
                 key = cacheKey,

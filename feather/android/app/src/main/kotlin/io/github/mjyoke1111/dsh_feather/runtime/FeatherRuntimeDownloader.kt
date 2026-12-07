@@ -7,7 +7,6 @@ import android.os.Process as AndroidProcess
 import android.system.Os
 import android.system.OsConstants
 import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -218,6 +217,7 @@ class FeatherRuntimeDownloader(
                     )
                     enginePlan.targetFile.delete()
                     downloadedArchives.add(enginePlan.targetFile)
+                    val skipEngineJavaSha = enginePlan.archive.isZstd && nativeAvailable()
                     downloadFile(
                         urlString = enginePlan.url,
                         targetFile = enginePlan.targetFile,
@@ -227,10 +227,18 @@ class FeatherRuntimeDownloader(
                         isCancelled = isCancelled,
                         resumable = true,
                         partFile = enginePlan.partFile,
+                        skipSha256Verification = skipEngineJavaSha,
                     )
                     if (isCancelled()) throw IOException("Installation cancelled")
                     val engineLen = enginePlan.targetFile.length().takeIf { it > 0L } ?: enginePlan.expectedBytes
-                    onLog("[feather] engine layer SHA-256 verified ($engineLen bytes); extracting delta")
+                    if (skipEngineJavaSha) {
+                        onLog(
+                            "[feather] engine layer downloaded ($engineLen bytes); " +
+                                "verifying SHA-256 during native delta extraction",
+                        )
+                    } else {
+                        onLog("[feather] engine layer SHA-256 verified ($engineLen bytes); extracting delta")
+                    }
 
                     val engineMetrics = extractArchiveWithMetrics(
                         archiveFile = enginePlan.targetFile,
@@ -287,18 +295,21 @@ class FeatherRuntimeDownloader(
                 }
             }
 
-            // Full staged install (Schema 1 single-archive OR Schema 2 base + engine).
+            // Full staged install (Schema 1 single-archive OR Schema 2 layer-by-layer base -> extract -> delete -> engine).
             val expectedUncompressed = manifest.uncompressedBytes.takeIf { it > 0L } ?: DEFAULT_UNCOMPRESSED_BYTES
-            var remainingDownloadBytes = 0L
+            var maxLayerRemainingBytes = 0L
             for (planned in archivePlan) {
                 val resumed = existingResumedBytes(
                     partFile = planned.partFile,
                     stateFile = planned.stateFile,
                     expectedArchiveBytes = planned.expectedBytes,
                 )
-                remainingDownloadBytes += (planned.expectedBytes - resumed).coerceAtLeast(0L)
+                val remaining = (planned.expectedBytes - resumed).coerceAtLeast(0L)
+                if (remaining > maxLayerRemainingBytes) {
+                    maxLayerRemainingBytes = remaining
+                }
             }
-            val requiredBytes = remainingDownloadBytes + (expectedUncompressed * 115L / 100L)
+            val requiredBytes = maxLayerRemainingBytes + (expectedUncompressed * 115L / 100L)
             val freeBytes = availableSpaceProvider(baseDir)
             if (freeBytes < requiredBytes) {
                 throw IOException(
@@ -308,7 +319,12 @@ class FeatherRuntimeDownloader(
             }
 
             val combinedDownloadTotal = archivePlan.sumOf { it.expectedBytes.coerceAtLeast(1L) }
+            var combinedExtractTotal = combinedDownloadTotal
             var completedDownloadBytes = 0L
+            var completedExtractBytes = 0L
+            var totalExtractMs = 0L
+            var totalExtractedBytes = 0L
+            var totalExtractEntries = 0L
             for (planned in archivePlan) {
                 if (isCancelled()) throw IOException("Installation cancelled")
                 planned.targetFile.delete()
@@ -327,6 +343,7 @@ class FeatherRuntimeDownloader(
                 } else {
                     onLog("[feather] downloading $label (${planned.expectedBytes / (1024 * 1024)} MB)")
                 }
+                val skipJavaSha = planned.archive.isZstd && nativeAvailable()
                 val baseOffset = completedDownloadBytes
                 downloadFile(
                     urlString = planned.url,
@@ -343,23 +360,25 @@ class FeatherRuntimeDownloader(
                     isCancelled = isCancelled,
                     resumable = true,
                     partFile = planned.partFile,
+                    skipSha256Verification = skipJavaSha,
                 )
                 if (isCancelled()) throw IOException("Installation cancelled")
-                val actualLen = planned.targetFile.length().takeIf { it > 0L } ?: planned.expectedBytes
+                val actualLen = planned.targetFile.length().takeIf { it > 0L }
+                    ?: planned.expectedBytes.coerceAtLeast(1L)
                 completedDownloadBytes += actualLen
-                onLog("[feather] $label SHA-256 verified ($actualLen bytes)")
-            }
+                if (skipJavaSha) {
+                    onLog(
+                        "[feather] $label downloaded ($actualLen bytes); " +
+                            "verifying SHA-256 during native extraction",
+                    )
+                } else {
+                    onLog("[feather] $label SHA-256 verified ($actualLen bytes)")
+                }
 
-            val combinedExtractTotal = archivePlan.sumOf {
-                it.targetFile.length().takeIf { len -> len > 0L } ?: it.expectedBytes.coerceAtLeast(1L)
-            }
-            var completedExtractBytes = 0L
-            var totalExtractMs = 0L
-            var totalExtractedBytes = 0L
-            var totalExtractEntries = 0L
-            for (planned in archivePlan) {
-                if (isCancelled()) throw IOException("Installation cancelled")
-                val archiveLength = planned.targetFile.length().coerceAtLeast(1L)
+                val estimatedLen = planned.expectedBytes.coerceAtLeast(1L)
+                if (actualLen != estimatedLen) {
+                    combinedExtractTotal = (combinedExtractTotal - estimatedLen + actualLen).coerceAtLeast(1L)
+                }
                 val extractOffset = completedExtractBytes
                 val metrics = extractArchiveWithMetrics(
                     archiveFile = planned.targetFile,
@@ -383,8 +402,8 @@ class FeatherRuntimeDownloader(
                 totalExtractMs += metrics.elapsedMs
                 totalExtractedBytes += metrics.extractedBytes
                 totalExtractEntries += metrics.entriesExtracted
-                completedExtractBytes += archiveLength
-                // Delete each archive immediately after extraction to reclaim flash before next layer/activation.
+                completedExtractBytes += actualLen
+                // Delete each archive immediately after extraction to reclaim flash before downloading the next layer.
                 planned.targetFile.delete()
                 planned.partFile.delete()
                 planned.stateFile.delete()
@@ -783,6 +802,7 @@ class FeatherRuntimeDownloader(
         isCancelled: () -> Boolean = { false },
         resumable: Boolean = false,
         partFile: File = File(targetFile.parentFile, "${targetFile.name}.part"),
+        skipSha256Verification: Boolean = false,
     ) {
         targetFile.parentFile?.mkdirs()
         val stateFile = segmentStateFile(partFile)
@@ -820,6 +840,7 @@ class FeatherRuntimeDownloader(
                     partFile = partFile,
                     stateFile = stateFile,
                     expectedSha256 = expectedSha256,
+                    skipSha256Verification = skipSha256Verification,
                     onProgress = onProgress,
                     isCancelled = isCancelled,
                     activeConnections = activeConnections,
@@ -834,6 +855,7 @@ class FeatherRuntimeDownloader(
             targetFile = targetFile,
             partFile = partFile,
             expectedSha256 = expectedSha256,
+            skipSha256Verification = skipSha256Verification,
             fallbackTotalBytes = fallbackTotalBytes,
             onProgress = onProgress,
             isCancelled = isCancelled,
@@ -861,6 +883,7 @@ class FeatherRuntimeDownloader(
             // 1. Try lightweight HEAD request first.
             val headResult = runCatching {
                 var conn: HttpURLConnection? = null
+                var reuseConnection = false
                 try {
                     conn = openWithRedirects(
                         initialUrl = urlString,
@@ -875,6 +898,10 @@ class FeatherRuntimeDownloader(
                         val acceptRanges = conn.getHeaderField("Accept-Ranges")
                         val etag = conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() }
                         val finalUrl = conn.url.toString()
+                        reuseConnection = runCatching {
+                            conn.inputStream.close()
+                            true
+                        }.getOrDefault(false)
                         if (total > 0L && acceptRanges?.equals("bytes", ignoreCase = true) == true) {
                             return@runCatching ProbeResult(
                                 resolvedUrl = finalUrl,
@@ -888,7 +915,9 @@ class FeatherRuntimeDownloader(
                 } finally {
                     if (conn != null) {
                         activeConnections.remove(conn)
-                        conn.disconnect()
+                        if (!reuseConnection) {
+                            conn.disconnect()
+                        }
                     }
                 }
             }
@@ -901,6 +930,7 @@ class FeatherRuntimeDownloader(
             if (isCancelled()) throw IOException("Installation cancelled")
             // 2. Fallback to GET Range: bytes=0-0 for servers that reject HEAD or omit Accept-Ranges on HEAD.
             var conn: HttpURLConnection? = null
+            var reuseConnection = false
             try {
                 conn = openWithRedirects(
                     initialUrl = urlString,
@@ -914,7 +944,18 @@ class FeatherRuntimeDownloader(
                 val finalUrl = conn.url.toString()
                 if (code == HttpURLConnection.HTTP_PARTIAL) {
                     val parsed = parseContentRange(conn.getHeaderField("Content-Range"))
-                    runCatching { conn.inputStream.use { it.read() } }
+                    reuseConnection = runCatching {
+                        conn.inputStream.use { input ->
+                            val drainBuf = ByteArray(64)
+                            var drained = 0
+                            while (drained < 64) {
+                                val n = input.read(drainBuf)
+                                if (n < 0) return@use true
+                                drained += n
+                            }
+                            false
+                        }
+                    }.getOrDefault(false)
                     if (parsed != null && parsed.start == 0L && parsed.end == 0L &&
                         parsed.totalLength != null && parsed.totalLength > 0L
                     ) {
@@ -944,7 +985,9 @@ class FeatherRuntimeDownloader(
             } finally {
                 if (conn != null) {
                     activeConnections.remove(conn)
-                    conn.disconnect()
+                    if (!reuseConnection) {
+                        conn.disconnect()
+                    }
                 }
             }
         }
@@ -978,6 +1021,7 @@ class FeatherRuntimeDownloader(
         partFile: File,
         stateFile: File,
         expectedSha256: String?,
+        skipSha256Verification: Boolean,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
         isCancelled: () -> Boolean,
         activeConnections: MutableSet<HttpURLConnection>,
@@ -1004,6 +1048,7 @@ class FeatherRuntimeDownloader(
         val completed = if (canResume) loadedState.completed.copyOf() else BooleanArray(numChunks)
         val stateLock = ReentrantLock()
         val stateChanged = stateLock.newCondition()
+        val statePersistLock = Any()
         val aborted = AtomicBoolean(false)
         val workersDone = AtomicBoolean(false)
         val firstError = AtomicReference<Throwable?>(null)
@@ -1026,7 +1071,11 @@ class FeatherRuntimeDownloader(
 
         val totalDownloaded = AtomicLong(alreadyDone)
         val lastReported = AtomicLong(alreadyDone)
-        val digest = if (expectedSha256 != null) MessageDigest.getInstance("SHA-256") else null
+        val digest = if (expectedSha256 != null && !skipSha256Verification) {
+            MessageDigest.getInstance("SHA-256")
+        } else {
+            null
+        }
 
         val raf = RandomAccessFile(partFile, "rw")
         var cancelWatcher: Thread? = null
@@ -1035,7 +1084,13 @@ class FeatherRuntimeDownloader(
         var completedNormally = false
         try {
             if (!canResume || raf.length() != totalBytes) {
-                raf.setLength(totalBytes)
+                val allocated = runCatching {
+                    Os.posix_fallocate(raf.fd, 0L, totalBytes)
+                    true
+                }.getOrDefault(false)
+                if (!allocated || raf.length() != totalBytes) {
+                    raf.setLength(totalBytes)
+                }
                 persistSegmentState(
                     stateFile = stateFile,
                     totalBytes = totalBytes,
@@ -1156,15 +1211,18 @@ class FeatherRuntimeDownloader(
                                 )
                                 stateLock.withLock {
                                     completed[chunkIdx] = true
+                                    stateChanged.signalAll()
+                                }
+                                synchronized(statePersistLock) {
+                                    val snapshot = stateLock.withLock { completed.copyOf() }
                                     persistSegmentState(
                                         stateFile = stateFile,
                                         totalBytes = totalBytes,
                                         segmentSize = chunkSize,
                                         etag = probe.etag,
                                         expectedSha256 = expectedSha,
-                                        completed = completed,
+                                        completed = snapshot,
                                     )
-                                    stateChanged.signalAll()
                                 }
                             } catch (t: Throwable) {
                                 firstError.compareAndSet(null, t)
@@ -1277,6 +1335,7 @@ class FeatherRuntimeDownloader(
             val urlUsed = currentUrl.get()
             var countedBytes = 0L
             var conn: HttpURLConnection? = null
+            var reuseConnection = false
             try {
                 conn = openWithRedirects(
                     initialUrl = urlUsed,
@@ -1354,6 +1413,12 @@ class FeatherRuntimeDownloader(
                             onProgress(minOf(now, totalBytes), totalBytes)
                         }
                     }
+                    if (readForChunk == expectedLen) {
+                        // Observe clean EOF (-1) so HttpURLConnection returns this socket to the Keep-Alive pool.
+                        if (input.read() < 0) {
+                            reuseConnection = true
+                        }
+                    }
                 }
                 if (readForChunk != expectedLen) {
                     throw IOException(
@@ -1362,6 +1427,7 @@ class FeatherRuntimeDownloader(
                 }
                 return
             } catch (e: Throwable) {
+                reuseConnection = false
                 if (countedBytes > 0L) {
                     totalDownloaded.addAndGet(-countedBytes)
                 }
@@ -1375,7 +1441,9 @@ class FeatherRuntimeDownloader(
             } finally {
                 if (conn != null) {
                     activeConnections.remove(conn)
-                    conn.disconnect()
+                    if (!reuseConnection) {
+                        conn.disconnect()
+                    }
                 }
             }
         }
@@ -1409,6 +1477,7 @@ class FeatherRuntimeDownloader(
         targetFile: File,
         partFile: File,
         expectedSha256: String?,
+        skipSha256Verification: Boolean,
         fallbackTotalBytes: Long,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
         isCancelled: () -> Boolean,
@@ -1418,10 +1487,12 @@ class FeatherRuntimeDownloader(
         val attempts = maxRetries.coerceAtLeast(1)
         var retryAttempt = 0
         var allowResume = resumable
+        val verifySha256 = expectedSha256 != null && !skipSha256Verification
         while (true) {
             if (isCancelled()) throw IOException("Installation cancelled")
             val existingBytes = if (allowResume && partFile.isFile) partFile.length() else 0L
             var connection: HttpURLConnection? = null
+            var reuseConnection = false
             var deletePartOnError = !resumable
             try {
                 connection = openWithRedirects(
@@ -1473,7 +1544,7 @@ class FeatherRuntimeDownloader(
                     appendMode = existingBytes > 0L
                 }
 
-                val inlineDigest = if (!appendMode && expectedSha256 != null) {
+                val inlineDigest = if (!appendMode && verifySha256) {
                     MessageDigest.getInstance("SHA-256")
                 } else {
                     null
@@ -1482,31 +1553,32 @@ class FeatherRuntimeDownloader(
                 var downloaded = if (appendMode) existingBytes else 0L
                 var bytesReadThisRequest = 0L
                 var lastReported = downloaded
+                var sawCleanEof = false
                 if (appendMode) {
                     onProgress(downloaded, maxOf(totalBytes, downloaded))
                 }
 
                 connection.inputStream.use { input ->
-                    FileOutputStream(partFile, appendMode).use { rawOut ->
-                        BufferedOutputStream(rawOut, IO_BUFFER_SIZE).use { output ->
-                            while (true) {
-                                if (isCancelled()) {
-                                    cancelConnections(activeConnections)
-                                    throw IOException("Installation cancelled")
-                                }
-                                val n = input.read(buffer)
-                                if (n < 0) break
-                                if (n == 0) continue
-                                output.write(buffer, 0, n)
-                                inlineDigest?.update(buffer, 0, n)
-                                downloaded += n
-                                bytesReadThisRequest += n
-                                if (downloaded - lastReported >= PROGRESS_INTERVAL_BYTES) {
-                                    lastReported = downloaded
-                                    onProgress(downloaded, maxOf(totalBytes, downloaded))
-                                }
+                    FileOutputStream(partFile, appendMode).use { output ->
+                        while (true) {
+                            if (isCancelled()) {
+                                cancelConnections(activeConnections)
+                                throw IOException("Installation cancelled")
                             }
-                            output.flush()
+                            val n = input.read(buffer)
+                            if (n < 0) {
+                                sawCleanEof = true
+                                break
+                            }
+                            if (n == 0) continue
+                            output.write(buffer, 0, n)
+                            inlineDigest?.update(buffer, 0, n)
+                            downloaded += n
+                            bytesReadThisRequest += n
+                            if (downloaded - lastReported >= PROGRESS_INTERVAL_BYTES) {
+                                lastReported = downloaded
+                                onProgress(downloaded, maxOf(totalBytes, downloaded))
+                            }
                         }
                     }
                 }
@@ -1517,10 +1589,13 @@ class FeatherRuntimeDownloader(
                             "received $bytesReadThisRequest of $expectedBytesThisRequest bytes",
                     )
                 }
+                if (sawCleanEof) {
+                    reuseConnection = true
+                }
 
                 onProgress(downloaded, maxOf(totalBytes, downloaded))
 
-                if (expectedSha256 != null) {
+                if (verifySha256) {
                     val actualHex = if (inlineDigest != null) {
                         bytesToHex(inlineDigest.digest())
                     } else {
@@ -1537,6 +1612,7 @@ class FeatherRuntimeDownloader(
                 moveAtomically(partFile, targetFile)
                 return
             } catch (e: Throwable) {
+                reuseConnection = false
                 val canRetry = !isNonRetryableDownloadError(e, isCancelled) && retryAttempt + 1 < attempts
                 if (deletePartOnError) {
                     partFile.delete()
@@ -1550,7 +1626,9 @@ class FeatherRuntimeDownloader(
             } finally {
                 if (connection != null) {
                     activeConnections.remove(connection)
-                    connection.disconnect()
+                    if (!reuseConnection) {
+                        connection.disconnect()
+                    }
                 }
             }
         }
@@ -1997,7 +2075,7 @@ class FeatherRuntimeDownloader(
 
         runCatching { manifestBackup.delete() }
         runCatching { baseShaBackup.delete() }
-        FeatherLaunch.clearPreparedDirectCache()
+        FeatherLaunch.clearPreparedDirectCache(rootfs)
         for (rec in records) {
             if (Files.exists(rec.backupTarget.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                 deleteRecursivelySafely(rec.backupTarget)
@@ -2228,7 +2306,7 @@ class FeatherRuntimeDownloader(
 
         runCatching { manifestBackup.delete() }
         runCatching { baseShaBackup.delete() }
-        FeatherLaunch.clearPreparedDirectCache()
+        FeatherLaunch.clearPreparedDirectCache(rootfs)
         if (Files.exists(retired.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             deleteRecursivelySafely(retired)
         }
@@ -2283,7 +2361,7 @@ class FeatherRuntimeDownloader(
         private const val MAX_ALLOWED_SEGMENT_WORKERS = 6
 
         private const val IO_BUFFER_SIZE = 1 shl 18
-        private const val SEGMENT_IO_BUFFER_SIZE = 1 shl 16
+        private const val SEGMENT_IO_BUFFER_SIZE = 1 shl 18
         private const val PROGRESS_INTERVAL_BYTES = 256L * 1024L
         private const val EXTRACT_PROGRESS_INTERVAL_BYTES = 512L * 1024L
         private const val DEFAULT_UNCOMPRESSED_BYTES = 780L * 1024L * 1024L

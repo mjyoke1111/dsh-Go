@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:gpt_markdown/gpt_markdown.dart' show MarkdownDefinitions, MarkdownHtml, splitStreamSegments;
 
 /// Incrementally splits long or streaming Markdown into independently-rendered
@@ -17,21 +19,22 @@ class FeatherMarkdownSplitter {
   FeatherMarkdownSplitter({
     this.minBlockLength = 1600,
     MarkdownHtml? html,
+    this.splitCarriageReturns = false,
   }) : html = html ?? MarkdownHtml.defaults;
 
   final int minBlockLength;
   final MarkdownHtml html;
+  final bool splitCarriageReturns;
 
   String? _source;
   int _prevSourceLen = 0;
   bool _prevHadCarriageReturn = false;
+  int _settledLen = 0;
+  bool _lastSegmentHasNewline = false;
+  bool _unverifiedReuse = false;
 
   List<String> _result = const [];
   List<_Segment> _segments = const [];
-
-  /// Prefix of [_source] up to its second-to-last segment. Unchanged prefix
-  /// segments are reused directly without re-scanning on streaming appends.
-  String _settled = '';
 
   /// Cached segment-walk state after processing the first
   /// [_cachedPrefixSegmentCount] settled segments so streaming ticks only walk
@@ -46,22 +49,43 @@ class FeatherMarkdownSplitter {
 
   /// Splits [source] into safe Markdown blocks, preserving identical [String]
   /// instances for unchanged settled blocks across calls.
-  List<String> update(String source) {
-    if (identical(source, _source)) return _result;
+  ///
+  /// Defaults to [exactPrefixVerify] = `true` for 100% soundness on arbitrary
+  /// edits (zero-allocation exact verification against settled block strings).
+  /// Pass [exactPrefixVerify] = `false` during live streaming appends for O(1)
+  /// boundary/strided sampling + O(1) inline tail fast-path, then pass
+  /// [exactPrefixVerify] = `true` once streaming ends to guarantee exact parity
+  /// and catch any newly completed link/footnote definitions.
+  List<String> update(String source, {bool exactPrefixVerify = true}) {
+    if (identical(source, _source) && !(exactPrefixVerify && _unverifiedReuse)) {
+      return _result;
+    }
 
     final prevSource = _source;
-    final canReuseSettled = _segments.length >= 3 && source.startsWith(_settled);
-    final isAppend = prevSource != null &&
+    final canReuseSettled =
+        prevSource != null &&
+        _segments.length >= 3 &&
+        source.length >= _settledLen &&
+        (exactPrefixVerify
+            ? _blocksPrefixMatches(source, prevSource, _settledLen)
+            : _prefixLooksUnchanged(source, prevSource, _settledLen));
+    final isAppend =
+        prevSource != null &&
         source.length >= _prevSourceLen &&
         (canReuseSettled
-            ? _regionEquals(source, prevSource, _settled.length, _prevSourceLen)
-            : (_settled.isEmpty && source.startsWith(prevSource)));
+            ? _regionLooksUnchanged(source, prevSource, _settledLen, _prevSourceLen, exact: exactPrefixVerify)
+            : (_settledLen == 0 &&
+                (exactPrefixVerify
+                    ? _regionEquals(source, prevSource, 0, _prevSourceLen)
+                    : _prefixLooksUnchanged(source, prevSource, _prevSourceLen))));
 
     final bool hasCarriageReturn;
-    if (isAppend) {
+    if (splitCarriageReturns) {
+      hasCarriageReturn = false;
+    } else if (isAppend) {
       hasCarriageReturn = _prevHadCarriageReturn || source.indexOf('\r', _prevSourceLen) >= 0;
     } else if (canReuseSettled) {
-      hasCarriageReturn = source.indexOf('\r', _settled.length) >= 0;
+      hasCarriageReturn = source.indexOf('\r', _settledLen) >= 0;
     } else {
       hasCarriageReturn = source.contains('\r');
     }
@@ -74,17 +98,20 @@ class FeatherMarkdownSplitter {
       return _result = [source];
     }
 
-    // O(1) inline streaming fast-path: when appending plain inline tokens onto
-    // an already-started last block (no newline or Markdown boundary trigger
-    // characters in the newly appended slice), no segment boundary or earlier
-    // block can change—only the final block tail string extends.
-    if (isAppend &&
+    // O(1) inline streaming fast-path: only used during live streaming
+    // (`!exactPrefixVerify`) when strictly appending plain inline tokens onto
+    // an already-started last block. Exact verification always re-runs
+    // `splitStreamSegments` / `MarkdownDefinitions.collect` on the tail.
+    if (!exactPrefixVerify &&
+        isAppend &&
+        source.length > _prevSourceLen &&
         _blocks.length >= 2 &&
         _segments.length >= 3 &&
         _prevSourceLen > _segments.last.start &&
+        source.codeUnitAt(_prevSourceLen - 1) != 0x0D &&
         _isPlainInlineDelta(source, _prevSourceLen, source.length) &&
-        source.indexOf('\n', _segments.last.start) >= 0 &&
-        source.indexOf('\n', _segments.last.start) < _prevSourceLen) {
+        _lastSegmentHasNewline) {
+      _unverifiedReuse = true;
       _prevSourceLen = source.length;
       final updated = List<String>.of(_blocks);
       updated[updated.length - 1] = source.substring(_starts.last);
@@ -93,6 +120,11 @@ class FeatherMarkdownSplitter {
     }
 
     final keep = canReuseSettled ? _segments.length - 2 : 0;
+    if (exactPrefixVerify || keep == 0) {
+      _unverifiedReuse = false;
+    } else {
+      _unverifiedReuse = true;
+    }
     final from = keep == 0 ? 0 : _segments[keep].start;
     final prevPenultimate = keep < _segments.length ? _segments[keep] : null;
     final prevLast = keep + 1 < _segments.length ? _segments[keep + 1] : null;
@@ -103,12 +135,22 @@ class FeatherMarkdownSplitter {
     } else {
       segments = <_Segment>[];
     }
-    final tail = from == 0 ? source : source.substring(from);
+    final rawTail = from == 0 ? source : source.substring(from);
+    final String parseTail;
+    final Int32List? normToRaw;
+    if (splitCarriageReturns && rawTail.contains('\r')) {
+      final normalized = _normalizeTailWithMap(rawTail);
+      parseTail = normalized.text;
+      normToRaw = normalized.rawOffsets;
+    } else {
+      parseTail = rawTail;
+      normToRaw = null;
+    }
 
     var at = 0;
     var tailIndex = 0;
-    for (final text in splitStreamSegments(tail, html: html)) {
-      final found = tail.indexOf(text, at);
+    for (final text in splitStreamSegments(parseTail, html: html)) {
+      final found = parseTail.indexOf(text, at);
       if (found < 0) {
         _reset();
         _prevSourceLen = source.length;
@@ -116,7 +158,8 @@ class FeatherMarkdownSplitter {
         return _result = [source];
       }
       at = found + text.length;
-      final absStart = from + found;
+      final rawOffset = normToRaw != null ? normToRaw[found] : found;
+      final absStart = from + rawOffset;
       if (tailIndex == 0 && prevPenultimate != null && prevPenultimate.start == absStart && prevPenultimate.text == text) {
         segments.add(prevPenultimate);
       } else if (tailIndex == 1 && prevLast != null && prevLast.start == absStart && prevLast.text == text) {
@@ -135,10 +178,11 @@ class FeatherMarkdownSplitter {
     }
 
     final nextSettledCount = segments.length >= 3 ? segments.length - 2 : 0;
-    final open = nextSettledCount > 0 ? segments[nextSettledCount].start : 0;
-    if (keep == 0 || open != from) {
-      _settled = source.substring(0, open);
-    }
+    _settledLen = nextSettledCount > 0 ? segments[nextSettledCount].start : 0;
+    final lastStart = segments.last.start;
+    _lastSegmentHasNewline =
+        source.indexOf('\n', lastStart) >= 0 ||
+        (splitCarriageReturns && source.indexOf('\r', lastStart) >= 0);
 
     final List<int> starts;
     _Run run;
@@ -202,6 +246,96 @@ class FeatherMarkdownSplitter {
     return _result = blocks;
   }
 
+  static ({String text, Int32List rawOffsets}) _normalizeTailWithMap(String raw) {
+    final len = raw.length;
+    final buf = StringBuffer();
+    final rawOffsets = Int32List(len + 1);
+    var ni = 0;
+    var ri = 0;
+    while (ri < len) {
+      final c = raw.codeUnitAt(ri);
+      rawOffsets[ni] = ri;
+      if (c == 0x0D) {
+        buf.writeCharCode(0x0A);
+        ri += (ri + 1 < len && raw.codeUnitAt(ri + 1) == 0x0A) ? 2 : 1;
+      } else {
+        buf.writeCharCode(c);
+        ri++;
+      }
+      ni++;
+    }
+    rawOffsets[ni] = len;
+    return (text: buf.toString(), rawOffsets: rawOffsets);
+  }
+
+  /// Verifies [source]`[0..settledLen)` matches both the actual settled
+  /// [_blocks] slices (catching any drift even if a prior unverified call
+  /// overwrote `_source`) and [prevSource] for the remaining settled bytes.
+  bool _blocksPrefixMatches(String source, String prevSource, int settledLen) {
+    if (settledLen <= 0) return true;
+    if (source.length < settledLen || prevSource.length < settledLen) return false;
+    var verified = 0;
+    if (_blocks.isNotEmpty && _starts.length == _blocks.length) {
+      for (var i = 0; i < _blocks.length; i++) {
+        final start = _starts[i];
+        if (start >= settledLen) break;
+        final block = _blocks[i];
+        final checkLen = (start + block.length <= settledLen) ? block.length : (settledLen - start);
+        for (var j = 0; j < checkLen; j++) {
+          if (source.codeUnitAt(start + j) != block.codeUnitAt(j)) return false;
+        }
+        verified = start + checkLen;
+      }
+    }
+    if (verified < settledLen) {
+      return _regionEquals(source, prevSource, verified, settledLen);
+    }
+    return true;
+  }
+
+  bool _prefixLooksUnchanged(String a, String b, int end) {
+    if (end <= 0) return true;
+    if (identical(a, b)) return true;
+    if (a.length < end || b.length < end) return false;
+    if (end <= 64) return _regionEquals(a, b, 0, end);
+    if (!_regionEquals(a, b, 0, 16) || !_regionEquals(a, b, end - 16, end)) {
+      return false;
+    }
+    final span = end - 32;
+    for (var step = 1; step <= 16; step++) {
+      final idx = 16 + (span * step) ~/ 17;
+      if (a.codeUnitAt(idx) != b.codeUnitAt(idx)) return false;
+    }
+    for (var i = 0; i < _starts.length; i++) {
+      final s = _starts[i];
+      if (s >= end) break;
+      if (a.codeUnitAt(s) != b.codeUnitAt(s)) return false;
+      if (s > 0 && a.codeUnitAt(s - 1) != b.codeUnitAt(s - 1)) return false;
+    }
+    return true;
+  }
+
+  static bool _regionLooksUnchanged(
+    String a,
+    String b,
+    int start,
+    int end, {
+    required bool exact,
+  }) {
+    if (end <= start) return true;
+    if (identical(a, b)) return true;
+    if (exact || end - start <= 256) return _regionEquals(a, b, start, end);
+    if (!_regionEquals(a, b, start, start + 16) || !_regionEquals(a, b, end - 16, end)) {
+      return false;
+    }
+    final span = (end - start) - 32;
+    for (var step = 1; step <= 16; step++) {
+      final idx = start + 16 + (span * step) ~/ 17;
+      if (a.codeUnitAt(idx) != b.codeUnitAt(idx)) return false;
+    }
+    return true;
+  }
+
   static bool _isPlainInlineDelta(String s, int start, int end) {
     for (var i = start; i < end; i++) {
       switch (s.codeUnitAt(i)) {
@@ -237,8 +371,10 @@ class FeatherMarkdownSplitter {
   void _reset() {
     _prevSourceLen = 0;
     _prevHadCarriageReturn = false;
+    _settledLen = 0;
+    _lastSegmentHasNewline = false;
+    _unverifiedReuse = false;
     _segments = const [];
-    _settled = '';
     _clearPrefixCache();
     _starts = const [];
     _blocks = const [];

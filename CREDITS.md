@@ -1,6 +1,6 @@
 # Credits & Attribution
 
-**DSH Feather** (`mjyoke1111/dsh-Go`) — *Inspired by DeepSeek Harness* — is an independent, public **AGPL-3.0** derivative of **[ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)** focused on lightweight mobile efficiency (`12.54 MB` APK), strictly 6 minimal permissions, a calm desktop-inspired UI, and clean side-by-side Android installs (`DSH Feather` / `io.github.mjyoke1111.dsh_feather`).
+**DSH Feather** (`mjyoke1111/dsh-Go`) — *Inspired by DeepSeek Harness* — is an independent, public **AGPL-3.0** derivative of **[ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)** focused on lightweight mobile efficiency (`12.60 MB` APK), strictly 6 minimal permissions, a calm desktop-inspired UI, and clean side-by-side Android installs (`DSH Feather` / `io.github.mjyoke1111.dsh_feather`).
 
 ## Upstream & Core Open-Source Projects
 

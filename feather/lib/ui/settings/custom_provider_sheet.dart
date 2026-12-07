@@ -350,50 +350,53 @@ class _CustomProviderSheetState extends ConsumerState<CustomProviderSheet> {
                     if (_discovered.isNotEmpty) ...[
                       const SizedBox(height: 10),
                       Container(
-                        constraints: const BoxConstraints(maxHeight: 160),
+                        height: math.min(160.0, _discovered.length * 44.0),
                         decoration: BoxDecoration(
                           color: c.surface,
                           borderRadius: BorderRadius.circular(10),
                           border: Border.all(color: c.border, width: 1),
                         ),
-                        child: ListView.separated(
-                          shrinkWrap: true,
-                          itemCount: _discovered.length,
-                          separatorBuilder: (_, _) => Divider(color: c.border, height: 1),
-                          itemBuilder: (ctx, idx) {
-                            final m = _discovered[idx];
-                            final checked = _selectedModels.containsKey(m.id);
-                            return InkWell(
-                              onTap: () => setState(() {
-                                if (checked) {
-                                  _selectedModels.remove(m.id);
-                                } else {
-                                  _selectedModels[m.id] = m.toSpec();
-                                }
-                              }),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                                child: Row(
-                                  children: [
-                                    Icon(
-                                      checked ? Icons.check_box_rounded : Icons.check_box_outline_blank_rounded,
-                                      size: 18,
-                                      color: checked ? c.accent : c.inkMuted,
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Expanded(
-                                      child: Text(
-                                        m.id,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: FeatherStyle.mono(fontSize: 12, color: c.ink),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(9),
+                          child: ListView.separated(
+                            primary: false,
+                            itemCount: _discovered.length,
+                            separatorBuilder: (_, _) => Divider(color: c.border, height: 1),
+                            itemBuilder: (ctx, idx) {
+                              final m = _discovered[idx];
+                              final checked = _selectedModels.containsKey(m.id);
+                              return InkWell(
+                                onTap: () => setState(() {
+                                  if (checked) {
+                                    _selectedModels.remove(m.id);
+                                  } else {
+                                    _selectedModels[m.id] = m.toSpec();
+                                  }
+                                }),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        checked ? Icons.check_box_rounded : Icons.check_box_outline_blank_rounded,
+                                        size: 18,
+                                        color: checked ? c.accent : c.inkMuted,
                                       ),
-                                    ),
-                                  ],
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          m.id,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: FeatherStyle.mono(fontSize: 12, color: c.ink),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                 ),
-                              ),
-                            );
-                          },
+                              );
+                            },
+                          ),
                         ),
                       ),
                     ],

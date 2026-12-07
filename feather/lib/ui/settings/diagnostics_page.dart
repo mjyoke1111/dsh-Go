@@ -1,8 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../state/crash_log.dart';
 import '../../state/diagnostics_state.dart';
 import '../../state/ssh_tunnel.dart';
 import '../../state/templates_state.dart';
@@ -20,12 +22,31 @@ class DiagnosticsPage extends ConsumerStatefulWidget {
 }
 
 class _DiagnosticsPageState extends ConsumerState<DiagnosticsPage> {
+  bool _reportCopied = false;
+  Timer? _reportCopyTimer;
+
   @override
   void initState() {
     super.initState();
     Future<void>.microtask(() {
       if (!mounted) return;
       unawaited(ref.read(diagnosticsProvider.notifier).refresh());
+    });
+  }
+
+  @override
+  void dispose() {
+    _reportCopyTimer?.cancel();
+    super.dispose();
+  }
+
+  void _copyRedactedReport() {
+    final report = ref.read(diagnosticsProvider.notifier).formatRedactedReport();
+    unawaited(Clipboard.setData(ClipboardData(text: report)));
+    setState(() => _reportCopied = true);
+    _reportCopyTimer?.cancel();
+    _reportCopyTimer = Timer(const Duration(milliseconds: 1600), () {
+      if (mounted) setState(() => _reportCopied = false);
     });
   }
 
@@ -87,6 +108,11 @@ class _DiagnosticsPageState extends ConsumerState<DiagnosticsPage> {
             : null;
     final connectionRttLabel =
         diag.connectionLatencyMs != null ? '${diag.connectionLatencyMs} ms' : '—';
+    final frameP95Label =
+        diag.frameP95Ms != null ? '${diag.frameP95Ms!.toStringAsFixed(1)} ms' : '—';
+    final imageCacheSummary =
+        '${formatDiagnosticsBytes(diag.imageCacheBytes)} · '
+        '${diag.imageCacheCount} ${diag.imageCacheCount == 1 ? 'image' : 'images'}';
     final nativeLoadError = native?.nativeLoadError?.trim();
 
     return Scaffold(
@@ -249,7 +275,7 @@ class _DiagnosticsPageState extends ConsumerState<DiagnosticsPage> {
                               const SizedBox(width: 7),
                               Expanded(
                                 child: Text(
-                                  nativeLoadError,
+                                  FeatherCrashLog.redact(nativeLoadError),
                                   style: TextStyle(fontSize: 12, height: 1.35, color: c.danger),
                                 ),
                               ),
@@ -286,6 +312,21 @@ class _DiagnosticsPageState extends ConsumerState<DiagnosticsPage> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   _MetricRow(
+                    label: 'Frame p95',
+                    value: frameP95Label,
+                  ),
+                  const SizedBox(height: 6),
+                  _MetricRow(
+                    label: 'Jank Frames',
+                    value: '${diag.jankFrameCount}',
+                  ),
+                  const SizedBox(height: 6),
+                  _MetricRow(
+                    label: 'Image Cache',
+                    value: imageCacheSummary,
+                  ),
+                  const SizedBox(height: 6),
+                  _MetricRow(
                     label: 'LRU Transcripts Cached',
                     value: '${diag.memoryTranscriptCount}',
                   ),
@@ -305,13 +346,30 @@ class _DiagnosticsPageState extends ConsumerState<DiagnosticsPage> {
                     value: '${diag.draftCount}',
                   ),
                   const SizedBox(height: 12),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: OutlinedButton.icon(
-                      onPressed: () => unawaited(ref.read(diagnosticsProvider.notifier).purgeInMemoryCaches()),
-                      icon: Icon(Icons.delete_sweep_outlined, size: 17, color: c.inkSecondary),
-                      label: const Text('Clear Memory Caches'),
-                    ),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: () => unawaited(ref.read(diagnosticsProvider.notifier).purgeInMemoryCaches()),
+                        icon: Icon(Icons.delete_sweep_outlined, size: 17, color: c.inkSecondary),
+                        label: const Text('Clear Memory Caches'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _copyRedactedReport,
+                        icon: Icon(
+                          _reportCopied ? Icons.check_rounded : Icons.copy_rounded,
+                          size: 16,
+                          color: _reportCopied ? c.success : c.inkSecondary,
+                        ),
+                        label: Text(
+                          _reportCopied ? 'Copied Report' : 'Copy Redacted Report',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: _reportCopied ? TextStyle(color: c.success) : null,
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -363,7 +421,45 @@ class _DiagnosticsPageState extends ConsumerState<DiagnosticsPage> {
 
           const SizedBox(height: 24),
 
-          // 4. Custom Prompt Templates
+          // 4. Recent Errors (Redacted Ring Buffer)
+          _DiagSectionHeader(
+            title: diag.crashCount > 0 ? 'Recent Errors (${diag.crashCount})' : 'Recent Errors',
+            trailing: diag.recentErrors.isEmpty
+                ? null
+                : TextButton(
+                    onPressed: () => ref.read(diagnosticsProvider.notifier).clearCrashLog(),
+                    style: TextButton.styleFrom(
+                      foregroundColor: c.danger,
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                      minimumSize: const Size(0, 28),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: const Text('Clear'),
+                  ),
+          ),
+          _DiagFlatCard(
+            child: diag.recentErrors.isEmpty
+                ? Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Text(
+                      'No recent errors recorded.',
+                      style: TextStyle(fontSize: 13, height: 1.45, color: c.inkMuted),
+                    ),
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var i = 0; i < diag.recentErrors.length; i++) ...[
+                        if (i > 0) Divider(color: c.border, height: 1),
+                        _CrashErrorRow(entry: diag.recentErrors[i]),
+                      ],
+                    ],
+                  ),
+          ),
+
+          const SizedBox(height: 24),
+
+          // 5. Custom Prompt Templates
           const _DiagSectionHeader(title: 'Prompt Templates'),
           _DiagFlatCard(
             child: InkWell(
@@ -569,6 +665,88 @@ class _KnownSshHostRow extends StatelessWidget {
             onPressed: onRemove,
             icon: Icon(Icons.delete_outline_rounded, size: 18, color: c.danger),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CrashErrorRow extends StatelessWidget {
+  const _CrashErrorRow({required this.entry});
+
+  final FeatherCrashEntry entry;
+
+  static String _formatUtcTime(DateTime ts) {
+    final utc = ts.toUtc();
+    String two(int v) => v < 10 ? '0$v' : '$v';
+    return '${two(utc.hour)}:${two(utc.minute)}:${two(utc.second)} UTC';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    final stack = entry.stackPreview;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Flexible(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                  decoration: BoxDecoration(
+                    color: c.danger.withValues(alpha: 0.10),
+                    borderRadius: BorderRadius.circular(5),
+                    border: Border.all(color: c.danger.withValues(alpha: 0.3), width: 1),
+                  ),
+                  child: Text(
+                    entry.source,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: FeatherStyle.mono(
+                      fontSize: 10.5,
+                      height: 1.25,
+                      fontWeight: FontWeight.w600,
+                      color: c.danger,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _formatUtcTime(entry.timestamp),
+                  textAlign: TextAlign.end,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: FeatherStyle.mono(
+                    fontSize: 10.5,
+                    height: 1.25,
+                    color: c.inkMuted,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          Text(
+            entry.message,
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: FeatherStyle.mono(fontSize: 11.5, height: 1.35, color: c.ink),
+          ),
+          if (stack != null && stack.isNotEmpty) ...[
+            const SizedBox(height: 3),
+            Text(
+              stack,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: FeatherStyle.mono(fontSize: 10.5, height: 1.3, color: c.inkMuted),
+            ),
+          ],
         ],
       ),
     );

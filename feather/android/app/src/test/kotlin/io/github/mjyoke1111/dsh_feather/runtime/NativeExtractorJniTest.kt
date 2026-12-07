@@ -528,6 +528,82 @@ class NativeExtractorJniTest {
         assertEquals(0, NativeExtractor.activeCallbackCount())
     }
 
+    @Test
+    fun dirfdCacheAndFreshSubtreeLayer2EnforceOverwriteSecurityAcrossRealJni() {
+        requireNativeExtractor()
+
+        val outsideDir = File(tempDir, "outside-l2").apply { mkdirs() }
+        val outsideSecret = File(outsideDir, "secret.txt").apply { writeText("OUTSIDE_UNTOUCHED") }
+        val staging = File(tempDir, "dirfd-l2-staging")
+
+        // Layer 1: >70 directories (exceeds 64-entry DirFD LRU cap) + pre-existing file, symlink, and dir.
+        val layer1Entries = ArrayList<TarEntry>()
+        for (d in 0 until 75) {
+            val dirName = "base_dirs/d_%03d".format(d)
+            layer1Entries += TarEntry.dir(dirName, mode = 0x1ED)
+            layer1Entries += TarEntry.file("$dirName/base.txt", "b-$d".toByteArray(), mode = 0x1A4)
+        }
+        layer1Entries += TarEntry.dir("shared", mode = 0x1ED)
+        layer1Entries += TarEntry.file("shared/existing.txt", "old-v1".toByteArray(), mode = 0x1A4)
+        layer1Entries += TarEntry.symlink("shared/escape_link", outsideSecret.absolutePath)
+        layer1Entries += TarEntry.dir("shared/replace_dir", mode = 0x1ED)
+        layer1Entries += TarEntry.file("shared/replace_dir/old.txt", "stale".toByteArray(), mode = 0x1A4)
+        val layer1Arc = writeZstFile("dirfd-l1.tar.zst", buildTar(layer1Entries))
+        val layer1Sha = sha256(layer1Arc.readBytes())
+
+        NativeExtractor.extractZstdTarVerified(
+            archiveFile = layer1Arc,
+            destDir = staging,
+            expectedSha256Hex = layer1Sha,
+            workerThreads = 4,
+        )
+
+        // Layer 2 (non-fresh root): replace existing file/symlink/dir, create 70 brand-new subdirs (newly_created fast path),
+        // re-overwrite a file in a newly_created dir, and replace a cached newly_created dir with an outside symlink.
+        val layer2Entries = ArrayList<TarEntry>()
+        layer2Entries += TarEntry.file("shared/existing.txt", "new-v2".toByteArray(), mode = 0x1A4)
+        layer2Entries += TarEntry.file("shared/escape_link", "safe-local-file".toByteArray(), mode = 0x1A4)
+        layer2Entries += TarEntry.file("shared/replace_dir", "dir-became-file".toByteArray(), mode = 0x1A4)
+        layer2Entries += TarEntry.dir("fresh_l2", mode = 0x1ED)
+        for (d in 0 until 70) {
+            val dirName = "fresh_l2/pkg_%03d".format(d)
+            layer2Entries += TarEntry.dir(dirName, mode = 0x1ED)
+            layer2Entries += TarEntry.file("$dirName/a.js", "v1-$d".toByteArray(), mode = 0x1A4)
+        }
+        layer2Entries += TarEntry.file("fresh_l2/pkg_000/a.js", "v2-overwritten".toByteArray(), mode = 0x1A4)
+        layer2Entries += TarEntry.symlink("fresh_l2/pkg_001", outsideDir.absolutePath)
+        layer2Entries += TarEntry.file("fresh_l2/pkg_001/pwn.txt", "must-not-escape".toByteArray(), mode = 0x1A4)
+
+        val layer2Arc = writeZstFile("dirfd-l2.tar.zst", buildTar(layer2Entries))
+        val layer2Sha = sha256(layer2Arc.readBytes())
+
+        val stats = NativeExtractor.extractZstdTarVerified(
+            archiveFile = layer2Arc,
+            destDir = staging,
+            expectedSha256Hex = layer2Sha,
+            workerThreads = 4,
+        )
+        assertEquals(layer2Sha, stats.sha256Hex)
+
+        // Outside files must never be modified or created.
+        assertEquals("OUTSIDE_UNTOUCHED", outsideSecret.readText())
+        assertFalse(File(outsideDir, "pwn.txt").exists())
+
+        // Pre-existing file, symlink, and dir replacements all succeeded safely.
+        assertEquals("new-v2", File(staging, "shared/existing.txt").readText())
+        assertTrue(Files.isRegularFile(File(staging, "shared/escape_link").toPath(), LinkOption.NOFOLLOW_LINKS))
+        assertEquals("safe-local-file", File(staging, "shared/escape_link").readText())
+        assertTrue(Files.isRegularFile(File(staging, "shared/replace_dir").toPath(), LinkOption.NOFOLLOW_LINKS))
+        assertEquals("dir-became-file", File(staging, "shared/replace_dir").readText())
+
+        // Fresh Layer-2 subtree & overwrite inside newly_created dir both succeeded.
+        assertEquals("v2-overwritten", File(staging, "fresh_l2/pkg_000/a.js").readText())
+        assertEquals("v1-69", File(staging, "fresh_l2/pkg_069/a.js").readText())
+        assertTrue(Files.isSymbolicLink(File(staging, "fresh_l2/pkg_001").toPath()))
+        assertEquals("b-74", File(staging, "base_dirs/d_074/base.txt").readText())
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+    }
+
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 

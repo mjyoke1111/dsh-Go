@@ -8,6 +8,7 @@ import java.nio.file.LinkOption
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -432,6 +433,222 @@ class FeatherDshProcessTest {
                 proc1.awaitExit(5_000L)
                 proc2.awaitExit(5_000L)
             }
+        }
+    }
+
+    @Test
+    fun cleanStopMarkerSkipsProcScanAcrossColdRestartAndDeletesBeforeSpawn() {
+        val statUidCalls = AtomicInteger(0)
+        val countingProcOps = object : FeatherDshProcess.ProcOps {
+            override fun myPid(): Int = linuxProcOps.myPid()
+            override fun myUid(): Int = linuxProcOps.myUid()
+            override fun statUid(pid: Int): Int? {
+                statUidCalls.incrementAndGet()
+                return linuxProcOps.statUid(pid)
+            }
+            override fun readlink(path: String): String? = linuxProcOps.readlink(path)
+            override fun kill(pid: Int, signal: Int) = linuxProcOps.kill(pid, signal)
+        }
+
+        fun makeCountingProcess(shellScript: String, listener: FeatherDshProcess.Listener): FeatherDshProcess =
+            FeatherDshProcess(
+                manifest = dummyManifest,
+                rootfs = rootfs,
+                totalMemoryBytes = 8L * PerformanceRules.GIB,
+                lowRamDevice = false,
+                listener = listener,
+                prootTmpDirProvider = { prootTmp },
+                launchPlanner = { _, chosenPort, _, _, _ ->
+                    FeatherLaunch.LaunchPlan(
+                        method = FeatherLaunch.LaunchMethod.DIRECT,
+                        argv = listOf("/bin/sh", "-c", shellScript),
+                        environment = mapOf(
+                            "PATH" to (System.getenv("PATH") ?: "/usr/bin:/bin"),
+                            "DSH_GO_RUNTIME_ROOT" to rootfs.canonicalPath,
+                        ),
+                        cwd = rootfs,
+                        port = chosenPort,
+                    )
+                },
+                procOps = countingProcOps,
+                tokenTimeoutMs = 10_000L,
+                portReadyTimeoutMs = 5_000L,
+                gracefulStopTimeoutMs = 1_500L,
+                prootQuitTimeoutMs = 300L,
+                destroyRetryTimeoutMs = 300L,
+                reapTimeoutMs = 500L,
+            )
+
+        val markerFile = FeatherDshProcess.cleanStopMarkerFile(rootfs)
+        val armed = CountDownLatch(1)
+        val listener1 = object : FeatherDshProcess.Listener {
+            override fun onLog(redactedLine: String) {
+                if (redactedLine.contains("proc1-ready")) armed.countDown()
+            }
+            override fun onReady(source: FeatherDshProcess, baseUrl: String, token: String) = Unit
+            override fun onExit(source: FeatherDshProcess, exitCode: Int, expected: Boolean, readySeen: Boolean) = Unit
+        }
+        val proc1 = makeCountingProcess(
+            """
+            trap 'kill ${'$'}child 2>/dev/null; exit 0' TERM
+            echo "proc1-ready"
+            sleep 30 &
+            child=${'$'}!
+            wait ${'$'}child
+            """.trimIndent(),
+            listener1,
+        )
+        proc1.start()
+        assertTrue(armed.await(5, TimeUnit.SECONDS))
+        proc1.stop(expected = true)
+        assertTrue(proc1.awaitExit(5_000L))
+        assertTrue("Clean stop must persist .dsh-clean-stop marker", markerFile.isFile)
+
+        // Simulate cold app restart (in-memory cleanStoppedRoots cleared; disk marker still present).
+        FeatherDshProcess.clearCleanStoppedRootsForTest()
+        statUidCalls.set(0)
+
+        val listener2 = RecordingListener()
+        val proc2 = makeCountingProcess(
+            """
+            if [ -e "${markerFile.absolutePath}" ]; then
+              echo "MARKER_STILL_EXISTS"
+            else
+              echo "MARKER_DELETED_BEFORE_SPAWN"
+            fi
+            """.trimIndent(),
+            listener2,
+        )
+        proc2.start()
+        // Wait for spawn & stdout capture; reap during natural exit will scan /proc after exit,
+        // so verify marker deletion via child output and verify start() skipped pre-spawn /proc scan
+        // using a long-lived child first.
+        assertTrue(proc2.awaitExit(5_000L))
+        assertTrue(listener2.exitLatch.await(5, TimeUnit.SECONDS))
+        assertTrue(
+            "Clean-stop marker must be deleted right before ProcessBuilder.start()",
+            proc2.recentLogs().any { it.contains("MARKER_DELETED_BEFORE_SPAWN") },
+        )
+
+        // Now verify zero /proc scans during start() when disk marker is present and child stays alive.
+        markerFile.writeText("v1\n", Charsets.UTF_8)
+        FeatherDshProcess.clearCleanStoppedRootsForTest()
+        statUidCalls.set(0)
+        val proc3Armed = CountDownLatch(1)
+        val listener3 = object : FeatherDshProcess.Listener {
+            override fun onLog(redactedLine: String) {
+                if (redactedLine.contains("proc3-alive")) proc3Armed.countDown()
+            }
+            override fun onReady(source: FeatherDshProcess, baseUrl: String, token: String) = Unit
+            override fun onExit(source: FeatherDshProcess, exitCode: Int, expected: Boolean, readySeen: Boolean) = Unit
+        }
+        val proc3 = makeCountingProcess(
+            """
+            trap 'kill ${'$'}child 2>/dev/null; exit 0' TERM
+            echo "proc3-alive"
+            sleep 30 &
+            child=${'$'}!
+            wait ${'$'}child
+            """.trimIndent(),
+            listener3,
+        )
+        try {
+            proc3.start()
+            assertTrue(proc3Armed.await(5, TimeUnit.SECONDS))
+            assertEquals("Cold start with clean-stop marker and no pidfile must skip /proc scan", 0, statUidCalls.get())
+            assertFalse("Clean-stop marker must be absent while process is running", markerFile.exists())
+        } finally {
+            proc3.stop(expected = true)
+            assertTrue(proc3.awaitExit(5_000L))
+        }
+
+        // Presence of stale tmp/dsh-web.pid must force /proc scan even when clean-stop marker exists.
+        assertTrue(markerFile.isFile)
+        File(rootfs, "tmp/dsh-web.pid").writeText("999999\n")
+        FeatherDshProcess.clearCleanStoppedRootsForTest()
+        statUidCalls.set(0)
+        val proc4Armed = CountDownLatch(1)
+        val listener4 = object : FeatherDshProcess.Listener {
+            override fun onLog(redactedLine: String) {
+                if (redactedLine.contains("proc4-alive")) proc4Armed.countDown()
+            }
+            override fun onReady(source: FeatherDshProcess, baseUrl: String, token: String) = Unit
+            override fun onExit(source: FeatherDshProcess, exitCode: Int, expected: Boolean, readySeen: Boolean) = Unit
+        }
+        val proc4 = makeCountingProcess(
+            """
+            trap 'kill ${'$'}child 2>/dev/null; exit 0' TERM
+            echo "proc4-alive"
+            sleep 30 &
+            child=${'$'}!
+            wait ${'$'}child
+            """.trimIndent(),
+            listener4,
+        )
+        try {
+            proc4.start()
+            assertTrue(proc4Armed.await(5, TimeUnit.SECONDS))
+            assertTrue("Stale pidfile must still trigger /proc scan", statUidCalls.get() > 0)
+        } finally {
+            proc4.stop(expected = true)
+            assertTrue(proc4.awaitExit(5_000L))
+        }
+
+        // Fast ASCII PID parser sanity checks.
+        assertEquals(1, FeatherDshProcess.parsePositivePidAscii("1"))
+        assertEquals(123456, FeatherDshProcess.parsePositivePidAscii("123456"))
+        assertEquals(-1, FeatherDshProcess.parsePositivePidAscii("0"))
+        assertEquals(-1, FeatherDshProcess.parsePositivePidAscii(""))
+        assertEquals(-1, FeatherDshProcess.parsePositivePidAscii("self"))
+        assertEquals(-1, FeatherDshProcess.parsePositivePidAscii("12a"))
+        assertEquals(-1, FeatherDshProcess.parsePositivePidAscii("1234567890"))
+    }
+
+    @Test
+    fun logRedactorPrefixFastPathRedactsAllProviderFormatsAndPreservesBenignLines() {
+        val benignLines = listOf(
+            "2026-12-07T08:00:00Z INFO high-throughput worker_42 height=1080 length=512 status=ok",
+            "direct_engine loaded node-v24.22.1 through /usr/bin/env in 18ms",
+            "gh-cli check complete without credentials",
+        )
+        for (line in benignLines) {
+            assertEquals(line, FeatherLogRedactor.redactStateless(line))
+        }
+
+        // Assemble every provider token dynamically to avoid static secret scanner false positives.
+        val skTok = listOf("sk", "live0123456789abcdef").joinToString("-")
+        val glpatTok = listOf("glpat", "0123456789abcdefghij").joinToString("-")
+        val ghpTok = listOf("ghp", "0123456789abcdefghijklmnopqrstuvwxyz").joinToString("_")
+        val ghoTok = listOf("gho", "0123456789abcdefghijklmnopqrstuvwxyz").joinToString("_")
+        val ghuTok = listOf("ghu", "0123456789abcdefghijklmnopqrstuvwxyz").joinToString("_")
+        val ghsTok = listOf("ghs", "0123456789abcdefghijklmnopqrstuvwxyz").joinToString("_")
+        val ghrTok = listOf("ghr", "0123456789abcdefghijklmnopqrstuvwxyz").joinToString("_")
+        val ghPatTok = listOf("github", "pat", "0123456789abcdefghijklm").joinToString("_")
+        val npmTok = listOf("npm", "0123456789abcdefghijklmnopqrstuvwxyz").joinToString("_")
+        val hfTok = listOf("hf", "0123456789abcdefghijklmnopqrst").joinToString("_")
+        val gcpTok = "AIza" + "0123456789abcdef0123456789abcdef012"
+        val akiaTok = "AKIA" + "0123456789ABCDEF"
+        val asiaTok = "ASIA" + "FEDCBA9876543210"
+        val jwtTok = listOf("eyJ" + "a".repeat(12), "eyJ" + "b".repeat(12), "c".repeat(16)).joinToString(".")
+
+        assertEquals("k sk-••• end", FeatherLogRedactor.redactStateless("k $skTok end"))
+        for (secret in listOf(
+            glpatTok,
+            ghpTok,
+            ghoTok,
+            ghuTok,
+            ghsTok,
+            ghrTok,
+            ghPatTok,
+            npmTok,
+            hfTok,
+            gcpTok,
+            akiaTok,
+            asiaTok,
+            jwtTok,
+        )) {
+            val out = FeatherLogRedactor.redactStateless("prefix $secret suffix")
+            assertEquals("Expected redaction for prefix ${secret.take(6)}", "prefix ••• suffix", out)
         }
     }
 }

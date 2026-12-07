@@ -37,20 +37,85 @@ class ParsedUnifiedDiff {
     return lower.contains('diff') || lower.contains('patch') || lower.contains('edit');
   }
 
+  static ({int end, int next}) _nextLineSpan(String raw, int from, int len, {required bool hasCr}) {
+    final nl = raw.indexOf('\n', from);
+    if (!hasCr) {
+      return nl < 0 ? (end: len, next: len) : (end: nl, next: nl + 1);
+    }
+    final cr = raw.indexOf('\r', from);
+    if (cr >= 0 && (nl < 0 || cr < nl)) {
+      final next = (cr + 1 < len && raw.codeUnitAt(cr + 1) == 0x0A) ? cr + 2 : cr + 1;
+      return (end: cr, next: next);
+    }
+    return nl < 0 ? (end: len, next: len) : (end: nl, next: nl + 1);
+  }
+
+  static bool _isPatchHeader(String raw, int pos, int lineLen) {
+    if (lineLen < 12) return false;
+    return raw.startsWith('*** Begin Patch', pos) ||
+        raw.startsWith('*** End Patch', pos) ||
+        raw.startsWith('*** Update File:', pos) ||
+        raw.startsWith('*** Add File:', pos) ||
+        raw.startsWith('*** Delete File:', pos);
+  }
+
+  static bool _isMetaInfoLine(String raw, int pos, int lineLen, int c0) {
+    return switch (c0) {
+      0x69 /* i */ => lineLen >= 6 && raw.startsWith('index ', pos),
+      0x6E /* n */ => lineLen >= 14 && raw.startsWith('new file mode ', pos),
+      0x64 /* d */ => lineLen >= 18 && raw.startsWith('deleted file mode ', pos),
+      0x72 /* r */ =>
+        (lineLen >= 12 && raw.startsWith('rename from ', pos)) ||
+            (lineLen >= 10 && raw.startsWith('rename to ', pos)),
+      0x5C /* \ */ => lineLen >= 27 && raw.startsWith(r'\ No newline at end of file', pos),
+      _ => false,
+    };
+  }
+
+  static bool _isHunkLine(String raw, int pos, int lineEnd) {
+    final lineLen = lineEnd - pos;
+    if (lineLen < 2 || raw.codeUnitAt(pos) != 0x40 || raw.codeUnitAt(pos + 1) != 0x40) {
+      return false;
+    }
+    if (lineLen == 2 || raw.codeUnitAt(pos + 2) == 0x20) return true;
+    return _hunkHeaderRegex.hasMatch(raw.substring(pos, lineEnd));
+  }
+
+  static bool _sliceHasNonWhitespace(String raw, int start, int end) {
+    for (var i = start; i < end; i++) {
+      final c = raw.codeUnitAt(i);
+      if (c != 0x20 && c != 0x09) return true;
+    }
+    return false;
+  }
+
   /// Attempts to detect and parse a unified diff from [raw].
   ///
-  /// Returns `null` when [raw] does not appear to be a unified diff so plain
-  /// tool outputs and JSON arguments continue rendering normally.
+  /// Uses a zero-copy, zero-allocation fast pre-check & line scan with early
+  /// exit on non-diff outputs so 50,000-line plain logs reject in sub-ms time.
   static ParsedUnifiedDiff? tryParse(String raw, {String toolName = ''}) {
-    final normalized = raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
-    if (normalized.trim().isEmpty) return null;
+    final len = raw.length;
+    if (len < 2) return null;
 
-    final rawLines = normalized.split('\n');
-    if (rawLines.length > 1 && rawLines.last.isEmpty) {
-      rawLines.removeLast();
+    final firstNl = raw.indexOf('\n');
+    final isDiffTool = _isDiffToolName(toolName);
+    // Exact necessary-condition pre-filter: without any diff header/hunk token
+    // on a non-diff tool, `isUnified` is mathematically guaranteed to be false.
+    if (!isDiffTool &&
+        !raw.contains('@@') &&
+        !raw.contains('diff --git ') &&
+        !raw.contains('--- ') &&
+        !raw.contains('*** ')) {
+      return null;
     }
-    if (rawLines.length < 2) return null;
 
+    final hasCr = raw.contains('\r');
+    if (firstNl < 0 && !hasCr) return null;
+
+    // Pass 1: zero-allocation scan classifying diff signals before allocating
+    // any substrings or UnifiedDiffLine objects.
+    var lineCount = 0;
+    var hasNonWhitespace = false;
     var hasHunk = false;
     var hasMinusHeader = false;
     var hasPlusHeader = false;
@@ -58,53 +123,90 @@ class ParsedUnifiedDiff {
     var hasPatchHeader = false;
     var added = 0;
     var removed = 0;
-    final parsed = <UnifiedDiffLine>[];
 
-    for (final line in rawLines) {
-      if (line.startsWith('diff --git ')) {
-        hasGitDiffHeader = true;
-        parsed.add(UnifiedDiffLine(kind: DiffLineKind.meta, text: line));
-      } else if (line.startsWith('*** Begin Patch') ||
-          line.startsWith('*** End Patch') ||
-          line.startsWith('*** Update File:') ||
-          line.startsWith('*** Add File:') ||
-          line.startsWith('*** Delete File:')) {
-        hasPatchHeader = true;
-        parsed.add(UnifiedDiffLine(kind: DiffLineKind.meta, text: line));
-      } else if (line.startsWith('--- ')) {
-        hasMinusHeader = true;
-        parsed.add(UnifiedDiffLine(kind: DiffLineKind.meta, text: line));
-      } else if (line.startsWith('+++ ')) {
-        hasPlusHeader = true;
-        parsed.add(UnifiedDiffLine(kind: DiffLineKind.meta, text: line));
-      } else if (line.startsWith('index ') ||
-          line.startsWith('new file mode ') ||
-          line.startsWith('deleted file mode ') ||
-          line.startsWith('rename from ') ||
-          line.startsWith('rename to ') ||
-          line.startsWith(r'\ No newline at end of file')) {
-        parsed.add(UnifiedDiffLine(kind: DiffLineKind.meta, text: line));
-      } else if (_hunkHeaderRegex.hasMatch(line) || line.startsWith('@@ ') || line == '@@') {
-        hasHunk = true;
-        parsed.add(UnifiedDiffLine(kind: DiffLineKind.hunk, text: line));
-      } else if (line.startsWith('+')) {
-        added++;
-        parsed.add(UnifiedDiffLine(kind: DiffLineKind.added, text: line));
-      } else if (line.startsWith('-')) {
-        removed++;
-        parsed.add(UnifiedDiffLine(kind: DiffLineKind.removed, text: line));
-      } else {
-        parsed.add(UnifiedDiffLine(kind: DiffLineKind.context, text: line));
+    var pos = 0;
+    while (pos < len) {
+      final span = _nextLineSpan(raw, pos, len, hasCr: hasCr);
+      final lineEnd = span.end;
+      final lineLen = lineEnd - pos;
+      lineCount++;
+
+      if (lineLen > 0) {
+        if (!hasNonWhitespace && _sliceHasNonWhitespace(raw, pos, lineEnd)) {
+          hasNonWhitespace = true;
+        }
+        final c0 = raw.codeUnitAt(pos);
+        if (c0 == 0x64 /* d */ && lineLen >= 11 && raw.startsWith('diff --git ', pos)) {
+          hasGitDiffHeader = true;
+        } else if (c0 == 0x2A /* * */ && _isPatchHeader(raw, pos, lineLen)) {
+          hasPatchHeader = true;
+        } else if (c0 == 0x2D /* - */) {
+          if (lineLen >= 4 && raw.startsWith('--- ', pos)) {
+            hasMinusHeader = true;
+          } else {
+            removed++;
+          }
+        } else if (c0 == 0x2B /* + */) {
+          if (lineLen >= 4 && raw.startsWith('+++ ', pos)) {
+            hasPlusHeader = true;
+          } else {
+            added++;
+          }
+        } else if (c0 == 0x40 /* @ */ && _isHunkLine(raw, pos, lineEnd)) {
+          hasHunk = true;
+        }
       }
+      pos = span.next;
     }
+
+    if (!hasNonWhitespace || lineCount < 2) return null;
 
     final hasChanges = added > 0 || removed > 0;
     final hasFilePair = (hasMinusHeader && hasPlusHeader) || hasGitDiffHeader || hasPatchHeader;
     final isUnified =
         (hasHunk && hasChanges) ||
         (hasFilePair && hasChanges) ||
-        (_isDiffToolName(toolName) && added > 0 && removed > 0);
+        (isDiffTool && added > 0 && removed > 0);
     if (!isUnified) return null;
+
+    // Pass 2: materialize UnifiedDiffLine entries in a single indexOf pass
+    // without replaceAll copies or split('\n') intermediate arrays.
+    final parsed = <UnifiedDiffLine>[];
+    pos = 0;
+    while (pos < len) {
+      final span = _nextLineSpan(raw, pos, len, hasCr: hasCr);
+      final lineEnd = span.end;
+      final lineLen = lineEnd - pos;
+      final line = lineLen == 0 ? '' : raw.substring(pos, lineEnd);
+
+      final DiffLineKind kind;
+      if (lineLen == 0) {
+        kind = DiffLineKind.context;
+      } else {
+        final c0 = raw.codeUnitAt(pos);
+        if (c0 == 0x64 && lineLen >= 11 && raw.startsWith('diff --git ', pos)) {
+          kind = DiffLineKind.meta;
+        } else if (c0 == 0x2A && _isPatchHeader(raw, pos, lineLen)) {
+          kind = DiffLineKind.meta;
+        } else if (c0 == 0x2D && lineLen >= 4 && raw.startsWith('--- ', pos)) {
+          kind = DiffLineKind.meta;
+        } else if (c0 == 0x2B && lineLen >= 4 && raw.startsWith('+++ ', pos)) {
+          kind = DiffLineKind.meta;
+        } else if (_isMetaInfoLine(raw, pos, lineLen, c0)) {
+          kind = DiffLineKind.meta;
+        } else if (c0 == 0x40 && _isHunkLine(raw, pos, lineEnd)) {
+          kind = DiffLineKind.hunk;
+        } else if (c0 == 0x2B) {
+          kind = DiffLineKind.added;
+        } else if (c0 == 0x2D) {
+          kind = DiffLineKind.removed;
+        } else {
+          kind = DiffLineKind.context;
+        }
+      }
+      parsed.add(UnifiedDiffLine(kind: kind, text: line));
+      pos = span.next;
+    }
 
     return ParsedUnifiedDiff(
       lines: List<UnifiedDiffLine>.unmodifiable(parsed),
@@ -129,6 +231,8 @@ class _ToolCardState extends State<ToolCard> {
   static final RegExp _wsRegex = RegExp(r'\s+');
   static const JsonEncoder _prettyJson = JsonEncoder.withIndent('  ');
   static const List<String> _diffArgKeys = ['patch', 'diff', 'unified_diff', 'changes', 'input'];
+  static const int _kPreviewSliceChars = 256;
+  static const int _kLargePlainTextThreshold = 32 * 1024;
 
   bool _expanded = false;
   bool _showRawDiff = false;
@@ -136,15 +240,21 @@ class _ToolCardState extends State<ToolCard> {
   Timer? _resetTimer;
 
   String? _cachedArgsSource;
+  String _cachedArgsTrimmed = '';
+  bool _argsTrimmedComputed = false;
   ToolStatus? _cachedArgsStatus;
   String? _cachedToolName;
   String _cachedPreview = '';
   String? _cachedPrettyArgs;
   bool _hasArgs = false;
+  bool _decodedArgsComputed = false;
+  bool _decodedArgsValid = false;
+  Object? _cachedDecodedArgs;
   ParsedUnifiedDiff? _cachedArgsDiff;
   bool _argsDiffComputed = false;
 
   String? _cachedResultSource;
+  String _cachedResultTrimmed = '';
   String? _cachedResultToolName;
   ParsedUnifiedDiff? _cachedResultDiff;
   bool _resultDiffComputed = false;
@@ -153,7 +263,7 @@ class _ToolCardState extends State<ToolCard> {
   void initState() {
     super.initState();
     _syncArgumentsCache();
-    _syncResultDiffCache();
+    _syncResultCache();
   }
 
   @override
@@ -169,7 +279,7 @@ class _ToolCardState extends State<ToolCard> {
     }
     if (oldWidget.item.resultText != widget.item.resultText ||
         oldWidget.item.name != widget.item.name) {
-      _syncResultDiffCache();
+      _syncResultCache();
     }
   }
 
@@ -177,6 +287,17 @@ class _ToolCardState extends State<ToolCard> {
   void dispose() {
     _resetTimer?.cancel();
     super.dispose();
+  }
+
+  static bool _isWhitespaceCodeUnit(int c) =>
+      c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0B || c == 0x0C;
+
+  static bool _hasNonWhitespace(String s) {
+    final len = s.length;
+    for (var i = 0; i < len; i++) {
+      if (!_isWhitespaceCodeUnit(s.codeUnitAt(i))) return true;
+    }
+    return false;
   }
 
   static bool _looksLikeCompleteJson(String raw) {
@@ -213,34 +334,93 @@ class _ToolCardState extends State<ToolCard> {
     return !inString && depth == 0;
   }
 
+  String _trimmedArgs() {
+    if (_argsTrimmedComputed) return _cachedArgsTrimmed;
+    _argsTrimmedComputed = true;
+    return _cachedArgsTrimmed = widget.item.arguments.trim();
+  }
+
+  ({bool valid, Object? value}) _decodedArgs() {
+    if (_decodedArgsComputed) {
+      return (valid: _decodedArgsValid, value: _cachedDecodedArgs);
+    }
+    _decodedArgsComputed = true;
+    if (widget.item.status == ToolStatus.streaming) {
+      _decodedArgsValid = false;
+      _cachedDecodedArgs = null;
+      return (valid: false, value: null);
+    }
+    final raw = _trimmedArgs();
+    if (!_looksLikeCompleteJson(raw)) {
+      _decodedArgsValid = false;
+      _cachedDecodedArgs = null;
+      return (valid: false, value: null);
+    }
+    try {
+      _cachedDecodedArgs = jsonDecode(raw);
+      _decodedArgsValid = true;
+    } catch (_) {
+      _cachedDecodedArgs = null;
+      _decodedArgsValid = false;
+    }
+    return (valid: _decodedArgsValid, value: _cachedDecodedArgs);
+  }
+
   void _syncArgumentsCache() {
     final source = widget.item.arguments;
     final status = widget.item.status;
     final name = widget.item.name;
-    if ((identical(source, _cachedArgsSource) || source == _cachedArgsSource) &&
-        status == _cachedArgsStatus &&
-        name == _cachedToolName) {
+    final sameSource = identical(source, _cachedArgsSource) || source == _cachedArgsSource;
+    if (sameSource && status == _cachedArgsStatus && name == _cachedToolName) {
       return;
     }
+    final wasStreaming = _cachedArgsStatus == ToolStatus.streaming;
+    final isStreaming = status == ToolStatus.streaming;
+
     _cachedArgsSource = source;
     _cachedArgsStatus = status;
     _cachedToolName = name;
-    _cachedPrettyArgs = null;
-    _cachedArgsDiff = null;
-    _argsDiffComputed = false;
-    final raw = source.trim();
-    _hasArgs = raw.isNotEmpty;
-    _cachedPreview = _hasArgs ? _computeArgumentPreview(raw, streaming: status == ToolStatus.streaming) : '';
-  }
 
-  void _syncResultDiffCache() {
-    final result = widget.item.resultText;
-    final name = widget.item.name;
-    if ((identical(result, _cachedResultSource) || result == _cachedResultSource) &&
-        name == _cachedResultToolName) {
+    if (!sameSource || wasStreaming != isStreaming) {
+      _cachedArgsTrimmed = '';
+      _argsTrimmedComputed = false;
+      _cachedPrettyArgs = null;
+      _decodedArgsComputed = false;
+      _decodedArgsValid = false;
+      _cachedDecodedArgs = null;
+      _cachedArgsDiff = null;
+      _argsDiffComputed = false;
+    } else {
+      // Only toolName changed; keep decoded JSON/prettyArgs and re-check diff detection.
+      _cachedArgsDiff = null;
+      _argsDiffComputed = false;
+    }
+
+    _hasArgs = _hasNonWhitespace(source);
+    if (!_hasArgs) {
+      _cachedPreview = '';
       return;
     }
-    _cachedResultSource = result;
+    // Streaming path stays strictly O(1): slices first 256 non-whitespace chars
+    // without trimming or decoding a potentially 50 KB in-flight patch.
+    if (isStreaming) {
+      _cachedPreview = _singleLine(source);
+      return;
+    }
+    _cachedPreview = _computeArgumentPreview();
+  }
+
+  void _syncResultCache() {
+    final result = widget.item.resultText;
+    final name = widget.item.name;
+    final sameResult = identical(result, _cachedResultSource) || result == _cachedResultSource;
+    if (sameResult && name == _cachedResultToolName) {
+      return;
+    }
+    if (!sameResult) {
+      _cachedResultSource = result;
+      _cachedResultTrimmed = result.trim();
+    }
     _cachedResultToolName = name;
     _cachedResultDiff = null;
     _resultDiffComputed = false;
@@ -249,30 +429,25 @@ class _ToolCardState extends State<ToolCard> {
   ParsedUnifiedDiff? _argsDiff() {
     if (_argsDiffComputed) return _cachedArgsDiff;
     _argsDiffComputed = true;
-    final raw = widget.item.arguments.trim();
-    if (raw.isEmpty || widget.item.status == ToolStatus.streaming) {
+    if (!_hasArgs || widget.item.status == ToolStatus.streaming) {
       return _cachedArgsDiff = null;
     }
+    final raw = _trimmedArgs();
     final direct = ParsedUnifiedDiff.tryParse(raw, toolName: widget.item.name);
     if (direct != null) {
       return _cachedArgsDiff = direct;
     }
-    if (_looksLikeCompleteJson(raw)) {
-      try {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map) {
-          for (final key in _diffArgKeys) {
-            final value = decoded[key];
-            if (value is String && value.contains('\n')) {
-              final parsed = ParsedUnifiedDiff.tryParse(value, toolName: widget.item.name);
-              if (parsed != null) {
-                return _cachedArgsDiff = parsed;
-              }
-            }
+    final decoded = _decodedArgs();
+    if (decoded.valid && decoded.value is Map) {
+      final map = decoded.value! as Map;
+      for (final key in _diffArgKeys) {
+        final value = map[key];
+        if (value is String && value.contains('\n')) {
+          final parsed = ParsedUnifiedDiff.tryParse(value, toolName: widget.item.name);
+          if (parsed != null) {
+            return _cachedArgsDiff = parsed;
           }
         }
-      } catch (_) {
-        // Ignore malformed JSON arguments.
       }
     }
     return _cachedArgsDiff = null;
@@ -281,64 +456,78 @@ class _ToolCardState extends State<ToolCard> {
   ParsedUnifiedDiff? _resultDiff() {
     if (_resultDiffComputed) return _cachedResultDiff;
     _resultDiffComputed = true;
-    final result = widget.item.resultText;
-    if (result.trim().isEmpty) {
+    if (_cachedResultTrimmed.isEmpty) {
       return _cachedResultDiff = null;
     }
-    return _cachedResultDiff = ParsedUnifiedDiff.tryParse(result, toolName: widget.item.name);
+    return _cachedResultDiff = ParsedUnifiedDiff.tryParse(
+      widget.item.resultText,
+      toolName: widget.item.name,
+    );
   }
 
-  String _computeArgumentPreview(String raw, {required bool streaming}) {
-    if (streaming || !_looksLikeCompleteJson(raw)) {
-      return _singleLine(raw);
-    }
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is Map) {
-        const preferredKeys = [
-          'command',
-          'cmd',
-          'path',
-          'file_path',
-          'filePath',
-          'pattern',
-          'query',
-          'url',
-          'description',
-        ];
-        for (final key in preferredKeys) {
-          final val = decoded[key];
-          if (val is String && val.trim().isNotEmpty) {
-            return _singleLine(val);
-          }
-        }
-        for (final entry in decoded.entries) {
-          final val = entry.value;
-          if (val is String && val.trim().isNotEmpty) {
-            return '${entry.key}: ${_singleLine(val)}';
-          }
+  String _computeArgumentPreview() {
+    final decoded = _decodedArgs();
+    if (decoded.valid && decoded.value is Map) {
+      final map = decoded.value! as Map;
+      const preferredKeys = [
+        'command',
+        'cmd',
+        'path',
+        'file_path',
+        'filePath',
+        'pattern',
+        'query',
+        'url',
+        'description',
+      ];
+      for (final key in preferredKeys) {
+        final val = map[key];
+        if (val is String && _hasNonWhitespace(val)) {
+          return _singleLine(val);
         }
       }
-    } catch (_) {
-      // Non-JSON or malformed tool arguments.
+      for (final entry in map.entries) {
+        final val = entry.value;
+        if (val is String && _hasNonWhitespace(val)) {
+          return '${entry.key}: ${_singleLine(val)}';
+        }
+      }
     }
-    return _singleLine(raw);
+    return _singleLine(widget.item.arguments);
   }
 
-  String _singleLine(String value) => value.replaceAll(_wsRegex, ' ').trim();
+  String _singleLine(String value) {
+    final len = value.length;
+    var start = 0;
+    while (start < len && _isWhitespaceCodeUnit(value.codeUnitAt(start))) {
+      start++;
+    }
+    if (start >= len) return '';
+    var end = (start + _kPreviewSliceChars) < len ? (start + _kPreviewSliceChars) : len;
+    if (end > start && end < len) {
+      final prev = value.codeUnitAt(end - 1);
+      if (prev >= 0xD800 && prev <= 0xDBFF) end--;
+    }
+    final slice = (start == 0 && end == len) ? value : value.substring(start, end);
+    return slice.replaceAll(_wsRegex, ' ').trim();
+  }
 
   String _prettyArgs() {
     final cached = _cachedPrettyArgs;
     if (cached != null) return cached;
-    final raw = widget.item.arguments.trim();
-    if (raw.isEmpty) {
+    if (!_hasArgs) {
       return _cachedPrettyArgs = '';
     }
-    if (widget.item.status == ToolStatus.streaming || !_looksLikeCompleteJson(raw)) {
+    final raw = _trimmedArgs();
+    if (widget.item.status == ToolStatus.streaming) {
+      return _cachedPrettyArgs = raw;
+    }
+    final decoded = _decodedArgs();
+    if (!decoded.valid) {
       return _cachedPrettyArgs = raw;
     }
     try {
-      return _cachedPrettyArgs = _prettyJson.convert(jsonDecode(raw));
+      return _cachedPrettyArgs = _prettyJson.convert(decoded.value);
     } catch (_) {
       return _cachedPrettyArgs = raw;
     }
@@ -358,7 +547,7 @@ class _ToolCardState extends State<ToolCard> {
   void _copyContent() {
     final buf = StringBuffer();
     final args = _prettyArgs();
-    final result = widget.item.resultText.trim();
+    final result = _cachedResultTrimmed;
     final failure = _formattedFailure();
     if (args.isNotEmpty) {
       buf.writeln('# ${widget.item.name} arguments');
@@ -382,12 +571,24 @@ class _ToolCardState extends State<ToolCard> {
     });
   }
 
+  Widget _buildPlainOutputBox(String text, {required double maxHeight, required TextStyle style}) {
+    if (text.length > _kLargePlainTextThreshold) {
+      return _LargePlainTextView(text: text, maxHeight: maxHeight, style: style);
+    }
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: SingleChildScrollView(
+        child: SelectableText(text, style: style),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
     final item = widget.item;
     final preview = _cachedPreview;
-    final resultText = item.resultText.trim();
+    final resultText = _cachedResultTrimmed;
     final failureText = _formattedFailure();
     final hasFailure = failureText != null && failureText.isNotEmpty;
     final hasDetails = _hasArgs || resultText.isNotEmpty || hasFailure;
@@ -572,14 +773,10 @@ class _ToolCardState extends State<ToolCard> {
                               if (argsDiff != null && !_showRawDiff)
                                 _UnifiedDiffView(diff: argsDiff)
                               else
-                                ConstrainedBox(
-                                  constraints: const BoxConstraints(maxHeight: 160),
-                                  child: SingleChildScrollView(
-                                    child: SelectableText(
-                                      args,
-                                      style: FeatherStyle.mono(fontSize: 12, height: 1.45, color: c.ink),
-                                    ),
-                                  ),
+                                _buildPlainOutputBox(
+                                  args,
+                                  maxHeight: 160,
+                                  style: FeatherStyle.mono(fontSize: 12, height: 1.45, color: c.ink),
                                 ),
                             ],
                             if (resultText.isNotEmpty) ...[
@@ -598,17 +795,13 @@ class _ToolCardState extends State<ToolCard> {
                               if (resultDiff != null && !_showRawDiff)
                                 _UnifiedDiffView(diff: resultDiff)
                               else
-                                ConstrainedBox(
-                                  constraints: const BoxConstraints(maxHeight: 220),
-                                  child: SingleChildScrollView(
-                                    child: SelectableText(
-                                      resultText,
-                                      style: FeatherStyle.mono(
-                                        fontSize: 12,
-                                        height: 1.45,
-                                        color: isErrorStatus && !hasFailure ? c.danger : c.inkSecondary,
-                                      ),
-                                    ),
+                                _buildPlainOutputBox(
+                                  resultText,
+                                  maxHeight: 220,
+                                  style: FeatherStyle.mono(
+                                    fontSize: 12,
+                                    height: 1.45,
+                                    color: isErrorStatus && !hasFailure ? c.danger : c.inkSecondary,
                                   ),
                                 ),
                             ],
@@ -717,7 +910,7 @@ class _DiffStatsPill extends StatelessWidget {
 class _UnifiedDiffView extends StatelessWidget {
   const _UnifiedDiffView({required this.diff});
 
-  static const int _kMaxVisibleLines = 250;
+  static const int _kCompactLineThreshold = 12;
 
   final ParsedUnifiedDiff diff;
 
@@ -725,8 +918,17 @@ class _UnifiedDiffView extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.featherColors;
     final total = diff.lines.length;
-    final visibleCount = total > _kMaxVisibleLines ? _kMaxVisibleLines : total;
-    final remaining = total - visibleCount;
+    final compact = total <= _kCompactLineThreshold;
+
+    final listView = SelectionArea(
+      child: ListView.builder(
+        primary: false,
+        shrinkWrap: compact,
+        padding: EdgeInsets.zero,
+        itemCount: total,
+        itemBuilder: (context, index) => _buildLine(c, diff.lines[index]),
+      ),
+    );
 
     return Container(
       decoration: BoxDecoration(
@@ -736,30 +938,15 @@ class _UnifiedDiffView extends StatelessWidget {
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(7),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 240),
-          child: SingleChildScrollView(
-            child: SelectionArea(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (var i = 0; i < visibleCount; i++) _buildLine(c, diff.lines[i]),
-                  if (remaining > 0)
-                    Container(
-                      width: double.infinity,
-                      color: c.surface,
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                      child: Text(
-                        '… $remaining more ${remaining == 1 ? 'line' : 'lines'} (Copy to view all)',
-                        style: FeatherStyle.mono(fontSize: 11, height: 1.35, color: c.inkMuted),
-                      ),
-                    ),
-                ],
+        child: compact
+            ? ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 240),
+                child: listView,
+              )
+            : SizedBox(
+                height: 240,
+                child: listView,
               ),
-            ),
-          ),
-        ),
       ),
     );
   }
@@ -772,23 +959,28 @@ class _UnifiedDiffView extends StatelessWidget {
           width: double.infinity,
           color: c.success.withValues(alpha: 0.12),
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
-          child: Text.rich(
-            TextSpan(
-              children: [
-                TextSpan(
-                  text: '+',
-                  style: FeatherStyle.mono(
-                    fontSize: 11.5,
-                    height: 1.45,
-                    fontWeight: FontWeight.w700,
-                    color: c.success,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Text.rich(
+              TextSpan(
+                children: [
+                  TextSpan(
+                    text: '+',
+                    style: FeatherStyle.mono(
+                      fontSize: 11.5,
+                      height: 1.45,
+                      fontWeight: FontWeight.w700,
+                      color: c.success,
+                    ),
                   ),
-                ),
-                TextSpan(
-                  text: body,
-                  style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.ink),
-                ),
-              ],
+                  TextSpan(
+                    text: body,
+                    style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.ink),
+                  ),
+                ],
+              ),
+              maxLines: 1,
+              softWrap: false,
             ),
           ),
         );
@@ -798,23 +990,28 @@ class _UnifiedDiffView extends StatelessWidget {
           width: double.infinity,
           color: c.danger.withValues(alpha: 0.12),
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
-          child: Text.rich(
-            TextSpan(
-              children: [
-                TextSpan(
-                  text: '-',
-                  style: FeatherStyle.mono(
-                    fontSize: 11.5,
-                    height: 1.45,
-                    fontWeight: FontWeight.w700,
-                    color: c.danger,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Text.rich(
+              TextSpan(
+                children: [
+                  TextSpan(
+                    text: '-',
+                    style: FeatherStyle.mono(
+                      fontSize: 11.5,
+                      height: 1.45,
+                      fontWeight: FontWeight.w700,
+                      color: c.danger,
+                    ),
                   ),
-                ),
-                TextSpan(
-                  text: body,
-                  style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.ink),
-                ),
-              ],
+                  TextSpan(
+                    text: body,
+                    style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.ink),
+                  ),
+                ],
+              ),
+              maxLines: 1,
+              softWrap: false,
             ),
           ),
         );
@@ -823,13 +1020,18 @@ class _UnifiedDiffView extends StatelessWidget {
           width: double.infinity,
           color: c.accent.withValues(alpha: 0.10),
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-          child: Text(
-            line.text,
-            style: FeatherStyle.mono(
-              fontSize: 11.5,
-              height: 1.45,
-              fontWeight: FontWeight.w600,
-              color: c.accent,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Text(
+              line.text,
+              maxLines: 1,
+              softWrap: false,
+              style: FeatherStyle.mono(
+                fontSize: 11.5,
+                height: 1.45,
+                fontWeight: FontWeight.w600,
+                color: c.accent,
+              ),
             ),
           ),
         );
@@ -838,25 +1040,124 @@ class _UnifiedDiffView extends StatelessWidget {
           width: double.infinity,
           color: c.surface,
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
-          child: Text(
-            line.text,
-            style: FeatherStyle.mono(
-              fontSize: 11,
-              height: 1.4,
-              fontWeight: FontWeight.w600,
-              color: c.inkMuted,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Text(
+              line.text,
+              maxLines: 1,
+              softWrap: false,
+              style: FeatherStyle.mono(
+                fontSize: 11,
+                height: 1.4,
+                fontWeight: FontWeight.w600,
+                color: c.inkMuted,
+              ),
             ),
           ),
         );
       case DiffLineKind.context:
         return Padding(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
-          child: Text(
-            line.text.isEmpty ? ' ' : line.text,
-            style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.inkSecondary),
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Text(
+              line.text.isEmpty ? ' ' : line.text,
+              maxLines: 1,
+              softWrap: false,
+              style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.inkSecondary),
+            ),
           ),
         );
     }
+  }
+}
+
+/// Virtualized chunked text viewer for very large (>32 KB) plain tool outputs
+/// so expanding a 200 KB log never blocks the UI thread in a single TextPainter.
+class _LargePlainTextView extends StatefulWidget {
+  const _LargePlainTextView({
+    required this.text,
+    required this.maxHeight,
+    required this.style,
+  });
+
+  final String text;
+  final double maxHeight;
+  final TextStyle style;
+
+  @override
+  State<_LargePlainTextView> createState() => _LargePlainTextViewState();
+}
+
+class _LargePlainTextViewState extends State<_LargePlainTextView> {
+  static const int _kTargetChunkChars = 4096;
+
+  List<({int start, int end})> _chunks = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _indexChunks();
+  }
+
+  @override
+  void didUpdateWidget(_LargePlainTextView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.text, widget.text) && oldWidget.text != widget.text) {
+      _indexChunks();
+    }
+  }
+
+  void _indexChunks() {
+    final text = widget.text;
+    final len = text.length;
+    if (len == 0) {
+      _chunks = const [];
+      return;
+    }
+    final out = <({int start, int end})>[];
+    var pos = 0;
+    while (pos < len) {
+      var target = pos + _kTargetChunkChars;
+      if (target >= len) {
+        out.add((start: pos, end: len));
+        break;
+      }
+      final nl = text.indexOf('\n', target);
+      if (nl >= 0 && nl - pos <= _kTargetChunkChars * 2) {
+        out.add((start: pos, end: nl));
+        pos = nl + 1;
+      } else {
+        if (target > pos && target < len) {
+          final prev = text.codeUnitAt(target - 1);
+          if (prev >= 0xD800 && prev <= 0xDBFF) target--;
+        }
+        out.add((start: pos, end: target));
+        pos = target;
+      }
+    }
+    _chunks = out;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: widget.maxHeight,
+      child: SelectionArea(
+        child: ListView.builder(
+          primary: false,
+          padding: EdgeInsets.zero,
+          itemCount: _chunks.length,
+          itemBuilder: (context, index) {
+            final chunk = _chunks[index];
+            return Text(
+              widget.text.substring(chunk.start, chunk.end),
+              style: widget.style,
+            );
+          },
+        ),
+      ),
+    );
   }
 }
 

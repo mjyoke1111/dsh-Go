@@ -1,5 +1,7 @@
 import 'dart:typed_data';
 
+import 'package:meta/meta.dart';
+
 /// A buffer that queues chunks of data (typically produced by a socket) and
 /// lets callers consume parts or all of it as more becomes available.
 ///
@@ -54,15 +56,30 @@ class ChunkBuffer {
       return;
     }
 
-    // Not enough trailing room: grow (and, as a side effect, compact away
-    // already-consumed bytes) into a freshly allocated array. The old
-    // array is left untouched, so anything previously handed out via
-    // [view]/[consumeView] remains valid.
+    // Not enough trailing room: compact away already-consumed bytes into a
+    // freshly allocated array. The old array is left untouched, so anything
+    // previously handed out via [view]/[consumeView] remains valid.
+    //
+    // Size the new buffer from the live working set (`needed = liveLength +
+    // chunk.length`) rather than unconditionally doubling `_storage.length`:
+    // when most of `_storage` has already been consumed (`needed <= capacity/2`),
+    // allocating `max(_minCapacity, nextPow2(needed * 2))` keeps a steady-state
+    // stream bounded (e.g. 64-128 KiB for 32 KiB SSH packets) instead of
+    // doubling exponentially to OOM, while still preserving at least `needed`
+    // bytes of trailing free space (amortised O(1) appends).
     final liveLength = length;
     final needed = liveLength + chunk.length;
-    var newCapacity = _storage.isEmpty ? _minCapacity : _storage.length * 2;
-    while (newCapacity < needed) {
-      newCapacity *= 2;
+    final int newCapacity;
+    if (_storage.isEmpty) {
+      newCapacity = _nextPow2(needed);
+    } else if (needed <= _storage.length ~/ 2) {
+      newCapacity = _nextPow2(needed * 2);
+    } else {
+      var cap = _storage.length * 2;
+      while (cap < needed) {
+        cap *= 2;
+      }
+      newCapacity = cap;
     }
 
     final newStorage = Uint8List(newCapacity);
@@ -71,6 +88,14 @@ class ChunkBuffer {
     _storage = newStorage;
     _start = 0;
     _end = needed;
+  }
+
+  static int _nextPow2(int value) {
+    var capacity = _minCapacity;
+    while (capacity < value) {
+      capacity *= 2;
+    }
+    return capacity;
   }
 
   /// Removes [length] bytes (or, if [length] is omitted, all remaining
@@ -159,6 +184,10 @@ class ChunkBuffer {
   }
 
   int get length => _end - _start;
+
+  /// Current allocated backing array length, exposed for memory-bound tests.
+  @visibleForTesting
+  int get capacity => _storage.length;
 
   bool get isEmpty => _start == _end;
 

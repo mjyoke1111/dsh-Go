@@ -56,6 +56,18 @@ abstract class StreamConsumerBase<T> {
   @protected
   T getSublistView(T chunk, int start, int end);
 
+  /// Whether a buffered chunk is already available to read synchronously
+  /// without awaiting the underlying stream.
+  bool get hasBufferedData => _currentChunk != null;
+
+  /// Synchronously reads up to [size] bytes from the already-buffered
+  /// [_currentChunk], or returns `null` if no chunk is currently buffered.
+  T? readBufferedSync(int size) {
+    final chunk = _currentChunk;
+    if (chunk == null) return null;
+    return _takeFromCurrent(chunk, size);
+  }
+
   /// Reads up to [size] bytes from the stream.
   ///
   /// The returned data may be less than [size] if the end of the stream is
@@ -63,37 +75,45 @@ abstract class StreamConsumerBase<T> {
   ///
   /// Returns `null` if the end of the stream is reached.
   Future<T?> read(int size) async {
-    if (_currentChunk == null) {
-      if (!await _stream.moveNext()) {
-        return null;
-      }
-
-      _currentChunk = _stream.current;
-      _currentOffset = 0;
+    final buffered = _currentChunk;
+    if (buffered != null) {
+      return _takeFromCurrent(buffered, size);
     }
 
-    /// A fast path for the case where [_currentChunk] can be directly returned
-    /// without creating a sublist view.
-    if (_currentOffset == 0 && size >= getLength(_currentChunk as T)) {
-      final result = _currentChunk;
+    if (!await _stream.moveNext()) {
+      return null;
+    }
+
+    final chunk = _stream.current;
+    _currentChunk = chunk;
+    _currentOffset = 0;
+    return _takeFromCurrent(chunk, size);
+  }
+
+  T _takeFromCurrent(T chunk, int size) {
+    final chunkLength = getLength(chunk);
+
+    // Fast path when the entire buffered chunk can be returned directly
+    // without allocating a sublist view.
+    if (_currentOffset == 0 && size >= chunkLength) {
       _currentChunk = null;
-      return result;
+      return chunk;
     }
 
     final effectSize = min(
       size,
-      getLength(_currentChunk as T) - _currentOffset,
+      chunkLength - _currentOffset,
     );
 
     final result = getSublistView(
-      _currentChunk as T,
+      chunk,
       _currentOffset,
       _currentOffset + effectSize,
     );
 
     _currentOffset += effectSize;
 
-    if (_currentOffset >= getLength(_currentChunk as T)) {
+    if (_currentOffset >= chunkLength) {
       _currentChunk = null;
     }
 
@@ -102,6 +122,8 @@ abstract class StreamConsumerBase<T> {
 
   /// Dispose the consumer and cancel the underlying stream.
   Future<void> cancel() async {
+    _currentChunk = null;
+    _currentOffset = 0;
     await _stream.cancel();
   }
 }

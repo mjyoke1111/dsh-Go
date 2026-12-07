@@ -36,6 +36,36 @@ class ConversationTurnEntry {
 }
 
 final RegExp _kOutlineWhitespace = RegExp(r'\s+');
+const int _kOutlinePreviewSliceChars = 300;
+
+bool _outlineIsWhitespace(int c) =>
+    c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0B || c == 0x0C;
+
+bool _outlineHasNonWhitespace(String s) {
+  final len = s.length;
+  for (var i = 0; i < len; i++) {
+    if (!_outlineIsWhitespace(s.codeUnitAt(i))) return true;
+  }
+  return false;
+}
+
+String _outlinePromptPreview(String text) {
+  final len = text.length;
+  var start = 0;
+  while (start < len && _outlineIsWhitespace(text.codeUnitAt(start))) {
+    start++;
+  }
+  if (start >= len) return '';
+  var end = math.min(len, start + _kOutlinePreviewSliceChars);
+  if (end > start && end < len) {
+    final prev = text.codeUnitAt(end - 1);
+    if (prev >= 0xD800 && prev <= 0xDBFF) {
+      end--;
+    }
+  }
+  final slice = (start == 0 && end == len) ? text : text.substring(start, end);
+  return slice.replaceAll(_kOutlineWhitespace, ' ').trim();
+}
 
 /// Extracts an ordered list of User turns and per-turn activity badges from [items].
 List<ConversationTurnEntry> buildConversationOutline(List<ChatItem> items) {
@@ -61,7 +91,7 @@ List<ConversationTurnEntry> buildConversationOutline(List<ChatItem> items) {
       switch (child) {
         case AssistantChatItem():
           assistantCount++;
-          if (child.reasoning.trim().isNotEmpty) {
+          if (!hasReasoning && _outlineHasNonWhitespace(child.reasoning)) {
             hasReasoning = true;
           }
         case ToolChatItem():
@@ -83,7 +113,7 @@ List<ConversationTurnEntry> buildConversationOutline(List<ChatItem> items) {
     }
 
     final attachmentCount = item.images.length + item.files.length;
-    final cleaned = item.text.replaceAll(_kOutlineWhitespace, ' ').trim();
+    final cleaned = _outlinePromptPreview(item.text);
     final preview = cleaned.isNotEmpty
         ? cleaned
         : attachmentCount > 0
@@ -134,7 +164,7 @@ Future<void> showConversationOutlineSheet(
 
 /// Lists every User turn in the active conversation with prompt preview,
 /// tool counts, and reasoning/error badges for instant turn navigation.
-class ConversationOutlineSheet extends StatelessWidget {
+class ConversationOutlineSheet extends StatefulWidget {
   const ConversationOutlineSheet({
     super.key,
     required this.items,
@@ -145,9 +175,32 @@ class ConversationOutlineSheet extends StatelessWidget {
   final void Function(String itemKey, int itemIndex) onJumpToItem;
 
   @override
+  State<ConversationOutlineSheet> createState() => _ConversationOutlineSheetState();
+}
+
+class _ConversationOutlineSheetState extends State<ConversationOutlineSheet> {
+  static const int _kCompactOutlineThreshold = 10;
+
+  late List<ConversationTurnEntry> _turns;
+
+  @override
+  void initState() {
+    super.initState();
+    _turns = buildConversationOutline(widget.items);
+  }
+
+  @override
+  void didUpdateWidget(ConversationOutlineSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.items, widget.items)) {
+      _turns = buildConversationOutline(widget.items);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
-    final turns = buildConversationOutline(items);
+    final turns = _turns;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -238,16 +291,18 @@ class ConversationOutlineSheet extends StatelessWidget {
                 )
               else
                 Flexible(
-                  child: ListView.separated(
-                    shrinkWrap: true,
+                  child: ListView.builder(
+                    shrinkWrap: turns.length <= _kCompactOutlineThreshold,
                     padding: const EdgeInsets.fromLTRB(12, 10, 12, 16),
                     itemCount: turns.length,
-                    separatorBuilder: (_, _) => const SizedBox(height: 8),
                     itemBuilder: (context, index) {
                       final entry = turns[index];
-                      return _OutlineTurnTile(
-                        entry: entry,
-                        onTap: () => onJumpToItem(entry.itemKey, entry.itemIndex),
+                      return Padding(
+                        padding: EdgeInsets.only(bottom: index == turns.length - 1 ? 0 : 8),
+                        child: _OutlineTurnTile(
+                          entry: entry,
+                          onTap: () => widget.onJumpToItem(entry.itemKey, entry.itemIndex),
+                        ),
                       );
                     },
                   ),

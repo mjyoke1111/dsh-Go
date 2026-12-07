@@ -84,73 +84,76 @@ class ChatErrorBanner extends ConsumerWidget {
     }
 
     final c = context.featherColors;
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
-      decoration: BoxDecoration(
-        color: c.danger.withValues(alpha: 0.08),
-        border: Border(bottom: BorderSide(color: c.danger.withValues(alpha: 0.25), width: 1)),
-      ),
-      child: Row(
-        children: [
-          Icon(Icons.error_outline_rounded, size: 15, color: c.danger),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Tooltip(
-              message: 'Tap to inspect error details',
-              child: InkWell(
-                onTap: () => unawaited(_showErrorDetails(context, bannerError.trim())),
-                borderRadius: BorderRadius.circular(6),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 2),
-                  child: Text(
-                    bannerError,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 12.5, color: c.danger),
+    return Semantics(
+      liveRegion: true,
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+        decoration: BoxDecoration(
+          color: c.danger.withValues(alpha: 0.08),
+          border: Border(bottom: BorderSide(color: c.danger.withValues(alpha: 0.25), width: 1)),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.error_outline_rounded, size: 15, color: c.danger),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Tooltip(
+                message: 'Tap to inspect error details',
+                child: InkWell(
+                  onTap: () => unawaited(_showErrorDetails(context, bannerError.trim())),
+                  borderRadius: BorderRadius.circular(6),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Text(
+                      bannerError,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12.5, color: c.danger),
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-          if (lastFailedPrompt != null && (chatError != null || connError == null))
-            TextButton(
-              onPressed: sending ? null : () => unawaited(ref.read(chatProvider.notifier).retryLastFailedPrompt()),
-              style: TextButton.styleFrom(
-                foregroundColor: c.danger,
-                minimumSize: const Size(0, 28),
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            if (lastFailedPrompt != null && (chatError != null || connError == null))
+              TextButton(
+                onPressed: sending ? null : () => unawaited(ref.read(chatProvider.notifier).retryLastFailedPrompt()),
+                style: TextButton.styleFrom(
+                  foregroundColor: c.danger,
+                  minimumSize: const Size(0, 28),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: const Text('Retry'),
+              )
+            else if (connError != null)
+              TextButton(
+                onPressed: () => unawaited(ref.read(connectionProvider.notifier).reconnect()),
+                style: TextButton.styleFrom(
+                  foregroundColor: c.danger,
+                  minimumSize: const Size(0, 28),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: const Text('Retry'),
               ),
-              child: const Text('Retry'),
-            )
-          else if (connError != null)
-            TextButton(
-              onPressed: () => unawaited(ref.read(connectionProvider.notifier).reconnect()),
-              style: TextButton.styleFrom(
-                foregroundColor: c.danger,
-                minimumSize: const Size(0, 28),
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-              child: const Text('Retry'),
+            IconButton(
+              tooltip: 'Dismiss error',
+              onPressed: () {
+                if (chatError != null) {
+                  ref.read(chatProvider.notifier).dismissError();
+                }
+                if (connError != null) {
+                  ref.read(connectionProvider.notifier).clearError();
+                }
+              },
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              padding: EdgeInsets.zero,
+              icon: Icon(Icons.close_rounded, size: 16, color: c.danger),
             ),
-          IconButton(
-            tooltip: 'Dismiss error',
-            onPressed: () {
-              if (chatError != null) {
-                ref.read(chatProvider.notifier).dismissError();
-              }
-              if (connError != null) {
-                ref.read(connectionProvider.notifier).clearError();
-              }
-            },
-            visualDensity: VisualDensity.compact,
-            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-            padding: EdgeInsets.zero,
-            icon: Icon(Icons.close_rounded, size: 16, color: c.danger),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

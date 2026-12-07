@@ -12,6 +12,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/chat_state.dart';
 import '../../state/connection_state.dart';
+import '../../state/crash_log.dart';
 import '../../state/drafts_state.dart';
 import '../../state/haptics.dart';
 import '../../state/hosts_state.dart';
@@ -33,6 +34,7 @@ const int _kMaxImageBytes = 20 * 1024 * 1024;
 const int _kMaxFileBytes = 25 * 1024 * 1024;
 const int _kMaxAttachments = 8;
 const int _kIsolateBase64ThresholdBytes = 256 * 1024;
+const int _kMaxConcurrentImageEncodes = 2;
 
 class _QueuedImage {
   const _QueuedImage({required this.name, required this.bytes, required this.mediaType});
@@ -79,6 +81,36 @@ class ComposerBar extends ConsumerStatefulWidget {
   final VoidCallback? onOpenDiagnostics;
   final VoidCallback? onViewLogs;
   final double maxPaletteHeight;
+
+  /// Runs asynchronous [task] over [items] with bounded [maxConcurrency] while
+  /// preserving exact input order. Used for background image base64 encoding to
+  /// cap peak RAM on multi-attachment sends.
+  @visibleForTesting
+  static Future<List<T>> runBoundedConcurrency<T, I>(
+    List<I> items,
+    Future<T> Function(I item) task, {
+    int maxConcurrency = _kMaxConcurrentImageEncodes,
+  }) async {
+    if (items.isEmpty) return const [];
+    final results = List<T?>.filled(items.length, null);
+    var nextIndex = 0;
+
+    Future<void> worker() async {
+      while (true) {
+        final index = nextIndex++;
+        if (index >= items.length) return;
+        results[index] = await task(items[index]);
+      }
+    }
+
+    final workerCount = math.min(math.max(1, maxConcurrency), items.length);
+    await Future.wait([
+      for (var w = 0; w < workerCount; w++) worker(),
+    ]);
+    return [
+      for (final value in results) value as T,
+    ];
+  }
 
   @override
   ConsumerState<ComposerBar> createState() => _ComposerBarState();
@@ -299,9 +331,10 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
 
   void _showSnack(String message) {
     if (!mounted) return;
+    final safeMessage = FeatherCrashLog.redact(message);
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(message)));
+      ..showSnackBar(SnackBar(content: Text(safeMessage)));
   }
 
   Future<void> _pickImages() async {
@@ -585,6 +618,16 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     return PromptImage.fromBytes(img.bytes, mediaType: img.mediaType, name: img.name);
   }
 
+  /// Encodes queued image attachments with bounded isolate concurrency (= 2)
+  /// to cap peak RAM instead of spawning up to 8 concurrent 20 MB copies.
+  static Future<List<PromptImage>> _encodePromptImagesBounded(List<_QueuedImage> queuedImages) {
+    return ComposerBar.runBoundedConcurrency<PromptImage, _QueuedImage>(
+      queuedImages,
+      _encodePromptImage,
+      maxConcurrency: _kMaxConcurrentImageEncodes,
+    );
+  }
+
   Future<void> _send() async {
     if (_encoding) return;
     final rawTextSnapshot = _controller.text;
@@ -633,9 +676,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     if (needsIsolateEncode) {
       setState(() => _encoding = true);
       try {
-        images = await Future.wait([
-          for (final img in queuedImages) _encodePromptImage(img),
-        ]);
+        images = await _encodePromptImagesBounded(queuedImages);
       } on Object catch (e) {
         if (mounted) {
           _showSnack('Failed to encode image attachment: $e');

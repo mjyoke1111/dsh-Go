@@ -558,4 +558,43 @@ class FeatherRuntimeControllerTest {
         assertEquals(false, unavailDiag["nativeExtractorAvailable"])
         assertEquals("dlopen failed: libfeather_extract.so not found", unavailDiag["nativeLoadError"])
     }
+
+    @Test
+    fun asyncInitialStateCompletesBeforeFirstStatusAndSinglePassStatsMatch() {
+        val runtimeDir = File(tempDir, "rt-async-init")
+        seedInstalledRuntime(runtimeDir, version = "r17-async-init")
+        val rootfs = FeatherRuntimeDownloader.rootfsDirInDir(runtimeDir)
+        val cacheDir = File(rootfs, "root/.cache/node-compile-cache").apply { mkdirs() }
+        File(cacheDir, "entry-1.bin").writeBytes(ByteArray(256) { 3 })
+        File(cacheDir, "nested").apply { mkdirs() }.let { File(it, "entry-2.bin").writeBytes(ByteArray(768) { 4 }) }
+
+        val ctrl = FeatherRuntimeController(
+            runtimeDir = runtimeDir,
+            prootTmpDir = File(tempDir, "proot-tmp-async"),
+            nativeLibraryDir = File(tempDir, "native-libs").absolutePath,
+            apiLevel = 34,
+            totalMemoryBytes = 8L * PerformanceRules.GIB,
+            lowRamDevice = false,
+            failureStore = InMemoryFailureStore(),
+            foregroundController = RecordingForegroundController(),
+            syncWakeLock = {},
+            refreshResolvConf = {},
+            mainPoster = { action -> action() },
+            elapsedRealtimeMs = { System.nanoTime() / 1_000_000L },
+            installRunner = { _, _, _, _ -> throw AssertionError("unexpected install") },
+            processFactory = { _, _, _, _, _ -> throw AssertionError("unexpected process") },
+            loadInitialStateAsync = true,
+        )
+        controllersToClose += ctrl
+
+        val firstStatus = ctrl.status()
+        assertEquals("installed", firstStatus["phase"])
+        assertEquals("r17-async-init", firstStatus["runtimeVersion"])
+
+        val combined = FeatherRuntimeController.computeRootfsAndCompileCacheStats(rootfs)
+        val legacyRoot = FeatherRuntimeController.computeDirectoryStats(rootfs)
+        val legacyCache = FeatherRuntimeController.computeDirectoryStats(cacheDir)
+        assertEquals(legacyRoot, combined.rootfs)
+        assertEquals(legacyCache, combined.compileCache)
+    }
 }

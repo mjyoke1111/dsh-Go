@@ -49,13 +49,30 @@ class SSHForwardChannel implements SSHSocket {
 
   /// Creates an [SSHForwardChannel] wrapping an underlying [_channel].
   SSHForwardChannel(this._channel) {
-    _sinkController.stream
-        .map((data) => data is Uint8List ? data : Uint8List.fromList(data))
-        .map((data) => SSHChannelData(data))
-        .pipe(_channel.sink);
+    unawaited(
+      _sinkController.stream
+          .handleError((Object _) {
+            _channel.destroy();
+          })
+          .map((data) => data is Uint8List ? data : Uint8List.fromList(data))
+          .map((data) => SSHChannelData(data))
+          .pipe(_channel.sink)
+          .catchError((Object _) {}),
+    );
+    unawaited(
+      _channel.done
+          .whenComplete(_closeSinkController)
+          .catchError((Object _) {}),
+    );
   }
 
   final _sinkController = StreamController<List<int>>();
+
+  void _closeSinkController() {
+    if (!_sinkController.isClosed) {
+      unawaited(_sinkController.close().catchError((Object _) {}));
+    }
+  }
 
   /// Data received from the remote host.
   @override
@@ -68,7 +85,10 @@ class SSHForwardChannel implements SSHSocket {
   /// Close our end of the channel. Returns a future that waits for the
   /// other side to close.
   @override
-  Future<void> close() => _channel.close();
+  Future<void> close() {
+    _closeSinkController();
+    return _channel.close();
+  }
 
   /// A future that completes when both ends of the channel are closed.
   @override
@@ -77,6 +97,7 @@ class SSHForwardChannel implements SSHSocket {
   /// Destroys the socket in both directions.
   @override
   void destroy() {
+    _closeSinkController();
     _channel.destroy();
   }
 

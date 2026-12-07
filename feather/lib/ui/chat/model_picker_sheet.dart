@@ -34,6 +34,8 @@ class ModelPickerSheet extends ConsumerStatefulWidget {
 }
 
 class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
+  static const int _kCompactVirtualizeThreshold = 12;
+
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
   bool _refreshing = false;
@@ -41,10 +43,126 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
   String? _selectingModelKey;
   String? _localError;
 
+  ModelCatalog? _indexedCatalog;
+  Map<String, ModelInfo> _modelByKey = const <String, ModelInfo>{};
+  List<({String name, String lowerName, List<({ModelInfo model, String searchHaystack})> models})> _indexedGroups =
+      const [];
+
+  ModelCatalog? _entriesCatalog;
+  String _entriesQuery = '';
+  List<RecentModelEntry>? _entriesRecent;
+  List<_ModelPickerEntry> _cachedEntries = const <_ModelPickerEntry>[];
+  bool _hasFilteredGroups = false;
+
   @override
   void dispose() {
     _searchController.dispose();
     super.dispose();
+  }
+
+  void _ensureCatalogIndexed(ModelCatalog? catalog) {
+    if (identical(catalog, _indexedCatalog)) return;
+    _indexedCatalog = catalog;
+    if (catalog == null) {
+      _modelByKey = const <String, ModelInfo>{};
+      _indexedGroups = const [];
+      return;
+    }
+    final byKey = <String, ModelInfo>{};
+    for (final m in catalog.models) {
+      byKey['${m.provider}\u0000${m.id}'] = m;
+    }
+    _modelByKey = byKey;
+    _indexedGroups = [
+      for (final group in catalog.groups)
+        (
+          name: group.name,
+          lowerName: group.name.toLowerCase(),
+          models: [
+            for (final m in group.models)
+              (
+                model: m,
+                searchHaystack: '${m.name}\u0000${m.id}\u0000${m.provider}'.toLowerCase(),
+              ),
+          ],
+        ),
+    ];
+  }
+
+  void _ensureFilteredEntries(
+    ModelCatalog? catalog,
+    String query,
+    List<RecentModelEntry> recentEntries,
+  ) {
+    if (identical(catalog, _entriesCatalog) &&
+        query == _entriesQuery &&
+        identical(recentEntries, _entriesRecent)) {
+      return;
+    }
+    _entriesCatalog = catalog;
+    _entriesQuery = query;
+    _entriesRecent = recentEntries;
+
+    if (catalog == null || catalog.groups.isEmpty) {
+      _cachedEntries = const <_ModelPickerEntry>[];
+      _hasFilteredGroups = false;
+      return;
+    }
+
+    final entries = <_ModelPickerEntry>[];
+
+    // 1. Recent models strip (shown only when filter query is empty).
+    if (query.isEmpty && recentEntries.isNotEmpty) {
+      final recentItems = <({RecentModelEntry entry, ModelInfo info})>[];
+      for (final entry in recentEntries) {
+        final info = _modelByKey['${entry.provider}\u0000${entry.model}'];
+        if (info != null) {
+          recentItems.add((entry: entry, info: info));
+        }
+      }
+      if (recentItems.isNotEmpty) {
+        entries.add(_RecentStripEntry(recentItems));
+      }
+    }
+
+    // 2. Single-pass filtered provider groups flattened into virtualized rows.
+    var matchedGroupCount = 0;
+    for (final group in _indexedGroups) {
+      final List<ModelInfo> matched;
+      if (query.isEmpty || group.lowerName.contains(query)) {
+        matched = [for (final m in group.models) m.model];
+      } else {
+        matched = <ModelInfo>[
+          for (final m in group.models)
+            if (m.searchHaystack.contains(query)) m.model,
+        ];
+      }
+      if (matched.isEmpty) continue;
+      matchedGroupCount++;
+      entries.add(_GroupHeaderEntry(group.name));
+      for (var i = 0; i < matched.length; i++) {
+        entries.add(
+          _ModelRowEntry(
+            model: matched[i],
+            isFirst: i == 0,
+            isLast: i == matched.length - 1,
+          ),
+        );
+      }
+    }
+
+    _hasFilteredGroups = matchedGroupCount > 0;
+    if (!_hasFilteredGroups) {
+      _cachedEntries = const <_ModelPickerEntry>[];
+      return;
+    }
+
+    // 3. Provider failures & footer button.
+    for (final failure in catalog.failures) {
+      entries.add(_FailureEntry('${failure.name}: ${failure.message}'));
+    }
+    entries.add(const _ManageProvidersFooterEntry());
+    _cachedEntries = entries;
   }
 
   Future<void> _refresh() async {
@@ -102,10 +220,7 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
     final provider = currentProvider ?? catalog.defaultSelection?.provider;
     final modelId = currentModel ?? catalog.defaultSelection?.model;
     if (provider == null || modelId == null) return null;
-    for (final m in catalog.models) {
-      if (m.provider == provider && m.id == modelId) return m;
-    }
-    return null;
+    return _modelByKey['$provider\u0000$modelId'];
   }
 
   @override
@@ -121,51 +236,17 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
     final recentEntries = ref.watch(
       recentModelsProvider.select((map) => map[activeHostId] ?? const <RecentModelEntry>[]),
     );
+    final query = _searchQuery.trim().toLowerCase();
+    _ensureCatalogIndexed(catalog);
+    _ensureFilteredEntries(catalog, query, recentEntries);
+
     final activeProvider = currentProvider ?? catalog?.defaultSelection?.provider;
     final activeModelId = currentModel ?? catalog?.defaultSelection?.model;
     final activeEffort = currentReasoningEffort ?? catalog?.defaultSelection?.reasoningEffort;
     final selectedInfo = _activeModelInfo(catalog, currentProvider, currentModel);
     final screenHeight = MediaQuery.sizeOf(context).height;
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
-
-    final query = _searchQuery.trim().toLowerCase();
-    final recentItems = <({RecentModelEntry entry, ModelInfo info})>[];
-    if (catalog != null && query.isEmpty && recentEntries.isNotEmpty) {
-      final modelByKey = <String, ModelInfo>{
-        for (final m in catalog.models) '${m.provider}\u0000${m.id}': m,
-      };
-      for (final entry in recentEntries) {
-        final info = modelByKey['${entry.provider}\u0000${entry.model}'];
-        if (info != null) {
-          recentItems.add((entry: entry, info: info));
-        }
-      }
-    }
-    final filteredGroups = catalog == null
-        ? const <({String name, List<ModelInfo> models})>[]
-        : [
-            for (final group in catalog.groups)
-              if (query.isEmpty || group.name.toLowerCase().contains(query))
-                (name: group.name, models: group.models)
-              else ...[
-                if (group.models.any(
-                  (m) =>
-                      m.name.toLowerCase().contains(query) ||
-                      m.id.toLowerCase().contains(query) ||
-                      m.provider.toLowerCase().contains(query),
-                ))
-                  (
-                    name: group.name,
-                    models: [
-                      for (final m in group.models)
-                        if (m.name.toLowerCase().contains(query) ||
-                            m.id.toLowerCase().contains(query) ||
-                            m.provider.toLowerCase().contains(query))
-                          m,
-                    ],
-                  ),
-              ],
-          ];
+    final entries = _cachedEntries;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -346,7 +427,7 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
                   ),
                 ),
               )
-            else if (filteredGroups.isEmpty)
+            else if (!_hasFilteredGroups)
               Flexible(
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.fromLTRB(20, 24, 20, 24),
@@ -374,135 +455,18 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
               )
             else
               Flexible(
-                child: ListView(
-                  shrinkWrap: true,
+                child: ListView.builder(
+                  shrinkWrap: entries.length <= _kCompactVirtualizeThreshold,
                   padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-                  children: [
-                    if (recentItems.isNotEmpty) ...[
-                      Padding(
-                        padding: const EdgeInsets.only(top: 2, bottom: 8, left: 2),
-                        child: Text(
-                          'Recent',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: c.inkMuted,
-                            letterSpacing: 0.2,
-                          ),
-                        ),
-                      ),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: [
-                          for (final item in recentItems)
-                            _RecentModelChip(
-                              key: ValueKey<String>('recent_model_${item.info.provider}::${item.info.id}'),
-                              label: item.info.name,
-                              selected: item.info.provider == activeProvider &&
-                                  item.info.id == activeModelId,
-                              switching: _selectingModelKey ==
-                                  '${item.info.provider}::${item.info.id}',
-                              onTap: _selecting
-                                  ? null
-                                  : () async {
-                                      final target = item.info;
-                                      final preferredEffort = item.entry.reasoningEffort;
-                                      final resolvedEffort =
-                                          (preferredEffort != null &&
-                                              target.efforts.any((e) => e.id == preferredEffort))
-                                          ? preferredEffort
-                                          : (target.efforts.any((e) => e.id == activeEffort)
-                                              ? activeEffort
-                                              : target.defaultEffort);
-                                      final ok = await _select(
-                                        provider: target.provider,
-                                        model: target.id,
-                                        reasoningEffort: resolvedEffort,
-                                      );
-                                      if (ok && context.mounted && target.efforts.isEmpty) {
-                                        unawaited(Navigator.of(context).maybePop());
-                                      }
-                                    },
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 14),
-                    ],
-                    for (final group in filteredGroups) ...[
-                      Padding(
-                        padding: const EdgeInsets.only(top: 4, bottom: 8, left: 2),
-                        child: Text(
-                          group.name,
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: c.inkMuted,
-                            letterSpacing: 0.2,
-                          ),
-                        ),
-                      ),
-                      DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: c.surface,
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: c.border, width: 1),
-                        ),
-                        child: Column(
-                          children: [
-                            for (var i = 0; i < group.models.length; i++) ...[
-                              if (i > 0) Divider(color: c.border, height: 1),
-                              _ModelRow(
-                                model: group.models[i],
-                                selected: group.models[i].provider == activeProvider &&
-                                    group.models[i].id == activeModelId,
-                                switching: _selectingModelKey ==
-                                    '${group.models[i].provider}::${group.models[i].id}',
-                                onTap: _selecting
-                                    ? null
-                                    : () async {
-                                        final target = group.models[i];
-                                        final keptEffort = target.efforts.any((e) => e.id == activeEffort)
-                                            ? activeEffort
-                                            : target.defaultEffort;
-                                        final ok = await _select(
-                                          provider: target.provider,
-                                          model: target.id,
-                                          reasoningEffort: keptEffort,
-                                        );
-                                        if (ok && context.mounted && target.efforts.isEmpty) {
-                                          Navigator.of(context).pop();
-                                        }
-                                      },
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                    ],
-                    if (catalog.failures.isNotEmpty) ...[
-                      for (final failure in catalog.failures)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 6),
-                          child: Text(
-                            '${failure.name}: ${failure.message}',
-                            style: TextStyle(fontSize: 12, color: c.warning),
-                          ),
-                        ),
-                    ],
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: TextButton.icon(
-                        onPressed: () {
-                          Navigator.of(context).pop();
-                          widget.onOpenSettings();
-                        },
-                        icon: const Icon(Icons.tune_rounded, size: 16),
-                        label: const Text('Manage API keys & custom providers'),
-                      ),
-                    ),
-                  ],
+                  itemCount: entries.length,
+                  itemBuilder: (context, index) => _buildEntry(
+                    context,
+                    c,
+                    entries[index],
+                    activeProvider: activeProvider,
+                    activeModelId: activeModelId,
+                    activeEffort: activeEffort,
+                  ),
                 ),
               ),
           ],
@@ -512,6 +476,260 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
       },
     );
   }
+
+  Widget _buildEntry(
+    BuildContext context,
+    FeatherColors c,
+    _ModelPickerEntry entry, {
+    required String? activeProvider,
+    required String? activeModelId,
+    required String? activeEffort,
+  }) {
+    switch (entry) {
+      case _RecentStripEntry(:final items):
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 2, bottom: 8, left: 2),
+                child: Text(
+                  'Recent',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: c.inkMuted,
+                    letterSpacing: 0.2,
+                  ),
+                ),
+              ),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final item in items)
+                    _RecentModelChip(
+                      key: ValueKey<String>('recent_model_${item.info.provider}::${item.info.id}'),
+                      label: item.info.name,
+                      selected: item.info.provider == activeProvider && item.info.id == activeModelId,
+                      switching: _selectingModelKey == '${item.info.provider}::${item.info.id}',
+                      onTap: _selecting
+                          ? null
+                          : () async {
+                              final target = item.info;
+                              final preferredEffort = item.entry.reasoningEffort;
+                              final resolvedEffort =
+                                  (preferredEffort != null &&
+                                      target.efforts.any((e) => e.id == preferredEffort))
+                                  ? preferredEffort
+                                  : (target.efforts.any((e) => e.id == activeEffort)
+                                      ? activeEffort
+                                      : target.defaultEffort);
+                              final ok = await _select(
+                                provider: target.provider,
+                                model: target.id,
+                                reasoningEffort: resolvedEffort,
+                              );
+                              if (ok && context.mounted && target.efforts.isEmpty) {
+                                unawaited(Navigator.of(context).maybePop());
+                              }
+                            },
+                    ),
+                ],
+              ),
+            ],
+          ),
+        );
+      case _GroupHeaderEntry(:final name):
+        return Padding(
+          padding: const EdgeInsets.only(top: 4, bottom: 8, left: 2),
+          child: Text(
+            name,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: c.inkMuted,
+              letterSpacing: 0.2,
+            ),
+          ),
+        );
+      case _ModelRowEntry(:final model, :final isFirst, :final isLast):
+        final row = _ModelRow(
+          model: model,
+          selected: model.provider == activeProvider && model.id == activeModelId,
+          switching: _selectingModelKey == '${model.provider}::${model.id}',
+          onTap: _selecting
+              ? null
+              : () async {
+                  final keptEffort = model.efforts.any((e) => e.id == activeEffort)
+                      ? activeEffort
+                      : model.defaultEffort;
+                  final ok = await _select(
+                    provider: model.provider,
+                    model: model.id,
+                    reasoningEffort: keptEffort,
+                  );
+                  if (ok && context.mounted && model.efforts.isEmpty) {
+                    Navigator.of(context).pop();
+                  }
+                },
+        );
+        final Widget slice;
+        if (isFirst && isLast) {
+          slice = DecoratedBox(
+            decoration: BoxDecoration(
+              color: c.surface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: c.border, width: 1),
+            ),
+            child: row,
+          );
+        } else if (!isFirst && !isLast) {
+          final side = BorderSide(color: c.border, width: 1);
+          slice = DecoratedBox(
+            decoration: BoxDecoration(
+              color: c.surface,
+              border: Border(left: side, right: side, top: side),
+            ),
+            child: row,
+          );
+        } else {
+          slice = CustomPaint(
+            painter: _GroupEndSlicePainter(
+              isTop: isFirst,
+              fillColor: c.surface,
+              borderColor: c.border,
+            ),
+            child: row,
+          );
+        }
+        return isLast ? Padding(padding: const EdgeInsets.only(bottom: 12), child: slice) : slice;
+      case _FailureEntry(:final message):
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Text(
+            message,
+            style: TextStyle(fontSize: 12, color: c.warning),
+          ),
+        );
+      case _ManageProvidersFooterEntry():
+        return Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            onPressed: () {
+              Navigator.of(context).pop();
+              widget.onOpenSettings();
+            },
+            icon: const Icon(Icons.tune_rounded, size: 16),
+            label: const Text('Manage API keys & custom providers'),
+          ),
+        );
+    }
+  }
+}
+
+sealed class _ModelPickerEntry {
+  const _ModelPickerEntry();
+}
+
+class _RecentStripEntry extends _ModelPickerEntry {
+  const _RecentStripEntry(this.items);
+
+  final List<({RecentModelEntry entry, ModelInfo info})> items;
+}
+
+class _GroupHeaderEntry extends _ModelPickerEntry {
+  const _GroupHeaderEntry(this.name);
+
+  final String name;
+}
+
+class _ModelRowEntry extends _ModelPickerEntry {
+  const _ModelRowEntry({
+    required this.model,
+    required this.isFirst,
+    required this.isLast,
+  });
+
+  final ModelInfo model;
+  final bool isFirst;
+  final bool isLast;
+}
+
+class _FailureEntry extends _ModelPickerEntry {
+  const _FailureEntry(this.message);
+
+  final String message;
+}
+
+class _ManageProvidersFooterEntry extends _ModelPickerEntry {
+  const _ManageProvidersFooterEntry();
+}
+
+/// Paints rounded top or bottom card ends for virtualized grouped rows without
+/// triggering Flutter's uniform-border BoxDecoration assertion.
+class _GroupEndSlicePainter extends CustomPainter {
+  const _GroupEndSlicePainter({
+    required this.isTop,
+    required this.fillColor,
+    required this.borderColor,
+  });
+
+  static const double _radius = 12.0;
+
+  final bool isTop;
+  final Color fillColor;
+  final Color borderColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 1.0 || size.height <= 1.0) return;
+    final rect = Offset.zero & size;
+    final rrect = RRect.fromRectAndCorners(
+      rect,
+      topLeft: isTop ? const Radius.circular(_radius) : Radius.zero,
+      topRight: isTop ? const Radius.circular(_radius) : Radius.zero,
+      bottomLeft: isTop ? Radius.zero : const Radius.circular(_radius),
+      bottomRight: isTop ? Radius.zero : const Radius.circular(_radius),
+    );
+    canvas.drawRRect(rrect, Paint()..color = fillColor);
+
+    final stroke = Paint()
+      ..color = borderColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.0;
+
+    final inset = rect.deflate(0.5);
+    final r = math.max(0.0, math.min(_radius, math.min(inset.width, inset.height) / 2));
+    final path = Path();
+    if (isTop) {
+      path
+        ..moveTo(inset.left, rect.bottom)
+        ..lineTo(inset.left, inset.top + r)
+        ..arcToPoint(Offset(inset.left + r, inset.top), radius: Radius.circular(r))
+        ..lineTo(inset.right - r, inset.top)
+        ..arcToPoint(Offset(inset.right, inset.top + r), radius: Radius.circular(r))
+        ..lineTo(inset.right, rect.bottom);
+    } else {
+      canvas.drawLine(Offset(inset.left, inset.top), Offset(inset.right, inset.top), stroke);
+      path
+        ..moveTo(inset.left, rect.top)
+        ..lineTo(inset.left, inset.bottom - r)
+        ..arcToPoint(Offset(inset.left + r, inset.bottom), radius: Radius.circular(r), clockwise: false)
+        ..lineTo(inset.right - r, inset.bottom)
+        ..arcToPoint(Offset(inset.right, inset.bottom - r), radius: Radius.circular(r), clockwise: false)
+        ..lineTo(inset.right, rect.top);
+    }
+    canvas.drawPath(path, stroke);
+  }
+
+  @override
+  bool shouldRepaint(_GroupEndSlicePainter oldDelegate) =>
+      oldDelegate.isTop != isTop ||
+      oldDelegate.fillColor != fillColor ||
+      oldDelegate.borderColor != borderColor;
 }
 
 class _ModelRow extends StatelessWidget {

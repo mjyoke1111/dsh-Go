@@ -29,7 +29,7 @@ export function createCommands(config, paths) {
   function nodeOptions(options) {
     if (options.env == null) return options;
     const env = copyEnvironment(options.env);
-    for (const name of ['HOME', 'TMPDIR', 'DSH_HOME', 'DSH_AGENTS_HOME', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE']) {
+    for (const name of ['HOME', 'TMPDIR', 'DSH_HOME', 'DSH_AGENTS_HOME', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'NODE_COMPILE_CACHE']) {
       if (typeof env[name] === 'string') env[name] = paths.toHost(env[name]);
     }
     if (typeof env.SSL_CERT_DIR === 'string') env.SSL_CERT_DIR = env.SSL_CERT_DIR.split(':').map(paths.toHost).join(':');

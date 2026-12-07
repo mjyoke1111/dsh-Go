@@ -29,7 +29,8 @@ class FeatherSshTunnel {
   static const String knownHostsPrefsKey = 'feather.ssh_known_hosts.v1';
 
   static const Duration _forwardOpenTimeout = Duration(seconds: 8);
-  static const int _backpressureHighWaterBytes = 64 * 1024;
+  static const int _backpressureHighWaterBytes = 512 * 1024;
+  static const Duration _remoteEofGraceTimeout = Duration(seconds: 5);
 
   final SSHClient _client;
   final ServerSocket _server;
@@ -308,14 +309,18 @@ class FeatherSshTunnel {
     SSHForwardChannel? channel;
     StreamSubscription<Uint8List>? localToRemote;
     StreamSubscription<Uint8List>? remoteToLocal;
+    Timer? remoteEofTimer;
     var pairClosed = false;
     var localEnded = false;
     var remoteEnded = false;
     var localWriteClosed = false;
+    var remoteWriteClosed = false;
 
     void closePair() {
       if (pairClosed) return;
       pairClosed = true;
+      remoteEofTimer?.cancel();
+      remoteEofTimer = null;
       _activeClosers.remove(closePair);
       unawaited(_ignoreError(localToRemote?.cancel()));
       unawaited(_ignoreError(remoteToLocal?.cancel()));
@@ -332,8 +337,10 @@ class FeatherSshTunnel {
     }
 
     void finishGracefullyIfDone() {
-      if (pairClosed || !localEnded || !remoteEnded || !localWriteClosed) return;
+      if (pairClosed || !localEnded || !remoteEnded || !localWriteClosed || !remoteWriteClosed) return;
       pairClosed = true;
+      remoteEofTimer?.cancel();
+      remoteEofTimer = null;
       _activeClosers.remove(closePair);
       unawaited(_ignoreError(localToRemote?.cancel()));
       unawaited(_ignoreError(remoteToLocal?.cancel()));
@@ -378,8 +385,9 @@ class FeatherSshTunnel {
         return;
       }
 
-      var pendingToRemote = 0;
-      var localPaused = false;
+      // Rely on dartssh2's native SSH channel window flow control instead of
+      // calling `activeChannel.flush()` per chunk, which stalls the shared SSH
+      // transport across all multiplexed channels. Flush only on clean EOF close.
       localToRemote = localSocket.listen(
         (Uint8List chunk) {
           if (pairClosed) return;
@@ -389,23 +397,6 @@ class FeatherSshTunnel {
           } on Object {
             closePair();
             return;
-          }
-          pendingToRemote += chunk.length;
-          if (!localPaused && pendingToRemote >= _backpressureHighWaterBytes) {
-            localPaused = true;
-            localToRemote?.pause();
-            unawaited(
-              activeChannel.flush().then(
-                (_) {
-                  pendingToRemote = 0;
-                  localPaused = false;
-                  if (!pairClosed) {
-                    localToRemote?.resume();
-                  }
-                },
-                onError: (Object _) => closePair(),
-              ),
-            );
           }
         },
         onError: (Object _) => closePair(),
@@ -417,6 +408,7 @@ class FeatherSshTunnel {
               if (pairClosed) return;
               await activeChannel.sink.close();
               if (pairClosed) return;
+              remoteWriteClosed = true;
               finishGracefullyIfDone();
             } on Object {
               closePair();
@@ -468,6 +460,16 @@ class FeatherSshTunnel {
               if (pairClosed) return;
               localWriteClosed = true;
               finishGracefullyIfDone();
+              // Reclaim half-open loopback sockets if local never sends FIN
+              // after remote closed cleanly.
+              if (!pairClosed && !localEnded) {
+                remoteEofTimer ??= Timer(_remoteEofGraceTimeout, () {
+                  remoteEofTimer = null;
+                  if (!pairClosed) {
+                    closePair();
+                  }
+                });
+              }
             } on Object {
               closePair();
             }
@@ -484,9 +486,9 @@ class FeatherSshTunnel {
         activeChannel.done.then(
           (_) {
             if (pairClosed) return;
-            if (remoteEnded && localEnded && localWriteClosed) {
+            if (remoteEnded && localEnded && localWriteClosed && remoteWriteClosed) {
               finishGracefullyIfDone();
-            } else if (remoteEnded && localWriteClosed) {
+            } else if (remoteEnded && localWriteClosed && !remoteWriteClosed) {
               unawaited(_ignoreError(activeChannel.sink.close()));
             }
           },

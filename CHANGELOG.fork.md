@@ -2,6 +2,46 @@
 
 This file records modifications made in the `mjyoke1111/dsh-Go` development fork relative to upstream [`ccch1mneyyy/dsh-Go`](https://github.com/ccch1mneyyy/dsh-Go).
 
+## v2.7.0 — Warp Engine (50× SSH AES-GCM, ARMv8 HW SHA-256 + DirFD Native Extractor, O(1) Streaming/Drafts/Search, Virtualized Diffs/Sheets & Crash Boundaries)
+
+> **Verified Release APK Size**: **`12.60 MB`** (`13,215,319 B`, **`-94.3%`** vs upstream `222.71 MB`; `libfeather_extract.so` **`63.7 KB`** APK-compressed `65,259 B` / `111.8 KB` raw `114,464 B`, 16 KB ELF aligned; `assets/dexopt/baseline.prof` `906 B` + `baseline.profm` `210 B`; exact 6 minimal Play-Protect-clean permissions) · **1,379 / 1,379 automated tests passed, 0 failures, 0 analyzer issues** (`real_host_jni=True`, `controller_tests=True`, C ASan+UBSan+LSan **21/21 PASS**, Flutter **147/147 PASS**, Kotlin JUnit + Host-JNI **106/106 PASS**, `dsh_client` **300/300 PASS**, `dartssh2` **760/760 PASS**, Node runtime **45/45 PASS**).
+
+### 50× SSH Crypto, O(1) Wire Buffers & Protocol Engine (`packages/dartssh2/`, `packages/dsh_client/`)
+- **50× Pure-Dart NIST SP 800-38D AES-GCM (`fast_aes_gcm.dart`, `ssh_transport.dart`)**:
+  - Replaced PointyCastle's bit-by-bit per-packet `GCMBlockCipher` (`0.6–0.8 MB/s`) with a pre-keyed single-`AESEngine` + 4 KiB 8-bit Shoup GHASH lookup-table `FastAesGcmCipher` (0 per-block allocations, constant-time tag verification before decryption).
+  - Measured **`50.2×–54.3×` speedup** in real Dart VM benchmarks (**`35.2–39.2 MB/s`** across 4 MiB encrypt + 4 MiB decrypt).
+- **Zero-Allocation ChaCha20-Poly1305 & Bounded Framing (`openssh_chacha20_poly1305.dart`, `ssh_transport.dart`, `chunk_buffer.dart`, `list.dart`, `ssh_channel.dart`, `stream.dart`, `ssh_forward.dart`)**:
+  - Fixed `ChunkBuffer` monotonic memory growth (`O(total_bytes)` → `O(live_bytes)` bounded `<= 128 KiB` on 32 MiB streams while preserving view-aliasing safety).
+  - Cached `_pendingChaChaPacketLength` across fragmented TCP segments, reused `ChaCha20Engine`×2 + `Poly1305` instances, enabled in-place packet encryption, batched 4-byte CSPRNG padding, and bounded `_rekeyPendingPackets` at 16 MiB.
+  - Eliminated 32× `SSHChannel` `WINDOW_ADJUST` pause/resume amplification (`force: _localWindow < localMaximumPacketSize`), added `readBufferedSync()` fast-path, and hardened `SSHForwardChannel` error/sink teardown.
+- **O(1) `dsh_client` Transcript Slices, Mux Queue & Multipart Framing (`transcript.dart`, `mux.dart`, `binary_response.dart`)**:
+  - Exposed cached immutable `ChatTranscript.durableItems` & `liveDraftItems` with O(1) reference stability; replaced `MuxStream._uplink.removeAt(0)` (`O(N)`) with `Queue.removeFirst()` (`O(1)`); hoisted multipart delimiter with SIMD `indexOf` pre-check.
+
+### Native ARMv8 Hardware Crypto SHA-256, DirFD Cache & Zero-Redundant-I/O Android Runtime (`feather/android/`, `runtime/`)
+- **Hardware-Accelerated Native Extractor (`feather_extract.c`, `CMakeLists.txt`, `feather_extract_test.c`)**:
+  - Added runtime-dispatched **ARMv8-A Hardware Crypto SHA-256** (`getauxval(AT_HWCAP) & HWCAP_SHA2`, isolated `__attribute__((target("crypto"), noinline))`) with early checksum fail-fast before writer-pool flush.
+  - Added refcounted **DirFD LRU cache** (`openat`/`mkdirat`/`symlinkat`/`unlinkat`/`fstatat`, 0 FD leaks verified via `/proc/self/fd`), `DIR_FLAG_NEWLY_CREATED` fresh-subtree Layer-2 `lstat` elimination, lock-free atomic `writer_pool_check_error()`, gated condvar signaling, `posix_fadvise`, `512 KiB` buffers, and `-Wl,--hash-style=gnu` + `-Wl,--icf=safe`.
+  - Achieved **`3.15×` faster** 5k-file ASan extraction (`798.5 ms` → **`253.8 ms`**) with **21/21 ASan+UBSan+LSan PASS** (`0` warnings, `0` leaks, `0` FD leaks).
+- **Zero-Redundant-I/O Downloader & Fast-Boot Runtime (`FeatherRuntimeDownloader.kt`, `FeatherDshProcess.kt`, `FeatherLaunch.kt`, `FeatherRuntimeController.kt`, `FeatherSecureStore.kt`, `FeatherDshService.kt`, `baseline-prof.txt`, `proguard-rules.pro`, `runtime/direct/processes.mjs`)**:
+  - Restored HTTP Keep-Alive across range segments (saving 42 TLS handshakes), skipped redundant Java SHA-256 on `.tar.zst` when fused C SHA-256 is active (`-162.89 MiB` flash re-read), switched layered install to `download → extract → delete` (`-89.63 MiB` peak temp flash), moved `.part.state` I/O outside `stateLock`, bumped segment buffers to `256 KiB`, and added best-effort `Os.posix_fallocate`.
+  - Persisted `.dsh-clean-stop` marker to skip cold `/proc` walks + fast ASCII `list()`, lowered initial loopback ready probe to `5 ms`, added prefix fast-path to `FeatherLogRedactor`, persisted `.prepared.v1` SHA-256 fingerprint for `prepareDirect()`, eliminated double `selectMethod()`, added single-pass `diagnostics()`, cached `@Volatile SecretKey` with invalidation retry, expanded ART Baseline Profile, narrowed R8 rules, and wired `NODE_COMPILE_CACHE` into `nodeOptions()`.
+
+### Production Crash Boundaries, O(1) State/Drafts & Byte-Bounded Caches (`feather/lib/state/`, `feather/lib/main.dart`, `feather/lib/app.dart`)
+- **Global Error Boundaries, Crash Ring Buffer & Frame Metrics (`crash_log.dart`, `main.dart`, `app.dart`, `diagnostics_state.dart`, `diagnostics_page.dart`)**:
+  - Installed global `FlutterError.onError`, `PlatformDispatcher.instance.onError`, `FeatherErrorCard` (`ErrorWidget.builder`), `FeatherCrashLog` (20-entry newest-first ring buffer with comprehensive token/cookie/JWT/AWS/Gemini/HF/npm/KV redaction), `FeatherFrameMetrics` (120-frame rolling `p95FrameMs` & `jankFrameCount`), and 1-tap **`Copy Redacted Report`** in `/perf` (`DiagnosticsPage`).
+  - Removed pre-`runApp()` 2s `getStatus()` cold-start gate and deferred startup Settings RPCs via local `themeModeProvider`/`autoHibernatePreferenceProvider`.
+- **O(1) Streaming, Drafts, Parallel Keystore & Hardened Tunnel (`chat_state.dart`, `drafts_state.dart`, `hosts_state.dart`, `sessions_state.dart`, `connection_state.dart`, `ssh_tunnel.dart`, `transcript_export.dart`)**:
+  - Wired `ChatController` directly to `transcript.durableItems`/`liveDraftItems` (including live `ToolChatItem` tail isolation), added 24 MiB transcript & 16 MiB attachment byte-bounded LRU caches, parallel `Future.wait` attachment downloads on `regenerateLastTurn()`, O(log E + |turn|) `_extractTurnUsage()`, and deferred preview `jsonEncode`.
+  - Switched `DraftsController` to O(1) incremental UTF-8 JSON byte accounting per keystroke (`_jsonStringUtf8Bytes`), parallelized Keystore hydration (`activeHostId` first) with sibling ciphertext reuse, added dedicated `lastActiveSessionId` pref key, and hardened `FeatherSshTunnel` (512 KiB high-water mark, no per-chunk global flush, 5s post-remote-EOF half-open reclaim, `remoteWriteClosed` tear-down ordering).
+
+### O(Δ) Markdown, Zero-Ticker Settled Cards & Virtualized Power UI (`feather/lib/ui/`)
+- **O(Δ) Streaming Markdown & Zero-Ticker Rendering (`markdown_splitter.dart`, `markdown_view.dart`, `thinking_block.dart`, `chat_page.dart`, `chat_message_list.dart`, `chat_message_items.dart`, `chat_banners.dart`)**:
+  - Implemented incremental O(Δ) streaming splitting with CRLF normalization, exact post-stream link-definition verification (`exactPrefixVerify: !widget.streaming`), preserved `_builtSelectable` across turn completion, avoided LRU thrash during live streaming code fences, and added inline `> 80`-line code folding.
+  - Eliminated idle tickers on settled `ThinkingBlock` cards (`_ActivePulseDot` mounted only while active), bypassed `AnimatedSize` during live streaming, memoized O(1) in-chat search with max 2 `GlobalKey`s, kept an invariant wrapper tree to prevent remounts, and added `Semantics(liveRegion: true)` on `ChatErrorBanner`.
+- **Virtualized Diffs, Code Viewer & Sheets (`tool_card.dart`, `code_fullscreen_sheet.dart`, `engine_logs_sheet.dart`, `model_picker_sheet.dart`, `conversation_outline_sheet.dart`, `custom_provider_sheet.dart`, `composer_bar.dart`)**:
+  - Upgraded `ParsedUnifiedDiff.tryParse` with single-pass early-exit pre-filtering and virtualized `ListView.builder` `_UnifiedDiffView` (zero 250-line truncation, single-line horizontal-scroll rows), O(1) 256-char streaming argument preview, and virtualized `_LargePlainTextView` for `> 32 KB` outputs.
+  - Virtualized `CodeFullscreenSheet` (40-line chunks), `EngineLogsSheet`, `ModelPickerSheet`, `ConversationOutlineSheet`, and `CustomProviderSheet`; bounded `ComposerBar` image isolate encoding concurrency to 2 with redacted error SnackBars.
+
 ## v2.6.0 — Schema-2 Layered `r17` Runtime (-55.5% Delta Upgrades), Fused Native SHA-256 Extractor, Unified Diffs, Outline, Real File Export & Loopback SSH E2E
 
 > **Verified Release APK Size**: **`12.54 MB`** (`13,153,581 B`, **`-94.4%`** vs upstream `222.71 MB`; `libfeather_extract.so` **`57.8 KB`** APK-compressed `59,145 B` / `101.8 KB` raw `104,240 B`, 16 KB ELF aligned; `assets/dexopt/baseline.prof` embedded; exact 6 minimal Play-Protect-clean permissions) · **1,328 automated tests passed, 0 failures, 0 analyzer issues** (`real_host_jni=True`, `controller_tests=True`, C ASan+UBSan+LSan **19/19 PASS**, Flutter **120/120 PASS**, Kotlin JUnit + Host-JNI **100/100 PASS**, `dsh_client` **296/296 PASS**, `dartssh2` **746/746 PASS**, Node runtime **47/47 PASS**).

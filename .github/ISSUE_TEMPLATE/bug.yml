@@ -13,8 +13,8 @@ body:
     id: version
     attributes:
       label: DSH Feather Version / 应用版本
-      description: Found in Settings › About (e.g., 2.6.0) / 见「Settings › About」
-      placeholder: "2.6.0"
+      description: Found in Settings › About (e.g., 2.7.0) / 见「Settings › About」
+      placeholder: "2.7.0"
     validations:
       required: true
 

@@ -73,6 +73,7 @@ class SettingsController extends Notifier<FeatherSettingsState> {
   int _providersMutationGen = 0;
   int _inFlightReads = 0;
   int _inFlightMutations = 0;
+  bool _providersLoaded = false;
 
   bool get _isBusy => _inFlightReads > 0 || _inFlightMutations > 0;
 
@@ -82,6 +83,7 @@ class SettingsController extends Notifier<FeatherSettingsState> {
     final themeMode = _parseThemeMode(prefs.getString(_themeModeKey));
     final autoHibernate = prefs.getBool(_autoHibernateKey) ?? true;
     final hapticsEnabled = prefs.getBool(_hapticsKey) ?? true;
+    _providersLoaded = false;
 
     ref.listen<({String hostId, DshClient? client, bool isUnauthorized})>(
       connectionProvider.select(
@@ -102,6 +104,7 @@ class SettingsController extends Notifier<FeatherSettingsState> {
         _mutationGen++;
         _inFlightReads = 0;
         _inFlightMutations = 0;
+        _providersLoaded = false;
         if (nextClient == null) {
           if (hostChanged || next.isUnauthorized) {
             state = state.copyWith(
@@ -131,7 +134,7 @@ class SettingsController extends Notifier<FeatherSettingsState> {
     final conn = ref.read(connectionProvider);
     if (conn.client != null && conn.muxState != DshConnectionState.unauthorized) {
       Future<void>.microtask(() {
-        if (!ref.mounted) return;
+        if (!ref.mounted || _inFlightReads > 0 || _providersLoaded) return;
         unawaited(refreshProviders());
       });
     }
@@ -143,15 +146,28 @@ class SettingsController extends Notifier<FeatherSettingsState> {
     );
   }
 
+  /// Ensures provider & credential metadata for the current connection has been
+  /// fetched at least once without duplicating an in-flight load.
+  Future<void> ensureLoaded() async {
+    if (_providersLoaded || _inFlightReads > 0) return;
+    await refreshProviders();
+  }
+
   Future<void> setThemeMode(ThemeMode mode) async {
     if (state.themeMode == mode) return;
     state = state.copyWith(themeMode: mode);
+    if (ref.read(themeModeProvider.exists)) {
+      ref.read(themeModeProvider.notifier).syncFromSettings(mode);
+    }
     await ref.read(sharedPreferencesProvider).setString(_themeModeKey, mode.name);
   }
 
   Future<void> setAutoHibernate(bool enabled) async {
     if (state.autoHibernate == enabled) return;
     state = state.copyWith(autoHibernate: enabled);
+    if (ref.read(autoHibernatePreferenceProvider.exists)) {
+      ref.read(autoHibernatePreferenceProvider.notifier).syncFromSettings(enabled);
+    }
     await ref.read(sharedPreferencesProvider).setBool(_autoHibernateKey, enabled);
   }
 
@@ -201,6 +217,7 @@ class SettingsController extends Notifier<FeatherSettingsState> {
         }
       }
 
+      _providersLoaded = true;
       state = state.copyWith(
         deepseekKeyConfigured: applyDeepseek ? configured : state.deepseekKeyConfigured,
         deepseekKeyPreview: applyDeepseek ? preview : state.deepseekKeyPreview,
@@ -498,4 +515,53 @@ class SettingsController extends Notifier<FeatherSettingsState> {
 
 final settingsProvider = NotifierProvider<SettingsController, FeatherSettingsState>(
   SettingsController.new,
+);
+
+/// Lightweight local-only [ThemeMode] notifier backed directly by
+/// [SharedPreferences] so [FeatherApp] never instantiates [SettingsController]
+/// (or fires remote credential/provider RPCs) on cold start.
+class ThemeModeController extends Notifier<ThemeMode> {
+  @override
+  ThemeMode build() {
+    final prefs = ref.watch(sharedPreferencesProvider);
+    return SettingsController._parseThemeMode(prefs.getString(SettingsController._themeModeKey));
+  }
+
+  void syncFromSettings(ThemeMode mode) {
+    if (state == mode) return;
+    state = mode;
+  }
+
+  Future<void> setThemeMode(ThemeMode mode) async {
+    if (state == mode) return;
+    state = mode;
+    await ref.read(sharedPreferencesProvider).setString(SettingsController._themeModeKey, mode.name);
+    if (ref.read(settingsProvider.exists)) {
+      await ref.read(settingsProvider.notifier).setThemeMode(mode);
+    }
+  }
+}
+
+final themeModeProvider = NotifierProvider<ThemeModeController, ThemeMode>(
+  ThemeModeController.new,
+);
+
+/// Lightweight local-only `autoHibernate` preference notifier backed directly by
+/// [SharedPreferences] so [EngineHibernateController] never instantiates
+/// [SettingsController] or triggers remote provider RPCs on startup.
+class AutoHibernatePreferenceController extends Notifier<bool> {
+  @override
+  bool build() {
+    final prefs = ref.watch(sharedPreferencesProvider);
+    return prefs.getBool(SettingsController._autoHibernateKey) ?? true;
+  }
+
+  void syncFromSettings(bool enabled) {
+    if (state == enabled) return;
+    state = enabled;
+  }
+}
+
+final autoHibernatePreferenceProvider = NotifierProvider<AutoHibernatePreferenceController, bool>(
+  AutoHibernatePreferenceController.new,
 );

@@ -61,21 +61,22 @@ class SSHChannelController {
 
   /// A [StreamController] that receives data from the remote side.
   ///
-  /// Both hooks bypass [_windowAdjustThreshold], and `onListen` has to.
-  /// A controller with no listener reports `isPaused`, so every grant is
-  /// suppressed until the application subscribes — and Dart delivers that
-  /// first subscription as `onListen`, never as `onResume`. Without this a
-  /// peer that filled the window before the application got there is left at
-  /// zero credit with no further data able to arrive and trigger a grant. The
-  /// remote forwarding example in the README reaches it: it awaits
-  /// `Socket.connect()` before subscribing to the channel.
+  /// `onListen` bypasses [_windowAdjustThreshold]: a controller with no
+  /// listener reports `isPaused`, so every grant is suppressed until the
+  /// application subscribes — and Dart delivers that first subscription as
+  /// `onListen`, never as `onResume`. Without this a peer that filled the
+  /// window before the application got there is left at zero credit with no
+  /// further data able to arrive and trigger a grant.
   ///
-  /// `onResume` does not need the bypass for liveness — a consumer that
-  /// paused below the threshold still leaves the peer credit to send into —
-  /// but keeps the pre-threshold behaviour of granting whatever was admitted.
+  /// `onResume` only forces a grant when remaining credit is below
+  /// [localMaximumPacketSize] (starvation risk); otherwise it defers until
+  /// [_windowAdjustThreshold] bytes have accumulated, preventing pause/resume
+  /// backpressure cycles from amplifying `WINDOW_ADJUST` traffic 32x.
   late final _remoteStream = StreamController<SSHChannelData>(
     onListen: () => _sendWindowAdjustIfNeeded(force: true),
-    onResume: () => _sendWindowAdjustIfNeeded(force: true),
+    onResume: () => _sendWindowAdjustIfNeeded(
+      force: _localWindow < localMaximumPacketSize,
+    ),
   );
 
   /// How many admitted bytes must accumulate before the peer is granted them
@@ -494,14 +495,28 @@ class SSHChannelController {
     );
   }
 
+  /// Maximum consecutive synchronous packets sent from an already-buffered
+  /// chunk before yielding a microtask so other channels, incoming control
+  /// packets, and cancellation remain responsive.
+  static const _maxSyncUploadBatch = 8;
+
   late final _uploadLoop = OnceSimultaneously(() async {
+    var syncBatch = 0;
     while (true) {
-      if (_remoteWindow <= 0) {
+      if (_remoteWindow <= 0 || _hasSentEOF || _done.isCompleted) {
         return;
       }
 
       final dataToRead = min(_remoteWindow, remoteMaximumPacketSize);
-      final data = await _locaStreamConsumer.read(dataToRead);
+      final SSHChannelData? data;
+      if (_locaStreamConsumer.hasBufferedData &&
+          syncBatch < _maxSyncUploadBatch) {
+        data = _locaStreamConsumer.readBufferedSync(dataToRead);
+        syncBatch++;
+      } else {
+        syncBatch = 0;
+        data = await _locaStreamConsumer.read(dataToRead);
+      }
 
       if (data == null) {
         _sendEOFIfNeeded();
@@ -512,7 +527,7 @@ class SSHChannelController {
         return;
       }
 
-      if (_hasSentEOF) {
+      if (_hasSentEOF || _done.isCompleted) {
         return;
       }
 

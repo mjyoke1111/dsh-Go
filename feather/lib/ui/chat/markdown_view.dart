@@ -33,6 +33,8 @@ import 'markdown_splitter.dart';
 
 const int _kHighlightMaxChars = 16000;
 const int _kStreamingPlainCodeThreshold = 200;
+const int _kInlineCodeFoldLineLimit = 80;
+const int _kInlineCodePreviewLines = 40;
 
 /// Lazily-populated 21-language highlighter keeping startup and AOT size lean.
 final Highlight _highlight = Highlight();
@@ -246,6 +248,56 @@ abstract final class FeatherSyntaxCache {
     return styled;
   }
 
+  static TextSpan _renderTokenSpan({
+    required String lang,
+    required Brightness brightness,
+    required String code,
+  }) {
+    if (!_ensureLanguageRegistered(lang)) {
+      return TextSpan(text: code);
+    }
+    try {
+      final result = _highlight.highlight(code: code, language: lang);
+      final renderer = TextSpanRenderer(
+        null,
+        brightness == Brightness.dark ? _darkSyntax : _lightSyntax,
+      );
+      result.render(renderer);
+      final rendered = renderer.span;
+      return rendered != null ? TextSpan(children: [rendered]) : TextSpan(text: code);
+    } catch (_) {
+      return TextSpan(text: code);
+    }
+  }
+
+  /// Renders a style-independent syntax token span WITHOUT touching the global
+  /// LRU cache or telemetry counters (used for unclosed streaming prefixes and
+  /// virtualized fullscreen chunks so settled blocks are never evicted).
+  static TextSpan highlightTokenSpanUncached({
+    required String lang,
+    required Brightness brightness,
+    required String code,
+  }) {
+    return _renderTokenSpan(lang: lang, brightness: brightness, code: code);
+  }
+
+  /// Renders a syntax-highlighted [TextSpan] styled with [baseStyle] WITHOUT
+  /// inserting into the global LRU cache.
+  static TextSpan highlightUncached({
+    required String lang,
+    required Brightness brightness,
+    required String code,
+    required TextStyle baseStyle,
+  }) {
+    final tokenSpan = _renderTokenSpan(lang: lang, brightness: brightness, code: code);
+    if (tokenSpan.style == baseStyle) return tokenSpan;
+    return TextSpan(
+      text: tokenSpan.text,
+      children: tokenSpan.children,
+      style: baseStyle,
+    );
+  }
+
   static TextSpan highlight({
     required String lang,
     required Brightness brightness,
@@ -258,23 +310,7 @@ abstract final class FeatherSyntaxCache {
 
     // Store style-independent token spans so zooming in fullscreen never
     // leaks font size or typography into inline code blocks.
-    TextSpan tokenSpan;
-    if (!_ensureLanguageRegistered(lang)) {
-      tokenSpan = TextSpan(text: code);
-    } else {
-      try {
-        final result = _highlight.highlight(code: code, language: lang);
-        final renderer = TextSpanRenderer(
-          null,
-          brightness == Brightness.dark ? _darkSyntax : _lightSyntax,
-        );
-        result.render(renderer);
-        final rendered = renderer.span;
-        tokenSpan = rendered != null ? TextSpan(children: [rendered]) : TextSpan(text: code);
-      } catch (_) {
-        tokenSpan = TextSpan(text: code);
-      }
-    }
+    final tokenSpan = _renderTokenSpan(lang: lang, brightness: brightness, code: code);
     put(key, tokenSpan);
     return _applyBaseStyle(key, tokenSpan, baseStyle);
   }
@@ -436,11 +472,11 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
   late bool _useBlocks = _wantsBlocks();
   late FeatherMarkdownSplitter _splitter = FeatherMarkdownSplitter(
     minBlockLength: FeatherMarkdownView.blockThreshold,
+    splitCarriageReturns: true,
   );
-  final List<({String text, bool live, Widget widget})> _builtBlocks = [];
+  final List<({String text, Widget widget})> _builtBlocks = [];
   Brightness? _builtBrightness;
   bool? _builtCompact;
-  bool? _builtSelectable;
 
   bool _wantsBlocks() => widget.streaming || widget.text.length >= FeatherMarkdownView.blockThreshold;
 
@@ -451,6 +487,7 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
     if (_splitter.minBlockLength != FeatherMarkdownView.blockThreshold) {
       _splitter = FeatherMarkdownSplitter(
         minBlockLength: FeatherMarkdownView.blockThreshold,
+        splitCarriageReturns: true,
       );
       _builtBlocks.clear();
     }
@@ -481,7 +518,7 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
     }
   }
 
-  GptMarkdown _buildMarkdown(String data, TextStyle bodyStyle, {required bool live}) {
+  GptMarkdown _buildMarkdown(String data, TextStyle bodyStyle) {
     return GptMarkdown(
       data,
       style: bodyStyle,
@@ -496,28 +533,24 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
   }
 
   Widget _buildBlocks(Brightness brightness, TextStyle bodyStyle) {
-    if (_builtBrightness != brightness ||
-        _builtCompact != widget.compact ||
-        _builtSelectable != widget.selectable) {
+    // Only clear cached blocks on theme/compact changes; `widget.selectable`
+    // only affects the outer `SelectionArea` wrapper so turn completion never
+    // re-parses settled prefix blocks.
+    if (_builtBrightness != brightness || _builtCompact != widget.compact) {
       _builtBlocks.clear();
       _builtBrightness = brightness;
       _builtCompact = widget.compact;
-      _builtSelectable = widget.selectable;
     }
 
-    final blocks = _splitter.update(widget.text);
+    final blocks = _splitter.update(widget.text, exactPrefixVerify: !widget.streaming);
     final children = <Widget>[];
     for (var i = 0; i < blocks.length; i++) {
       final blockText = blocks[i];
-      final live = widget.streaming && i == blocks.length - 1;
       var built = i < _builtBlocks.length ? _builtBlocks[i] : null;
-      if (built == null ||
-          built.live != live ||
-          !(identical(built.text, blockText) || built.text == blockText)) {
-        final blockWidget = _buildMarkdown(blockText, bodyStyle, live: live);
+      if (built == null || !(identical(built.text, blockText) || built.text == blockText)) {
+        final blockWidget = _buildMarkdown(blockText, bodyStyle);
         built = (
           text: blockText,
-          live: live,
           widget: RepaintBoundary(child: blockWidget),
         );
         if (i < _builtBlocks.length) {
@@ -526,7 +559,7 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
           _builtBlocks.add(built);
         }
       } else if (!identical(built.text, blockText)) {
-        _builtBlocks[i] = (text: blockText, live: live, widget: built.widget);
+        _builtBlocks[i] = (text: blockText, widget: built.widget);
       }
       children.add(built.widget);
     }
@@ -553,7 +586,7 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
         gptThemeData: FeatherMarkdownView._themeData(brightness, c, widget.compact),
         child: _useBlocks
             ? _buildBlocks(brightness, bodyStyle)
-            : _buildMarkdown(widget.text, bodyStyle, live: false),
+            : _buildMarkdown(widget.text, bodyStyle),
       ),
     );
 
@@ -611,11 +644,16 @@ class _FeatherCodeBlock extends StatefulWidget {
 
 class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
   bool _copied = false;
+  bool _expandedLongCode = false;
   Timer? _resetTimer;
 
   Brightness _brightness = Brightness.light;
   Color _inkColor = FeatherColors.light.ink;
   bool _isStreaming = false;
+
+  String? _metricsSource;
+  int _lineCount = 1;
+  int _previewEndOffset = -1;
 
   TextSpan? _cachedSpan;
   String? _cachedCode;
@@ -623,6 +661,8 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
   Brightness? _cachedBrightness;
   Color? _cachedInkColor;
   bool? _cachedDeferred;
+  bool? _cachedUnclosedStreaming;
+  bool? _cachedExpandedLongCode;
   String _cachedLabel = 'text';
 
   String get _trimmedCode => widget.code.endsWith('\n') ? widget.code.substring(0, widget.code.length - 1) : widget.code;
@@ -653,16 +693,50 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
     super.dispose();
   }
 
+  void _syncCodeMetrics(String code) {
+    if (identical(code, _metricsSource) || code == _metricsSource) return;
+    _metricsSource = code;
+    if (code.isEmpty) {
+      _lineCount = 1;
+      _previewEndOffset = -1;
+      _expandedLongCode = false;
+      return;
+    }
+    var lines = 1;
+    var previewEnd = -1;
+    var pos = 0;
+    while (true) {
+      final nl = code.indexOf('\n', pos);
+      if (nl < 0) break;
+      if (lines == _kInlineCodePreviewLines) {
+        previewEnd = nl;
+      }
+      lines++;
+      pos = nl + 1;
+    }
+    _lineCount = lines;
+    _previewEndOffset = lines > _kInlineCodeFoldLineLimit ? previewEnd : -1;
+    if (lines <= _kInlineCodeFoldLineLimit) {
+      _expandedLongCode = false;
+    }
+  }
+
   void _syncHighlight() {
     final code = _trimmedCode;
-    final deferred = !widget.closed && _isStreaming && code.length > _kStreamingPlainCodeThreshold;
+    _syncCodeMetrics(code);
+    final isFolded = _lineCount > _kInlineCodeFoldLineLimit && !_expandedLongCode && _previewEndOffset > 0;
+    final displayCode = isFolded ? code.substring(0, _previewEndOffset) : code;
+    final isUnclosedStreaming = !widget.closed && _isStreaming;
+    final deferred = isUnclosedStreaming && displayCode.length > _kStreamingPlainCodeThreshold;
 
     if (_cachedSpan != null &&
-        _cachedCode == code &&
+        _cachedCode == displayCode &&
         _cachedLanguage == widget.language &&
         _cachedBrightness == _brightness &&
         _cachedInkColor == _inkColor &&
-        _cachedDeferred == deferred) {
+        _cachedDeferred == deferred &&
+        _cachedUnclosedStreaming == isUnclosedStreaming &&
+        _cachedExpandedLongCode == _expandedLongCode) {
       return;
     }
 
@@ -671,28 +745,41 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
       _cachedLabel = (rawLabel == null || rawLabel.isEmpty) ? 'text' : rawLabel;
     }
 
-    _cachedCode = code;
+    _cachedCode = displayCode;
     _cachedLanguage = widget.language;
     _cachedBrightness = _brightness;
     _cachedInkColor = _inkColor;
     _cachedDeferred = deferred;
+    _cachedUnclosedStreaming = isUnclosedStreaming;
+    _cachedExpandedLongCode = _expandedLongCode;
 
     final baseStyle = FeatherStyle.mono(fontSize: 12.5, height: 1.5, color: _inkColor);
     if (deferred) {
-      _cachedSpan = TextSpan(text: code, style: baseStyle);
+      _cachedSpan = TextSpan(text: displayCode, style: baseStyle);
       return;
     }
 
     final lang = FeatherMarkdownView.resolveLanguage(widget.language);
-    if (lang == null || code.length > _kHighlightMaxChars) {
-      _cachedSpan = TextSpan(text: code, style: baseStyle);
+    if (lang == null || displayCode.length > _kHighlightMaxChars) {
+      _cachedSpan = TextSpan(text: displayCode, style: baseStyle);
+      return;
+    }
+
+    // Never insert unclosed streaming prefixes into the global LRU cache.
+    if (isUnclosedStreaming || isFolded) {
+      _cachedSpan = FeatherSyntaxCache.highlightUncached(
+        lang: lang,
+        brightness: _brightness,
+        code: displayCode,
+        baseStyle: baseStyle,
+      );
       return;
     }
 
     _cachedSpan = FeatherSyntaxCache.highlight(
       lang: lang,
       brightness: _brightness,
-      code: code,
+      code: displayCode,
       baseStyle: baseStyle,
     );
   }
@@ -797,6 +884,79 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
                 padding: const EdgeInsets.all(12),
                 child: Text.rich(span),
               ),
+              if (_lineCount > _kInlineCodeFoldLineLimit)
+                Container(
+                  decoration: BoxDecoration(
+                    color: c.codeHeader,
+                    border: Border(top: BorderSide(color: c.border, width: 1)),
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: InkWell(
+                          onTap: () => setState(() {
+                            _expandedLongCode = !_expandedLongCode;
+                            _syncHighlight();
+                          }),
+                          borderRadius: BorderRadius.circular(6),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  _expandedLongCode
+                                      ? Icons.unfold_less_rounded
+                                      : Icons.unfold_more_rounded,
+                                  size: 14,
+                                  color: c.accent,
+                                ),
+                                const SizedBox(width: 5),
+                                Flexible(
+                                  child: Text(
+                                    _expandedLongCode
+                                        ? 'Collapse to $_kInlineCodePreviewLines lines'
+                                        : 'Show all $_lineCount lines',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w500,
+                                      color: c.accent,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      InkWell(
+                        onTap: () => unawaited(
+                          showCodeFullscreenSheet(
+                            context,
+                            language: _cachedLabel,
+                            code: _trimmedCode,
+                          ),
+                        ),
+                        borderRadius: BorderRadius.circular(6),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          child: Text(
+                            'Fullscreen',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: c.inkSecondary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
             ],
           ),
         ),

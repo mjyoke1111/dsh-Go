@@ -198,6 +198,7 @@ class FeatherDshService : Service() {
         @Volatile private var activeInstance: FeatherDshService? = null
         @Volatile private var desiredForeground: Boolean = false
         @Volatile private var currentStatusText: String = NOTIFICATION_TEXT
+        @Volatile private var channelCreated: Boolean = false
 
         fun startForegroundEngine(
             context: Context,
@@ -258,7 +259,7 @@ class FeatherDshService : Service() {
         }
 
         private fun ensureChannel(context: Context) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || channelCreated) return
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val channel = NotificationChannel(
                 CHANNEL_ID,
@@ -269,6 +270,7 @@ class FeatherDshService : Service() {
                 setShowBadge(false)
             }
             nm.createNotificationChannel(channel)
+            channelCreated = true
         }
 
         private fun buildNotification(context: Context): Notification {

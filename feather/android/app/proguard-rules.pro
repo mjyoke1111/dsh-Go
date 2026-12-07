@@ -3,8 +3,10 @@
 
 -keep class io.github.mjyoke1111.dsh_feather.MainActivity { <init>(); }
 -keep class io.github.mjyoke1111.dsh_feather.runtime.FeatherDshService { <init>(); }
--keep class io.github.mjyoke1111.dsh_feather.runtime.NativeExtractor { *; }
--keep class io.github.mjyoke1111.dsh_feather.runtime.NativeExtractor$* { *; }
+-keep class io.github.mjyoke1111.dsh_feather.runtime.NativeExtractor {
+    native java.lang.String nativeExtractZstdTar(java.lang.String, java.lang.String, java.lang.String, int, long, long[]);
+    boolean dispatchProgress(long, long, long, long);
+}
 -keep class io.flutter.plugins.GeneratedPluginRegistrant {
     public static void registerWith(io.flutter.embedding.engine.FlutterEngine);
 }

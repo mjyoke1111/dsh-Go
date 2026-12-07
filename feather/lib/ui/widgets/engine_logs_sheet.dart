@@ -38,7 +38,7 @@ class _EngineLogsSheetState extends ConsumerState<EngineLogsSheet> {
   bool _loading = true;
   bool _copied = false;
   String? _error;
-  String _logsText = '';
+  List<String> _logLines = const [];
   Timer? _copyTimer;
   int _loadGen = 0;
 
@@ -54,6 +54,29 @@ class _EngineLogsSheetState extends ConsumerState<EngineLogsSheet> {
     super.dispose();
   }
 
+  static List<String> _normalizeLogLines(List<String> rawLines) {
+    if (rawLines.isEmpty) return const ['(No engine logs yet)'];
+    final out = <String>[];
+    var hasNonWhitespace = false;
+    for (final entry in rawLines) {
+      if (entry.contains('\n')) {
+        for (final sub in entry.split('\n')) {
+          if (!hasNonWhitespace && sub.trim().isNotEmpty) {
+            hasNonWhitespace = true;
+          }
+          out.add(sub);
+        }
+      } else {
+        if (!hasNonWhitespace && entry.trim().isNotEmpty) {
+          hasNonWhitespace = true;
+        }
+        out.add(entry);
+      }
+    }
+    if (!hasNonWhitespace) return const ['(No engine logs yet)'];
+    return List<String>.unmodifiable(out);
+  }
+
   Future<void> _loadLogs() async {
     final gen = ++_loadGen;
     if (mounted) {
@@ -65,9 +88,9 @@ class _EngineLogsSheetState extends ConsumerState<EngineLogsSheet> {
     try {
       final lines = await ref.read(runtimeStatusProvider.notifier).fetchLogsStrict();
       if (!mounted || gen != _loadGen) return;
-      final joined = lines.join('\n').trim();
+      final normalized = _normalizeLogLines(lines);
       setState(() {
-        _logsText = joined.isEmpty ? '(No engine logs yet)' : joined;
+        _logLines = normalized;
         _error = null;
         _loading = false;
       });
@@ -81,7 +104,7 @@ class _EngineLogsSheetState extends ConsumerState<EngineLogsSheet> {
   }
 
   void _copyLogs() {
-    final payload = _error != null ? _error! : _logsText;
+    final payload = _error != null ? _error! : _logLines.join('\n').trim();
     if (payload.isEmpty) return;
     unawaited(Clipboard.setData(ClipboardData(text: payload)));
     setState(() => _copied = true);
@@ -94,7 +117,8 @@ class _EngineLogsSheetState extends ConsumerState<EngineLogsSheet> {
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
-    final canCopy = !_loading && (_logsText.isNotEmpty || (_error != null && _error!.isNotEmpty));
+    final canCopy = !_loading && (_logLines.isNotEmpty || (_error != null && _error!.isNotEmpty));
+    final logStyle = FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.ink);
 
     return ConstrainedBox(
       constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.78),
@@ -181,57 +205,66 @@ class _EngineLogsSheetState extends ConsumerState<EngineLogsSheet> {
           Expanded(
             child: Container(
               color: c.codeBg,
-              padding: const EdgeInsets.all(14),
               child: _loading
-                  ? Center(
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          SizedBox.square(
-                            dimension: 16,
-                            child: CircularProgressIndicator(strokeWidth: 1.8, color: c.accent),
-                          ),
-                          const SizedBox(width: 10),
-                          Text(
-                            'Loading logs...',
-                            style: TextStyle(fontSize: 13, color: c.inkSecondary),
-                          ),
-                        ],
-                      ),
-                    )
-                  : _error != null
-                  ? Center(
-                      child: SingleChildScrollView(
-                        child: Column(
+                  ? Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: Center(
+                        child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Icon(Icons.error_outline_rounded, size: 24, color: c.danger),
-                            const SizedBox(height: 8),
+                            SizedBox.square(
+                              dimension: 16,
+                              child: CircularProgressIndicator(strokeWidth: 1.8, color: c.accent),
+                            ),
+                            const SizedBox(width: 10),
                             Text(
-                              'Failed to load engine logs',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: c.danger),
-                            ),
-                            const SizedBox(height: 4),
-                            SelectableText(
-                              _error!,
-                              textAlign: TextAlign.center,
-                              style: FeatherStyle.mono(fontSize: 11.5, height: 1.4, color: c.inkSecondary),
-                            ),
-                            const SizedBox(height: 12),
-                            OutlinedButton.icon(
-                              onPressed: () => unawaited(_loadLogs()),
-                              icon: const Icon(Icons.refresh_rounded, size: 16),
-                              label: const Text('Retry'),
+                              'Loading logs...',
+                              style: TextStyle(fontSize: 13, color: c.inkSecondary),
                             ),
                           ],
                         ),
                       ),
                     )
-                  : SingleChildScrollView(
-                      child: SelectableText(
-                        _logsText,
-                        style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.ink),
+                  : _error != null
+                  ? Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: Center(
+                        child: SingleChildScrollView(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.error_outline_rounded, size: 24, color: c.danger),
+                              const SizedBox(height: 8),
+                              Text(
+                                'Failed to load engine logs',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: c.danger),
+                              ),
+                              const SizedBox(height: 4),
+                              SelectableText(
+                                _error!,
+                                textAlign: TextAlign.center,
+                                style: FeatherStyle.mono(fontSize: 11.5, height: 1.4, color: c.inkSecondary),
+                              ),
+                              const SizedBox(height: 12),
+                              OutlinedButton.icon(
+                                onPressed: () => unawaited(_loadLogs()),
+                                icon: const Icon(Icons.refresh_rounded, size: 16),
+                                label: const Text('Retry'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    )
+                  : SelectionArea(
+                      child: ListView.builder(
+                        padding: const EdgeInsets.all(14),
+                        itemCount: _logLines.length,
+                        itemBuilder: (context, index) => Text(
+                          _logLines[index],
+                          style: logStyle,
+                        ),
                       ),
                     ),
             ),

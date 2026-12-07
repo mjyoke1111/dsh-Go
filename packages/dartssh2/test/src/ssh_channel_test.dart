@@ -116,8 +116,9 @@ void main() {
       await subscription.cancel();
     });
 
-    test('a resumed consumer gets its window back below the threshold',
-        () async {
+    test(
+        'a resumed consumer defers window adjust below threshold unless near '
+        'starvation', () async {
       final sent = <SSHMessage>[];
       final controller = _createController(
         localInitialWindowSize: 100,
@@ -140,31 +141,57 @@ void main() {
       subscription.resume();
       await Future<void>.delayed(Duration.zero);
 
-      // 10 bytes is under the 50-byte threshold, but resuming must still
-      // hand the credit back — this is what `force` exists for.
+      // 10 bytes is well below the 50-byte threshold and 90 bytes of window
+      // remain (>= 10-byte max packet), so resuming must NOT spam WINDOW_ADJUST.
+      expect(sent.whereType<SSH_Message_Channel_Window_Adjust>(), isEmpty);
+
+      // Pause again and consume 40 more bytes (total 50 >= threshold).
+      subscription.pause();
+      for (var i = 0; i < 4; i++) {
+        controller.handleMessage(
+          SSH_Message_Channel_Data(
+            recipientChannel: 1,
+            data: Uint8List(10),
+          ),
+        );
+      }
+      expect(sent.whereType<SSH_Message_Channel_Window_Adjust>(), isEmpty);
+
+      subscription.resume();
+      await Future<void>.delayed(Duration.zero);
+
+      // Threshold reached: resuming grants all 50 consumed bytes at once.
       final adjustment =
           sent.whereType<SSH_Message_Channel_Window_Adjust>().single;
-      expect(adjustment.bytesToAdd, 10);
+      expect(adjustment.bytesToAdd, 50);
       await subscription.cancel();
 
-      // Control: the same 10 bytes WITHOUT a pause/resume must not grant, or
-      // the assertion above would pass for any implementation that always
-      // grants, including a revert of the threshold entirely.
-      final control = <SSHMessage>[];
-      final unpaused = _createController(
-        localInitialWindowSize: 100,
+      // Near-starvation case: when remaining window drops below one max packet,
+      // resume forces a grant even if below half-window.
+      final starvedSent = <SSHMessage>[];
+      final starved = _createController(
+        localInitialWindowSize: 12,
         localMaximumPacketSize: 10,
-        sendMessage: control.add,
+        sendMessage: starvedSent.add,
       );
-      final unpausedSubscription = unpaused.channel.stream.listen((_) {});
-      unpaused.handleMessage(
+      final starvedSub = starved.channel.stream.listen((_) {});
+      starvedSub.pause();
+      starved.handleMessage(
         SSH_Message_Channel_Data(
           recipientChannel: 1,
-          data: Uint8List(10),
+          data: Uint8List(3),
         ),
       );
-      expect(control.whereType<SSH_Message_Channel_Window_Adjust>(), isEmpty);
-      await unpausedSubscription.cancel();
+      expect(
+        starvedSent.whereType<SSH_Message_Channel_Window_Adjust>(),
+        isEmpty,
+      );
+      starvedSub.resume();
+      await Future<void>.delayed(Duration.zero);
+      final starvedAdj =
+          starvedSent.whereType<SSH_Message_Channel_Window_Adjust>().single;
+      expect(starvedAdj.bytesToAdd, 3);
+      await starvedSub.cancel();
     });
 
     test('the first listener flushes what arrived before it', () async {

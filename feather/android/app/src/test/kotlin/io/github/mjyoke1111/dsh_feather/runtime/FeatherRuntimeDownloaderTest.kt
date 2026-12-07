@@ -1330,6 +1330,235 @@ class FeatherRuntimeDownloaderTest {
         assertFalse(zstStats.baseLayerCached)
     }
 
+    @Test
+    fun schema2PipeliningDeletesBaseBeforeDownloadingEngineAndFailsFastOnNativeChecksumMismatch() {
+        val baseTarGz = buildTarGz(
+            listOf(
+                "etc/os-release" to "Ubuntu 24.04.5 LTS\n".toByteArray(),
+                "opt/node/bin/node" to "#!/bin/sh\necho node\n".toByteArray(),
+            ),
+        )
+        val engineTarGz = buildTarGz(
+            listOf(
+                "opt/dsh/cli.js" to "console.log('engine');\n".toByteArray(),
+                "usr/local/bin/dsh" to "#!/bin/sh\necho dsh\n".toByteArray(),
+            ),
+        )
+        val baseSha = sha256(baseTarGz)
+        val engineSha = sha256(engineTarGz)
+        val manifestBytes = schema2ManifestBytes(
+            version = "r17-pipelined",
+            baseAsset = "base-arm64-v8a.tar.gz",
+            baseBytes = baseTarGz.size.toLong(),
+            baseSha = baseSha,
+            engineAsset = "engine-arm64-v8a.tar.gz",
+            engineBytes = engineTarGz.size.toLong(),
+            engineSha = engineSha,
+        )
+
+        val runtimeDir = File(tempDir, "pipelined-rt")
+        val baseArchiveExistedWhenEngineStarted = AtomicBoolean(true)
+        val baseExtractedWhenEngineStarted = AtomicBoolean(false)
+
+        withServer(
+            configure = { server ->
+                server.createContext("/manifest.json") { ex -> serveRangePayload(ex, manifestBytes) }
+                server.createContext("/base-arm64-v8a.tar.gz") { ex -> serveRangePayload(ex, baseTarGz) }
+                server.createContext("/engine-arm64-v8a.tar.gz") { ex ->
+                    // By the time engine starts downloading, base archive MUST already be extracted and deleted!
+                    baseArchiveExistedWhenEngineStarted.set(File(runtimeDir, "base-arm64-v8a.tar.gz").exists())
+                    baseExtractedWhenEngineStarted.set(File(runtimeDir, "staging/etc/os-release").isFile)
+                    serveRangePayload(ex, engineTarGz)
+                }
+            },
+        ) { baseUrl ->
+            FeatherRuntimeDownloader(
+                manifestUrl = "$baseUrl/manifest.json",
+                manifestSha256 = sha256(manifestBytes),
+                rootfsUrl = "$baseUrl/base-arm64-v8a.tar.gz",
+                rootfsSha256 = baseSha,
+                rootfsSizeBytes = (baseTarGz.size + engineTarGz.size).toLong(),
+                baseSizeBytes = baseTarGz.size.toLong(),
+                engineUrl = "$baseUrl/engine-arm64-v8a.tar.gz",
+                engineSha256 = engineSha,
+                engineSizeBytes = engineTarGz.size.toLong(),
+                segmentedThresholdBytes = Long.MAX_VALUE,
+            ).installToDirectory(
+                baseDir = runtimeDir,
+                availableSpaceProvider = { Long.MAX_VALUE },
+            )
+        }
+
+        assertFalse(
+            "Base temp archive must be deleted before engine download begins",
+            baseArchiveExistedWhenEngineStarted.get(),
+        )
+        assertTrue(
+            "Base layer must already be extracted into staging before engine download begins",
+            baseExtractedWhenEngineStarted.get(),
+        )
+
+        // 2. Corrupt base .tar.zst skips Java double-hash (skipSha256Verification=true) and fails fast in native extractor
+        //    BEFORE engine is ever downloaded!
+        val badBasePayload = samplePayload(4096)
+        val expectedBaseSha = "a".repeat(64)
+        val engineZstPayload = samplePayload(2048)
+        val engineZstSha = sha256(engineZstPayload)
+        val zstManifest = schema2ManifestBytes(
+            version = "r17-zst-failfast",
+            baseAsset = "base-arm64-v8a.tar.zst",
+            baseBytes = badBasePayload.size.toLong(),
+            baseSha = expectedBaseSha,
+            engineAsset = "engine-arm64-v8a.tar.zst",
+            engineBytes = engineZstPayload.size.toLong(),
+            engineSha = engineZstSha,
+        )
+        val failFastDir = File(tempDir, "pipelined-failfast")
+        val engineRequests = AtomicInteger(0)
+        val nativeExtractInvocations = AtomicInteger(0)
+
+        withServer(
+            configure = { server ->
+                server.createContext("/manifest.json") { ex -> serveRangePayload(ex, zstManifest) }
+                server.createContext("/base-arm64-v8a.tar.zst") { ex -> serveRangePayload(ex, badBasePayload) }
+                server.createContext("/engine-arm64-v8a.tar.zst") { ex ->
+                    engineRequests.incrementAndGet()
+                    serveRangePayload(ex, engineZstPayload)
+                }
+            },
+        ) { baseUrl ->
+            val err = assertThrows(IOException::class.java) {
+                FeatherRuntimeDownloader(
+                    manifestUrl = "$baseUrl/manifest.json",
+                    manifestSha256 = sha256(zstManifest),
+                    rootfsUrl = "$baseUrl/base-arm64-v8a.tar.zst",
+                    rootfsSha256 = expectedBaseSha,
+                    rootfsSizeBytes = (badBasePayload.size + engineZstPayload.size).toLong(),
+                    baseSizeBytes = badBasePayload.size.toLong(),
+                    engineUrl = "$baseUrl/engine-arm64-v8a.tar.zst",
+                    engineSha256 = engineZstSha,
+                    engineSizeBytes = engineZstPayload.size.toLong(),
+                    segmentedThresholdBytes = Long.MAX_VALUE,
+                ).installToDirectory(
+                    baseDir = failFastDir,
+                    nativeAvailable = { true },
+                    nativeExtractVerified = { file, _, expectedSha, _, _, _ ->
+                        nativeExtractInvocations.incrementAndGet()
+                        val actual = sha256(file.readBytes())
+                        if (expectedSha != null && !expectedSha.equals(actual, ignoreCase = true)) {
+                            throw IOException("Archive SHA-256 mismatch: expected $expectedSha, got $actual")
+                        }
+                        FeatherRuntimeDownloader.ArchiveExtractMetrics(1L, file.length(), 1L)
+                    },
+                    availableSpaceProvider = { Long.MAX_VALUE },
+                )
+            }
+            assertTrue(err.message.orEmpty().contains("SHA-256 mismatch"))
+        }
+
+        assertEquals("Native extractor must be called to verify base .tar.zst once", 1, nativeExtractInvocations.get())
+        assertEquals("Corrupt base must fail fast before downloading engine", 0, engineRequests.get())
+        assertFalse(File(failFastDir, "base-arm64-v8a.tar.zst").exists())
+        assertFalse(File(failFastDir, "staging").exists())
+    }
+
+    @Test
+    fun skipSha256VerificationPreservesPartStateResumeBindingAndKeepAliveChunkReuse() {
+        val chunkSize = 16 * 1024
+        val payload = samplePayload(chunkSize * 6 + 99) // 7 chunks (0..6)
+        val expectedSha = sha256(payload)
+        val segDownloader = FeatherRuntimeDownloader(
+            segmentedThresholdBytes = 32 * 1024L,
+            segmentSizeBytes = chunkSize.toLong(),
+            maxSegmentWorkers = 3,
+        )
+        val target = File(tempDir, "base-skip-sha.tar.zst")
+        val part = File(tempDir, "${target.name}.part")
+        val state = FeatherRuntimeDownloader.segmentStateFile(part)
+
+        // Pre-populate chunks 0 and 1 with matching expectedSha in .part.state.
+        val partialBytes = ByteArray(payload.size)
+        val preCompleted = booleanArrayOf(true, true, false, false, false, false, false)
+        for (idx in 0..1) {
+            val start = idx * chunkSize
+            System.arraycopy(payload, start, partialBytes, start, chunkSize)
+        }
+        part.writeBytes(partialBytes)
+        FeatherRuntimeDownloader.persistSegmentState(
+            stateFile = state,
+            totalBytes = payload.size.toLong(),
+            segmentSize = chunkSize.toLong(),
+            etag = "\"etag-skip-sha\"",
+            expectedSha256 = expectedSha,
+            completed = preCompleted,
+        )
+
+        val fetchedRanges = CopyOnWriteArrayList<String>()
+        withServer(
+            configure = { server ->
+                server.createContext("/base.tar.zst") { ex ->
+                    if (ex.method == "GET") {
+                        ex.requestHeaders.getFirst("Range")?.let { fetchedRanges += it }
+                    }
+                    serveRangePayload(ex, payload, advertiseRanges = true, etag = "\"etag-skip-sha\"")
+                }
+            },
+        ) { baseUrl ->
+            segDownloader.downloadFile(
+                urlString = "$baseUrl/base.tar.zst",
+                targetFile = target,
+                expectedSha256 = expectedSha,
+                fallbackTotalBytes = payload.size.toLong(),
+                onProgress = { _, _ -> },
+                resumable = true,
+                skipSha256Verification = true,
+            )
+        }
+
+        // Only chunks 2..6 (5 chunks) should have been fetched because .part.state matched expectedSha.
+        assertEquals(5, fetchedRanges.size)
+        assertFalse(fetchedRanges.contains("bytes=0-${chunkSize - 1}"))
+        assertTrue(target.isFile)
+        assertFalse(part.exists())
+        assertFalse(state.exists())
+        assertArrayEquals(payload, target.readBytes())
+
+        // Changing expectedSha must invalidate .part.state even when skipSha256Verification=true (downloads all 7 chunks).
+        target.delete()
+        part.writeBytes(partialBytes)
+        FeatherRuntimeDownloader.persistSegmentState(
+            stateFile = state,
+            totalBytes = payload.size.toLong(),
+            segmentSize = chunkSize.toLong(),
+            etag = "\"etag-skip-sha\"",
+            expectedSha256 = "0".repeat(64),
+            completed = preCompleted,
+        )
+        val fullRefetchRanges = CopyOnWriteArrayList<String>()
+        withServer(
+            configure = { server ->
+                server.createContext("/base.tar.zst") { ex ->
+                    if (ex.method == "GET") {
+                        ex.requestHeaders.getFirst("Range")?.let { fullRefetchRanges += it }
+                    }
+                    serveRangePayload(ex, payload, advertiseRanges = true, etag = "\"etag-skip-sha\"")
+                }
+            },
+        ) { baseUrl ->
+            segDownloader.downloadFile(
+                urlString = "$baseUrl/base.tar.zst",
+                targetFile = target,
+                expectedSha256 = expectedSha,
+                fallbackTotalBytes = payload.size.toLong(),
+                onProgress = { _, _ -> },
+                resumable = true,
+                skipSha256Verification = true,
+            )
+        }
+        assertEquals(7, fullRefetchRanges.size)
+        assertArrayEquals(payload, target.readBytes())
+    }
+
     private fun schema2ManifestBytes(
         version: String,
         baseAsset: String,

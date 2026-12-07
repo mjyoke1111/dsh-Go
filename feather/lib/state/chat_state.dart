@@ -35,6 +35,8 @@ const int _kMaxPreviewSnippetSessions = 40;
 const int _kMaxPreviewSnippetPartChars = 180;
 const int _kMaxPreviewSnippetTotalChars = 600;
 const int _kMemoryCacheCapacity = 10;
+const int _kMemoryCacheMaxBytes = 24 * 1024 * 1024;
+const int _kRecentAttachmentsMaxBytes = 16 * 1024 * 1024;
 const Duration _kPreviewSaveDebounce = Duration(milliseconds: 500);
 
 final RegExp _kWhitespaceRunPattern = RegExp(r'\s+');
@@ -219,8 +221,22 @@ Future<void> removeCachedPreviewSnippet(
   SharedPreferences? prefs,
   String hostId,
   String sessionId,
+) => removeCachedPreviewSnippets(
+  prefs,
+  hostId,
+  sessionId.isEmpty ? const <String>{} : <String>{sessionId},
+);
+
+/// Atomically removes a batch of deleted or archived sessions' persisted
+/// preview snippets and cold-start preview payload for [hostId] in a single
+/// read-modify-write cycle (eliminating concurrent RMW races when multiple
+/// sessions are archived together).
+Future<void> removeCachedPreviewSnippets(
+  SharedPreferences? prefs,
+  String hostId,
+  Set<String> sessionIds,
 ) async {
-  if (prefs == null || hostId.isEmpty || sessionId.isEmpty) return;
+  if (prefs == null || hostId.isEmpty || sessionIds.isEmpty) return;
 
   final key = '$_kChatPreviewSnippetsKeyPrefix$hostId';
   final raw = prefs.getString(key);
@@ -231,12 +247,13 @@ Future<void> removeCachedPreviewSnippet(
         var removed = false;
         final map = <String, String>{};
         for (final entry in decoded.entries) {
-          if (entry.key == sessionId) {
+          final entryKey = entry.key;
+          if (entryKey is String && sessionIds.contains(entryKey)) {
             removed = true;
             continue;
           }
-          if (entry.key is String && entry.value is String) {
-            map[entry.key as String] = entry.value as String;
+          if (entryKey is String && entry.value is String) {
+            map[entryKey] = entry.value as String;
           }
         }
         if (removed) {
@@ -258,25 +275,35 @@ Future<void> removeCachedPreviewSnippet(
     try {
       final decoded = jsonDecode(rawPreview);
       if (decoded is Map) {
-        if (decoded['sessionId'] == sessionId) {
+        final activePreviewId = decoded['sessionId'];
+        if (activePreviewId is String && sessionIds.contains(activePreviewId)) {
           await prefs.remove(previewKey);
-        } else if (decoded['snippets'] is Map &&
-            (decoded['snippets'] as Map).containsKey(sessionId)) {
-          final updated = <String, Object?>{
-            for (final entry in decoded.entries)
-              if (entry.key is String) entry.key as String: entry.value,
-          };
-          final nested = <String, Object?>{
-            for (final entry in (decoded['snippets'] as Map).entries)
-              if (entry.key is String && entry.key != sessionId)
-                entry.key as String: entry.value,
-          };
-          if (nested.isEmpty) {
-            updated.remove('snippets');
-          } else {
-            updated['snippets'] = nested;
+        } else if (decoded['snippets'] is Map) {
+          final rawNested = decoded['snippets'] as Map;
+          var removedNested = false;
+          final nested = <String, Object?>{};
+          for (final entry in rawNested.entries) {
+            final k = entry.key;
+            if (k is String && sessionIds.contains(k)) {
+              removedNested = true;
+              continue;
+            }
+            if (k is String) {
+              nested[k] = entry.value;
+            }
           }
-          await prefs.setString(previewKey, jsonEncode(updated));
+          if (removedNested) {
+            final updated = <String, Object?>{
+              for (final entry in decoded.entries)
+                if (entry.key is String) entry.key as String: entry.value,
+            };
+            if (nested.isEmpty) {
+              updated.remove('snippets');
+            } else {
+              updated['snippets'] = nested;
+            }
+            await prefs.setString(previewKey, jsonEncode(updated));
+          }
         }
       }
     } on Object {
@@ -368,6 +395,7 @@ class _CachedChat {
     required this.currentProvider,
     required this.currentModel,
     required this.currentReasoningEffort,
+    required this.estimatedBytes,
   });
 
   final String sessionId;
@@ -381,6 +409,31 @@ class _CachedChat {
   final String? currentProvider;
   final String? currentModel;
   final String? currentReasoningEffort;
+  final int estimatedBytes;
+}
+
+class _PendingPreviewSave {
+  const _PendingPreviewSave({
+    required this.key,
+    required this.hostId,
+    required this.sessionId,
+    required this.items,
+    required this.snippet,
+    this.title,
+    this.provider,
+    this.model,
+    this.reasoningEffort,
+  });
+
+  final String key;
+  final String hostId;
+  final String sessionId;
+  final List<ChatItem> items;
+  final String snippet;
+  final String? title;
+  final String? provider;
+  final String? model;
+  final String? reasoningEffort;
 }
 
 class _HydratedChatPreview {
@@ -425,6 +478,7 @@ class ChatViewState {
     this.commandNotice,
     this.isCachedPreview = false,
     this._settledItems,
+    this._liveDraftItems,
   });
 
   final String? sessionId;
@@ -448,24 +502,77 @@ class ChatViewState {
   final String? commandNotice;
   final bool isCachedPreview;
   final List<ChatItem>? _settledItems;
+  final List<ChatItem>? _liveDraftItems;
 
-  /// Active trailing assistant bubble when streaming, or `null` when settled.
+  /// Returns `true` when [item] is an active streaming tail item (assistant
+  /// draft or streaming tool call) isolated from [settledItems].
+  static bool isStreamingTailItem(ChatItem item) =>
+      (item is AssistantChatItem && item.streaming) ||
+      (item is ToolChatItem && item.status == ToolStatus.streaming);
+
+  /// Active streaming assistant bubble, or `null` when none is streaming.
   AssistantChatItem? get liveStreamingItem {
-    if (items.isEmpty) return null;
-    final last = items.last;
-    return last is AssistantChatItem && last.streaming ? last : null;
+    final drafts = _liveDraftItems;
+    if (drafts != null) {
+      for (var i = drafts.length - 1; i >= 0; i--) {
+        final item = drafts[i];
+        if (item is AssistantChatItem && item.streaming) return item;
+      }
+      return null;
+    }
+    for (var i = items.length - 1; i >= 0; i--) {
+      final item = items[i];
+      if (item is AssistantChatItem && item.streaming) return item;
+      if (!isStreamingTailItem(item)) break;
+    }
+    return null;
   }
 
-  /// Stable list reference of all durable/settled items preceding [liveStreamingItem].
+  /// Active streaming tool-call card, or `null` when none is streaming.
+  ToolChatItem? get liveStreamingToolItem {
+    final drafts = _liveDraftItems;
+    if (drafts != null) {
+      for (var i = drafts.length - 1; i >= 0; i--) {
+        final item = drafts[i];
+        if (item is ToolChatItem && item.status == ToolStatus.streaming) return item;
+      }
+      return null;
+    }
+    if (items.isEmpty) return null;
+    final last = items.last;
+    return last is ToolChatItem && last.status == ToolStatus.streaming ? last : null;
+  }
+
+  /// All active live-tail draft items isolated from [settledItems] (streaming
+  /// assistant bubbles and streaming tool calls).
+  List<ChatItem> get liveTailItems {
+    final drafts = _liveDraftItems;
+    if (drafts != null) return drafts;
+    if (items.isEmpty) return const <ChatItem>[];
+    var start = items.length;
+    while (start > 0 && isStreamingTailItem(items[start - 1])) {
+      start--;
+    }
+    if (start == items.length) return const <ChatItem>[];
+    return List<ChatItem>.unmodifiable(items.sublist(start));
+  }
+
+  /// Stable list reference of all durable/settled items preceding the live tail.
   ///
-  /// [ChatController] preserves exact list identity across streaming ticks so
-  /// widgets watching `chatProvider.select((s) => s.settledItems)` skip rebuilds
-  /// while only the live bubble updates.
+  /// [ChatController] preserves exact list identity across streaming ticks
+  /// (both assistant text/thinking deltas and streaming tool calls) via
+  /// `ChatTranscript.durableItems` so settled message lists skip rebuilds.
   List<ChatItem> get settledItems {
     final precomputed = _settledItems;
     if (precomputed != null) return precomputed;
-    if (liveStreamingItem == null) return items;
-    return List<ChatItem>.unmodifiable(items.sublist(0, items.length - 1));
+    if (items.isEmpty) return items;
+    var end = items.length;
+    while (end > 0 && isStreamingTailItem(items[end - 1])) {
+      end--;
+    }
+    if (end == items.length) return items;
+    if (end == 0) return const <ChatItem>[];
+    return List<ChatItem>.unmodifiable(items.sublist(0, end));
   }
 
   ChatViewState copyWith({
@@ -473,6 +580,7 @@ class ChatViewState {
     bool clearSessionId = false,
     List<ChatItem>? items,
     List<ChatItem>? settledItems,
+    List<ChatItem>? liveDraftItems,
     bool? running,
     String? title,
     bool clearTitle = false,
@@ -508,11 +616,20 @@ class ChatViewState {
     } else {
       nextSettled = null;
     }
+    final List<ChatItem>? nextLiveDrafts;
+    if (liveDraftItems != null) {
+      nextLiveDrafts = liveDraftItems;
+    } else if (items == null) {
+      nextLiveDrafts = _liveDraftItems;
+    } else {
+      nextLiveDrafts = null;
+    }
 
     return ChatViewState(
       sessionId: clearSessionId ? null : (sessionId ?? this.sessionId),
       items: nextItems,
       settledItems: nextSettled,
+      liveDraftItems: nextLiveDrafts,
       running: running ?? this.running,
       title: clearTitle ? null : (title ?? this.title),
       pendingApprovals: pendingApprovals ?? this.pendingApprovals,
@@ -553,12 +670,10 @@ class ChatController extends Notifier<ChatViewState> {
   StreamSubscription<HostEvent>? _hostEventSub;
   Timer? _flushTimer;
   Timer? _previewSaveTimer;
-  String? _pendingPreviewKey;
-  String? _pendingPreviewJson;
-  String? _pendingPreviewHostId;
-  String? _pendingPreviewSessionId;
-  String? _pendingPreviewSnippet;
+  _PendingPreviewSave? _pendingPreviewSave;
   static const int _kMaxRecentAttachments = 8;
+  static const int memoryCacheMaxBytes = _kMemoryCacheMaxBytes;
+  static const int recentAttachmentsMaxBytes = _kRecentAttachmentsMaxBytes;
 
   bool _lastReportedRunning = false;
   bool _creatingSessionForSend = false;
@@ -568,12 +683,19 @@ class ChatController extends Notifier<ChatViewState> {
   int _inFlightSends = 0;
   bool _syncingHostSession = false;
   TokenUsage? _currentTurnUsage;
+  int? _activeTurnStartSeq;
+  int? _activeTurnNumber;
   bool _forking = false;
 
   final LinkedHashMap<String, _CachedChat> _memoryCache = LinkedHashMap<String, _CachedChat>();
+  int _memoryCacheBytes = 0;
   final Map<String, _PendingPayload> _pendingPayloads = {};
-  final LinkedHashMap<String, ({List<PromptImage> images, List<({String name, Uint8List bytes})> files})>
-      _recentSentAttachments = LinkedHashMap();
+  final LinkedHashMap<
+    String,
+    ({List<PromptImage> images, List<({String name, Uint8List bytes})> files, int estimatedBytes})
+  >
+  _recentSentAttachments = LinkedHashMap();
+  int _recentSentAttachmentsBytes = 0;
 
   @override
   ChatViewState build() {
@@ -627,8 +749,8 @@ class ChatController extends Notifier<ChatViewState> {
         final liveIds = {for (final s in next) s.sessionId};
         for (final prev in previous) {
           if (!liveIds.contains(prev.sessionId)) {
-            _memoryCache.remove(prev.sessionId);
-            if (_pendingPreviewSessionId == prev.sessionId) {
+            _removeMemoryCacheEntry(prev.sessionId);
+            if (_pendingPreviewSave?.sessionId == prev.sessionId) {
               _cancelPendingPreviewSave();
             }
           }
@@ -683,10 +805,18 @@ class ChatController extends Notifier<ChatViewState> {
   /// Number of session transcripts currently retained in the in-memory LRU cache.
   int get memoryCacheCount => _memoryCache.length;
 
+  /// Estimated retained bytes in the in-memory transcript LRU cache (capped at 24 MiB).
+  int get memoryCacheBytes => _memoryCacheBytes;
+
+  /// Estimated retained bytes in the recent-sent attachments cache (capped at 16 MiB).
+  int get recentSentAttachmentsBytes => _recentSentAttachmentsBytes;
+
   /// Drops all in-memory cached transcripts (e.g. under Android memory pressure).
   void clearMemoryCache() {
     _memoryCache.clear();
+    _memoryCacheBytes = 0;
     _recentSentAttachments.clear();
+    _recentSentAttachmentsBytes = 0;
   }
 
   /// Flushes any pending debounced chat preview & snippet disk writes immediately.
@@ -759,6 +889,8 @@ class ChatController extends Notifier<ChatViewState> {
     _completePendingCreateSession(null, null);
     _inFlightSends = 0;
     _currentTurnUsage = null;
+    _activeTurnStartSeq = null;
+    _activeTurnNumber = null;
     if (!hostChanged) {
       _stashCurrentSessionToMemoryCache();
     }
@@ -771,8 +903,10 @@ class ChatController extends Notifier<ChatViewState> {
 
     if (hostChanged) {
       _memoryCache.clear();
+      _memoryCacheBytes = 0;
       _pendingPayloads.clear();
       _recentSentAttachments.clear();
+      _recentSentAttachmentsBytes = 0;
     }
 
     if (_lastReportedRunning) {
@@ -900,6 +1034,8 @@ class ChatController extends Notifier<ChatViewState> {
     _creatingSessionForSend = false;
     _createdSessionIdForSend = null;
     _currentTurnUsage = null;
+    _activeTurnStartSeq = null;
+    _activeTurnNumber = null;
     if (!preserveOptimisticSend) {
       _completePendingCreateSession(null, null);
       _inFlightSends = 0;
@@ -975,6 +1111,30 @@ class ChatController extends Notifier<ChatViewState> {
     }
   }
 
+  void _removeMemoryCacheEntry(String sessionId) {
+    final removed = _memoryCache.remove(sessionId);
+    if (removed != null) {
+      _memoryCacheBytes = (_memoryCacheBytes - removed.estimatedBytes).clamp(0, 1 << 62);
+    }
+  }
+
+  static int _estimateCachedChatBytes(List<ChatItem> items) {
+    var total = 4096;
+    for (final item in items) {
+      switch (item) {
+        case UserChatItem():
+          total += 256 + item.text.length * 4 + item.images.length * 256 + item.files.length * 256;
+        case AssistantChatItem():
+          total += 320 + item.text.length * 4 + item.reasoning.length * 4;
+        case ToolChatItem():
+          total += 384 + item.name.length * 4 + item.arguments.length * 4 + item.resultText.length * 4;
+        case NoticeChatItem():
+          total += 192 + item.text.length * 4;
+      }
+    }
+    return total;
+  }
+
   void _stashCurrentSessionToMemoryCache() {
     final sid = _boundSessionId;
     final transcript = _transcript;
@@ -982,7 +1142,12 @@ class ChatController extends Notifier<ChatViewState> {
       return;
     }
     final settled = _settledOnlyItems(state.settledItems);
-    _memoryCache.remove(sid);
+    final estimatedBytes = _estimateCachedChatBytes(settled);
+    _removeMemoryCacheEntry(sid);
+    // Enforce hard 24 MiB ceiling so a single gigantic transcript never busts LMK budget.
+    if (estimatedBytes > _kMemoryCacheMaxBytes) {
+      return;
+    }
     _memoryCache[sid] = _CachedChat(
       sessionId: sid,
       transcript: transcript,
@@ -995,17 +1160,22 @@ class ChatController extends Notifier<ChatViewState> {
       currentProvider: state.currentProvider,
       currentModel: state.currentModel,
       currentReasoningEffort: state.currentReasoningEffort,
+      estimatedBytes: estimatedBytes,
     );
-    while (_memoryCache.length > _kMemoryCacheCapacity) {
-      _memoryCache.remove(_memoryCache.keys.first);
+    _memoryCacheBytes += estimatedBytes;
+    while (_memoryCache.length > _kMemoryCacheCapacity ||
+        (_memoryCache.length > 1 && _memoryCacheBytes > _kMemoryCacheMaxBytes)) {
+      _removeMemoryCacheEntry(_memoryCache.keys.first);
+    }
+    if (_memoryCacheBytes > _kMemoryCacheMaxBytes && _memoryCache.isNotEmpty) {
+      _removeMemoryCacheEntry(_memoryCache.keys.first);
     }
   }
 
   static List<ChatItem> _settledOnlyItems(List<ChatItem> items) {
     var end = items.length;
     while (end > 0) {
-      final last = items[end - 1];
-      if (last is AssistantChatItem && last.streaming) {
+      if (ChatViewState.isStreamingTailItem(items[end - 1])) {
         end--;
       } else {
         break;
@@ -1030,8 +1200,8 @@ class ChatController extends Notifier<ChatViewState> {
       (event) {
         if (!ref.mounted || connGen != _connectionGen) return;
         if (event is SessionRemovedEvent) {
-          _memoryCache.remove(event.sessionId);
-          if (_pendingPreviewSessionId == event.sessionId) {
+          _removeMemoryCacheEntry(event.sessionId);
+          if (_pendingPreviewSave?.sessionId == event.sessionId) {
             _cancelPendingPreviewSave();
           }
         } else if (event is CredentialUpdatedEvent ||
@@ -1121,12 +1291,25 @@ class ChatController extends Notifier<ChatViewState> {
     // binding TokenUsage strictly to the active turn (never borrowing prior turns).
     if (event is SessionSnapshotEvent) {
       _currentTurnUsage = null;
+      _activeTurnStartSeq = null;
+      _activeTurnNumber = null;
+      for (var i = event.events.length - 1; i >= 0; i--) {
+        final e = event.events[i];
+        if (e is TurnEndedEvent) break;
+        if (e is TurnStartedEvent) {
+          _activeTurnStartSeq = e.seq;
+          _activeTurnNumber = e.turn;
+          break;
+        }
+      }
       if ((event.activeAttempt != null || transcript.running) &&
           !(ref.mounted && ref.read(chatTelemetryProvider).active)) {
         _telemetry()?.onJoinedMidStream();
       }
     } else if (event is TurnStartedEvent) {
       _currentTurnUsage = null;
+      _activeTurnStartSeq = event.seq;
+      _activeTurnNumber = event.turn;
       if (!(ref.mounted && ref.read(chatTelemetryProvider).active)) {
         _telemetry()?.onTurnStarted();
       }
@@ -1144,8 +1327,13 @@ class ChatController extends Notifier<ChatViewState> {
         _currentTurnUsage = event.usage;
       }
     } else if (event is TurnEndedEvent) {
-      final turnUsage = _extractTurnUsage(transcript, event.turn) ?? _currentTurnUsage;
+      final turnStartSeq = _activeTurnNumber == event.turn ? _activeTurnStartSeq : null;
+      final turnUsage =
+          _extractTurnUsage(transcript, event.turn, turnStartSeq: turnStartSeq) ??
+          _currentTurnUsage;
       _currentTurnUsage = null;
+      _activeTurnStartSeq = null;
+      _activeTurnNumber = null;
       _telemetry()?.onTurnEnded(usage: turnUsage);
     }
 
@@ -1154,6 +1342,8 @@ class ChatController extends Notifier<ChatViewState> {
       _flushTimer = null;
       final turnUsage = _currentTurnUsage;
       _currentTurnUsage = null;
+      _activeTurnStartSeq = null;
+      _activeTurnNumber = null;
       _telemetry()?.onTurnEnded(usage: turnUsage);
       _publishTranscript(transcript, sessionId, error: event.message);
       return;
@@ -1205,6 +1395,8 @@ class ChatController extends Notifier<ChatViewState> {
       if (wasRunning && !nowRunning && event is! TurnEndedEvent) {
         final turnUsage = _currentTurnUsage;
         _currentTurnUsage = null;
+        _activeTurnStartSeq = null;
+        _activeTurnNumber = null;
         _telemetry()?.onTurnEnded(usage: turnUsage);
       }
       if (transcript.items.isNotEmpty) {
@@ -1226,18 +1418,25 @@ class ChatController extends Notifier<ChatViewState> {
       _syncRunningActivity(running, isLocalHost: _isLocalHost);
     }
 
-    final items = List<ChatItem>.unmodifiable(transcript.items);
-    final settledItems = _computeStableSettledItems(state.settledItems, items);
+    final durable = transcript.durableItems;
+    final liveDrafts = transcript.liveDraftItems;
+    // O(1) zero-copy views: `transcript.items` is either `durable` or an
+    // immutable `_ConcatListView(durable, liveDrafts)`, and `durable` keeps
+    // identical object identity across streaming text AND tool-call ticks.
+    final items = transcript.items;
+    final settledItems = identical(state.settledItems, durable)
+        ? state.settledItems
+        : durable;
 
-    // Hot path for live streaming text/thinking deltas: reuse unchanged
-    // secondary slices AND settledItems by identical reference so Riverpod
-    // `.select(...)` subscribers (settled message list, AppBar, Tasks strip,
-    // approvals, questions, usage) skip rebuilds completely.
+    // Hot path for live streaming text/thinking/tool-call deltas: reuse
+    // unchanged secondary slices AND settledItems by identical reference in O(1)
+    // so Riverpod `.select(...)` subscribers skip rebuilds completely.
     if (deltaOnly && modelSelection == null && error == null && !clearError && !state.isCachedPreview) {
       state = state.copyWith(
         sessionId: sessionId,
         items: items,
         settledItems: settledItems,
+        liveDraftItems: liveDrafts,
         running: running,
       );
       return;
@@ -1259,6 +1458,7 @@ class ChatController extends Notifier<ChatViewState> {
       sessionId: sessionId,
       items: items,
       settledItems: settledItems,
+      liveDraftItems: liveDrafts,
       running: running,
       title: transcript.title,
       clearTitle: transcript.title == null,
@@ -1332,32 +1532,6 @@ class ChatController extends Notifier<ChatViewState> {
         : List<PendingUserMessage>.unmodifiable(remaining);
   }
 
-  static List<ChatItem> _computeStableSettledItems(
-    List<ChatItem> currentSettled,
-    List<ChatItem> incomingItems,
-  ) {
-    final hasLiveTail =
-        incomingItems.isNotEmpty &&
-        incomingItems.last is AssistantChatItem &&
-        (incomingItems.last as AssistantChatItem).streaming;
-    final settledCount = hasLiveTail ? incomingItems.length - 1 : incomingItems.length;
-
-    if (currentSettled.length == settledCount) {
-      var identicalPrefix = true;
-      for (var i = 0; i < settledCount; i++) {
-        if (!identical(currentSettled[i], incomingItems[i])) {
-          identicalPrefix = false;
-          break;
-        }
-      }
-      if (identicalPrefix) return currentSettled;
-    }
-
-    if (!hasLiveTail) return incomingItems;
-    if (settledCount == 0) return const <ChatItem>[];
-    return List<ChatItem>.unmodifiable(incomingItems.sublist(0, settledCount));
-  }
-
   static bool _sameTodoList(List<TodoItem> current, List<TodoItem>? incoming) {
     if (incoming == null || incoming.isEmpty) return current.isEmpty;
     if (identical(current, incoming)) return true;
@@ -1410,15 +1584,42 @@ class ChatController extends Notifier<ChatViewState> {
     return List<UserQuestionRequest>.unmodifiable(next);
   }
 
+  static int _estimatePayloadAttachmentBytes(_PendingPayload payload) {
+    var total = 0;
+    for (final img in payload.images) {
+      total += img.base64Data.length + img.mediaType.length + (img.name?.length ?? 0) + 64;
+    }
+    for (final file in payload.files) {
+      total += file.bytes.length + file.name.length + 64;
+    }
+    return total;
+  }
+
   void _rememberRecentAttachments(_PendingPayload payload) {
     if (payload.images.isEmpty && payload.files.isEmpty) return;
-    _recentSentAttachments.remove(payload.requestId);
+    final prev = _recentSentAttachments.remove(payload.requestId);
+    if (prev != null) {
+      _recentSentAttachmentsBytes =
+          (_recentSentAttachmentsBytes - prev.estimatedBytes).clamp(0, 1 << 62);
+    }
+    final estimatedBytes = _estimatePayloadAttachmentBytes(payload);
+    if (estimatedBytes > _kRecentAttachmentsMaxBytes) {
+      return;
+    }
     _recentSentAttachments[payload.requestId] = (
       images: List<PromptImage>.unmodifiable(payload.images),
       files: List<({String name, Uint8List bytes})>.unmodifiable(payload.files),
+      estimatedBytes: estimatedBytes,
     );
-    while (_recentSentAttachments.length > _kMaxRecentAttachments) {
-      _recentSentAttachments.remove(_recentSentAttachments.keys.first);
+    _recentSentAttachmentsBytes += estimatedBytes;
+    while (_recentSentAttachments.length > _kMaxRecentAttachments ||
+        _recentSentAttachmentsBytes > _kRecentAttachmentsMaxBytes) {
+      if (_recentSentAttachments.isEmpty) break;
+      final evicted = _recentSentAttachments.remove(_recentSentAttachments.keys.first);
+      if (evicted != null) {
+        _recentSentAttachmentsBytes =
+            (_recentSentAttachmentsBytes - evicted.estimatedBytes).clamp(0, 1 << 62);
+      }
     }
   }
 
@@ -1612,8 +1813,8 @@ class ChatController extends Notifier<ChatViewState> {
           Object? createFailure;
           try {
             final String createdSessionId;
+            String? effectiveCwd;
             try {
-              String? effectiveCwd;
               if (ref.read(connectionProvider).host.isLocal) {
                 try {
                   final localDir = ref.read(runtimeStatusProvider).workspaceDir;
@@ -1642,7 +1843,11 @@ class ChatController extends Notifier<ChatViewState> {
               // If an unrelated session switch occurred while creating the session,
               // abandon this optimistic send without disturbing the target session.
               if (createWatchGen != _watchGen || _boundSessionId != null) {
-                unawaited(ref.read(sessionsProvider.notifier).refresh());
+                _upsertCreatedSessionLocally(
+                  sessionId: created.sessionId,
+                  cwd: effectiveCwd,
+                  hostId: sendHostId,
+                );
                 _failPreservedPendingIfSameHost(
                   requestId: requestId,
                   sendHostId: sendHostId,
@@ -1665,7 +1870,11 @@ class ChatController extends Notifier<ChatViewState> {
               }
             }
             sid = createdSessionId;
-            unawaited(ref.read(sessionsProvider.notifier).refresh());
+            _upsertCreatedSessionLocally(
+              sessionId: createdSessionId,
+              cwd: effectiveCwd,
+              hostId: sendHostId,
+            );
             if (!ref.mounted) return;
             if (connGen != _connectionGen || _boundSessionId != sid) {
               _failPreservedPendingIfSameHost(
@@ -1932,23 +2141,23 @@ class ChatController extends Notifier<ChatViewState> {
       final client = ref.read(connectionProvider).client;
       final sid = state.sessionId;
       if (client != null && sid != null) {
-        final loaded = <PromptImage>[];
-        for (final image in lastUser.images) {
-          try {
-            final fetched = await client.attachment(sid, image);
-            if (!ref.mounted) return;
-            loaded.add(
-              PromptImage.fromBytes(
+        final connGen = _connectionGen;
+        final watchGen = _watchGen;
+        final fetchedImages = await Future.wait<PromptImage?>(<Future<PromptImage?>>[
+          for (final image in lastUser.images)
+            client.attachment(sid, image).then<PromptImage?>(
+              (fetched) => PromptImage.fromBytes(
                 fetched.bytes,
                 mediaType: fetched.attachment.mediaType,
                 name: fetched.attachment.name ?? image.name,
               ),
-            );
-          } on Object {
-            // Best-effort image recovery; continue with any recovered images.
-          }
-        }
-        preservedImages = loaded;
+              onError: (Object _) => null,
+            ),
+        ]);
+        if (!ref.mounted || connGen != _connectionGen || watchGen != _watchGen) return;
+        preservedImages = <PromptImage>[
+          for (final image in fetchedImages) ?image,
+        ];
       }
     }
 
@@ -2014,7 +2223,12 @@ class ChatController extends Notifier<ChatViewState> {
         );
         if (!ref.mounted || connGen != _connectionGen || watchGen != _watchGen) return false;
         ref.read(activeSessionIdProvider.notifier).select(outcome.sessionId, hostId: _boundHostId);
-        unawaited(ref.read(sessionsProvider.notifier).refresh());
+        _upsertForkedSessionLocally(
+          sessionId: outcome.sessionId,
+          sourceSessionId: sid,
+          title: outcome.title ?? sourceTitle,
+          hostId: _boundHostId,
+        );
         sendAfterFork = true;
       } else {
         // First prompt in the session with no preceding durable event: start fresh
@@ -2093,7 +2307,12 @@ class ChatController extends Notifier<ChatViewState> {
       );
       if (!ref.mounted || connGen != _connectionGen || watchGen != _watchGen) return null;
       ref.read(activeSessionIdProvider.notifier).select(outcome.sessionId, hostId: _boundHostId);
-      unawaited(ref.read(sessionsProvider.notifier).refresh());
+      _upsertForkedSessionLocally(
+        sessionId: outcome.sessionId,
+        sourceSessionId: sid,
+        title: outcome.title ?? sourceTitle,
+        hostId: _boundHostId,
+      );
       return outcome.sessionId;
     } on Object catch (error) {
       if (ref.mounted && connGen == _connectionGen && watchGen == _watchGen) {
@@ -2255,10 +2474,11 @@ class ChatController extends Notifier<ChatViewState> {
 
   SessionTranscriptStats computeStats() => computeSessionStats(state.items);
 
-  String exportJson() => formatTranscriptJson(
+  String exportJson({SessionTranscriptStats? stats}) => formatTranscriptJson(
     state.items,
     title: state.title,
     sessionId: state.sessionId,
+    stats: stats,
   );
 
   String exportCodeBlocks() => formatTranscriptCodeBlocks(state.items);
@@ -2312,13 +2532,15 @@ class ChatController extends Notifier<ChatViewState> {
         return;
       }
       transcript.prependHistory(page);
-      final items = List<ChatItem>.unmodifiable(transcript.items);
-      final settledItems = _computeStableSettledItems(const <ChatItem>[], items);
+      final items = transcript.items;
+      final settledItems = transcript.durableItems;
+      final liveDrafts = transcript.liveDraftItems;
       final todos = List<TodoItem>.unmodifiable(transcript.todos ?? const <TodoItem>[]);
       final lastUsage = _extractLastUsage(items);
       state = state.copyWith(
         items: items,
         settledItems: settledItems,
+        liveDraftItems: liveDrafts,
         todos: todos,
         lastUsage: lastUsage,
         clearLastUsage: lastUsage == null,
@@ -2347,6 +2569,69 @@ class ChatController extends Notifier<ChatViewState> {
     }
   }
 
+  void _upsertCreatedSessionLocally({
+    required String sessionId,
+    required String? cwd,
+    required String hostId,
+  }) {
+    try {
+      ref.read(sessionsProvider.notifier).upsertLocalSession(
+        SessionSummary(
+          sessionId: sessionId,
+          updatedAt: DateTime.now(),
+          running: false,
+          blank: true,
+          agentAvailable: true,
+          cwd: cwd,
+        ),
+        hostId: hostId,
+      );
+    } on Object {
+      // Ignore when sessionsProvider is unavailable in isolated unit tests.
+    }
+  }
+
+  void _upsertForkedSessionLocally({
+    required String sessionId,
+    required String sourceSessionId,
+    required String? title,
+    required String hostId,
+  }) {
+    try {
+      String? inheritedCwd;
+      if (ref.read(sessionsProvider.exists)) {
+        for (final existing in ref.read(sessionsProvider).sessions) {
+          if (existing.sessionId == sourceSessionId) {
+            inheritedCwd = existing.cwd;
+            break;
+          }
+        }
+      }
+      final trimmedTitle = title?.trim();
+      final projections = (trimmedTitle != null && trimmedTitle.isNotEmpty)
+          ? SessionProjections(0, <String, Object?>{'title': trimmedTitle})
+          : SessionProjections.empty;
+      ref.read(sessionsProvider.notifier).upsertLocalSession(
+        SessionSummary(
+          sessionId: sessionId,
+          updatedAt: DateTime.now(),
+          running: false,
+          blank: false,
+          agentAvailable: true,
+          cwd: inheritedCwd,
+          projections: projections,
+        ),
+        hostId: hostId,
+      );
+    } on Object {
+      try {
+        unawaited(ref.read(sessionsProvider.notifier).refresh());
+      } on Object {
+        // Ignore when sessionsProvider is unavailable in isolated unit tests.
+      }
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Persistent SWR Cold-Start Chat Preview (feather.cache.chat_preview.v1.<hostId>)
 
@@ -2363,28 +2648,26 @@ class ChatController extends Notifier<ChatViewState> {
       return;
     }
     final sid = state.sessionId!;
-    if (_pendingPreviewSessionId != null && _pendingPreviewSessionId != sid) {
+    if (_pendingPreviewSave != null && _pendingPreviewSave!.sessionId != sid) {
       unawaited(_flushPreviewSaveNow());
     }
     final startIndex = state.items.length > _kMaxPreviewItems
         ? state.items.length - _kMaxPreviewItems
         : 0;
-    final slice = state.items.sublist(startIndex);
-    final payload = <String, Object?>{
-      'v': 1,
-      'sessionId': sid,
-      if (state.title != null && state.title!.isNotEmpty) 'title': state.title,
-      if (state.currentProvider != null) 'provider': state.currentProvider,
-      if (state.currentModel != null) 'model': state.currentModel,
-      if (state.currentReasoningEffort != null) 'reasoningEffort': state.currentReasoningEffort,
-      'items': [for (final item in slice) _encodePreviewItem(item)],
-    };
+    final slice = List<ChatItem>.of(state.items.sublist(startIndex), growable: false);
     final snippet = _extractSnippetFromChatItems(slice);
-    _pendingPreviewKey = '$_kChatPreviewKeyPrefix$_boundHostId';
-    _pendingPreviewJson = jsonEncode(payload);
-    _pendingPreviewHostId = _boundHostId;
-    _pendingPreviewSessionId = sid;
-    _pendingPreviewSnippet = snippet;
+    // Defer heavy item encoding + jsonEncode until the 500ms debounce timer fires.
+    _pendingPreviewSave = _PendingPreviewSave(
+      key: '$_kChatPreviewKeyPrefix$_boundHostId',
+      hostId: _boundHostId,
+      sessionId: sid,
+      items: slice,
+      snippet: snippet,
+      title: state.title,
+      provider: state.currentProvider,
+      model: state.currentModel,
+      reasoningEffort: state.currentReasoningEffort,
+    );
     if (snippet.isNotEmpty) {
       try {
         ref.read(sessionsProvider.notifier).updatePreviewSnippet(sid, snippet);
@@ -2402,36 +2685,33 @@ class ChatController extends Notifier<ChatViewState> {
   void _cancelPendingPreviewSave() {
     _previewSaveTimer?.cancel();
     _previewSaveTimer = null;
-    _pendingPreviewKey = null;
-    _pendingPreviewJson = null;
-    _pendingPreviewHostId = null;
-    _pendingPreviewSessionId = null;
-    _pendingPreviewSnippet = null;
+    _pendingPreviewSave = null;
   }
 
   Future<void> _flushPreviewSaveNow() async {
     _previewSaveTimer?.cancel();
     _previewSaveTimer = null;
-    final key = _pendingPreviewKey;
-    final encoded = _pendingPreviewJson;
-    final hostId = _pendingPreviewHostId;
-    final sessionId = _pendingPreviewSessionId;
-    final snippet = _pendingPreviewSnippet;
-    _pendingPreviewKey = null;
-    _pendingPreviewJson = null;
-    _pendingPreviewHostId = null;
-    _pendingPreviewSessionId = null;
-    _pendingPreviewSnippet = null;
-    if (key == null || encoded == null) return;
+    final pending = _pendingPreviewSave;
+    _pendingPreviewSave = null;
+    if (pending == null) return;
     final prefs = _prefs;
     if (prefs == null) return;
+    final payload = <String, Object?>{
+      'v': 1,
+      'sessionId': pending.sessionId,
+      if (pending.title != null && pending.title!.isNotEmpty) 'title': pending.title,
+      if (pending.provider != null) 'provider': pending.provider,
+      if (pending.model != null) 'model': pending.model,
+      if (pending.reasoningEffort != null) 'reasoningEffort': pending.reasoningEffort,
+      'items': [for (final item in pending.items) _encodePreviewItem(item)],
+    };
     try {
-      await prefs.setString(key, encoded);
+      await prefs.setString(pending.key, jsonEncode(payload));
     } on Object {
       // Best-effort preview persistence.
     }
-    if (hostId != null && sessionId != null && snippet != null && snippet.isNotEmpty) {
-      await _writeCachedPreviewSnippet(prefs, hostId, sessionId, snippet);
+    if (pending.snippet.isNotEmpty) {
+      await _writeCachedPreviewSnippet(prefs, pending.hostId, pending.sessionId, pending.snippet);
     }
   }
 
@@ -2631,10 +2911,46 @@ class ChatController extends Notifier<ChatViewState> {
     }
   }
 
-  static TokenUsage? _extractTurnUsage(ChatTranscript transcript, int turn) {
+  static TokenUsage? _extractTurnUsage(
+    ChatTranscript transcript,
+    int turn, {
+    int? turnStartSeq,
+  }) {
     var input = 0;
     var output = 0;
     var found = false;
+
+    void scanFrom(int startSeq) {
+      for (final event in transcript.eventsFrom(startSeq)) {
+        if (event is AssistantMessageEvent && event.turn == turn && event.usage != null) {
+          input += event.usage!.inputTokens;
+          output += event.usage!.outputTokens;
+          found = true;
+        } else if (event is TurnEndedEvent && event.turn == turn) {
+          break;
+        }
+      }
+    }
+
+    // Fast path 1: O(log E + |turn|) using the tracked TurnStartedEvent seq.
+    if (turnStartSeq != null) {
+      scanFrom(turnStartSeq);
+      return found ? TokenUsage(inputTokens: input, outputTokens: output) : null;
+    }
+
+    // Fast path 2: scan backwards from the end of incremental TurnTraces to
+    // locate the turn boundary without walking from seq 0.
+    final turns = transcript.turns;
+    for (var i = turns.length - 1; i >= 0; i--) {
+      final trace = turns[i];
+      if (trace.turn == turn) {
+        scanFrom(trace.startSeq);
+        return found ? TokenUsage(inputTokens: input, outputTokens: output) : null;
+      }
+      if (trace.turn < turn) break;
+    }
+
+    // Rare fallback when no TurnStartedEvent exists in the loaded event window.
     for (final event in transcript.events) {
       if (event is AssistantMessageEvent && event.turn == turn && event.usage != null) {
         input += event.usage!.inputTokens;

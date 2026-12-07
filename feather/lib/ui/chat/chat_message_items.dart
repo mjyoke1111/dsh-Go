@@ -61,22 +61,27 @@ class ChatItemView extends StatelessWidget {
       final NoticeChatItem n => NoticeLine(item: n),
     };
 
-    if (!isSearchMatch && !isActiveSearchMatch) {
-      return child;
-    }
-
+    final highlighted = isSearchMatch || isActiveSearchMatch;
     final c = context.featherColors;
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(
-        color: isActiveSearchMatch ? c.accentSoft.withValues(alpha: 0.4) : Colors.transparent,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-          color: isActiveSearchMatch ? c.accent : c.accent.withValues(alpha: 0.45),
-          width: isActiveSearchMatch ? 1.5 : 1,
-        ),
+    // Keep wrapper depth & widget types invariant so search highlight changes
+    // never unmount or remount child stateful subtrees.
+    return Padding(
+      padding: highlighted
+          ? const EdgeInsets.symmetric(horizontal: 6, vertical: 2)
+          : EdgeInsets.zero,
+      child: DecoratedBox(
+        decoration: highlighted
+            ? BoxDecoration(
+                color: isActiveSearchMatch ? c.accentSoft.withValues(alpha: 0.4) : Colors.transparent,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: isActiveSearchMatch ? c.accent : c.accent.withValues(alpha: 0.45),
+                  width: isActiveSearchMatch ? 1.5 : 1,
+                ),
+              )
+            : const BoxDecoration(),
+        child: child,
       ),
-      child: child,
     );
   }
 }

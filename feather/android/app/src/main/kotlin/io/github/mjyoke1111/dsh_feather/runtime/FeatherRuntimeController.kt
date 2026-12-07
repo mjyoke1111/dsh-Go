@@ -15,7 +15,9 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 /**
@@ -111,6 +113,12 @@ class FeatherRuntimeController internal constructor(
         val launchMethod: FeatherLaunch.LaunchMethod?
         val startupError: String?
         fun start(callerEnv: Map<String, String>, directFailed: Boolean, tawcFailed: Boolean)
+        fun start(
+            callerEnv: Map<String, String>,
+            directFailed: Boolean,
+            tawcFailed: Boolean,
+            preferredMethod: FeatherLaunch.LaunchMethod?,
+        ) = start(callerEnv, directFailed, tawcFailed)
         fun stop(expected: Boolean)
         fun awaitExit(timeoutMs: Long): Boolean
     }
@@ -192,6 +200,18 @@ class FeatherRuntimeController internal constructor(
         override fun start(callerEnv: Map<String, String>, directFailed: Boolean, tawcFailed: Boolean) =
             delegate.start(callerEnv = callerEnv, directFailed = directFailed, tawcFailed = tawcFailed)
 
+        override fun start(
+            callerEnv: Map<String, String>,
+            directFailed: Boolean,
+            tawcFailed: Boolean,
+            preferredMethod: FeatherLaunch.LaunchMethod?,
+        ) = delegate.start(
+            callerEnv = callerEnv,
+            directFailed = directFailed,
+            tawcFailed = tawcFailed,
+            preferredMethod = preferredMethod,
+        )
+
         override fun stop(expected: Boolean) = delegate.stop(expected = expected)
 
         override fun awaitExit(timeoutMs: Long): Boolean = delegate.awaitExit(timeoutMs)
@@ -247,6 +267,7 @@ class FeatherRuntimeController internal constructor(
 
     private var activeProcess: ManagedProcess? = null
     private var operationGen: Int = 0
+    private val initialStateLoaded = CountDownLatch(1)
 
     init {
         // Defer disk reads and manifest.json parsing off the UI thread in production.
@@ -263,22 +284,31 @@ class FeatherRuntimeController internal constructor(
         diagnosticsWorker.shutdownNow()
     }
 
+    private fun awaitInitialStateBriefly() {
+        if (initialStateLoaded.count > 0L) {
+            runCatching { initialStateLoaded.await(INITIAL_STATE_WAIT_MS, TimeUnit.MILLISECONDS) }
+        }
+    }
+
     private fun loadInitialInstalledState() {
-        val version = FeatherRuntimeDownloader.installedVersionInDir(runtimeDir)
-        val manifest = if (version != null) FeatherRuntimeDownloader.loadInstalledManifestInDir(runtimeDir) else null
-        val changed = synchronized(stateLock) {
-            if (operationGen != 0 || phase != RuntimePhase.NOT_INSTALLED) {
-                return@synchronized false
+        val changed = try {
+            val version = FeatherRuntimeDownloader.installedVersionInDir(runtimeDir)
+            val manifest = if (version != null) FeatherRuntimeDownloader.loadInstalledManifestInDir(runtimeDir) else null
+            synchronized(stateLock) {
+                if (operationGen != 0 || phase != RuntimePhase.NOT_INSTALLED) {
+                    false
+                } else if (version != null && manifest != null) {
+                    installedVersion = version
+                    cachedManifest = manifest
+                    dshVersion = manifest.dshVersion.ifEmpty { FeatherRuntimeDownloader.DSH_VERSION }
+                    phase = RuntimePhase.INSTALLED
+                    true
+                } else {
+                    false
+                }
             }
-            if (version != null && manifest != null) {
-                installedVersion = version
-                cachedManifest = manifest
-                dshVersion = manifest.dshVersion.ifEmpty { FeatherRuntimeDownloader.DSH_VERSION }
-                phase = RuntimePhase.INSTALLED
-                true
-            } else {
-                false
-            }
+        } finally {
+            initialStateLoaded.countDown()
         }
         if (changed) {
             broadcastStatus()
@@ -308,11 +338,17 @@ class FeatherRuntimeController internal constructor(
         else logRing.toList().takeLast(capped)
     }
 
-    fun status(): Map<String, Any?> = synchronized(stateLock) {
-        snapshotLocked()
+    fun status(): Map<String, Any?> {
+        awaitInitialStateBriefly()
+        return synchronized(stateLock) {
+            snapshotLocked()
+        }
     }
 
-    fun isInstalled(): Boolean = synchronized(stateLock) { isInstalledLocked() }
+    fun isInstalled(): Boolean {
+        awaitInitialStateBriefly()
+        return synchronized(stateLock) { isInstalledLocked() }
+    }
 
     /**
      * Computes runtime capabilities, launch method, rootfs disk footprint, and Node 24
@@ -351,12 +387,10 @@ class FeatherRuntimeController internal constructor(
             null
         }
 
-        val rootfsStats = if (rootfsExists) computeDirectoryStats(rootfs) else DirectoryStats.EMPTY
-        val compileCacheDir = resolveCompileCacheDir(rootfs)
-        val compileCacheStats = if (compileCacheDir != null) {
-            computeDirectoryStats(compileCacheDir)
+        val dirStats = if (rootfsExists) {
+            computeRootfsAndCompileCacheStats(rootfs)
         } else {
-            DirectoryStats.EMPTY
+            RootfsDirectoryStats.EMPTY
         }
         val extractStats = FeatherRuntimeDownloader.loadExtractStatsInDir(runtimeDir)
         val runtimeSchemaVersion = extractStats?.runtimeSchemaVersion
@@ -369,9 +403,9 @@ class FeatherRuntimeController internal constructor(
             "launchMethod" to detectedMethod,
             "runtimeVersion" to resolvedVersion,
             "v8HeapCapMb" to v8HeapCapMb,
-            "rootfsBytes" to rootfsStats.bytes,
-            "compileCacheBytes" to compileCacheStats.bytes,
-            "compileCacheFiles" to compileCacheStats.files,
+            "rootfsBytes" to dirStats.rootfs.bytes,
+            "compileCacheBytes" to dirStats.compileCache.bytes,
+            "compileCacheFiles" to dirStats.compileCache.files,
             "lastExtractMs" to (extractStats?.lastExtractMs ?: 0L),
             "lastExtractBytes" to (extractStats?.lastExtractBytes ?: 0L),
             "lastExtractEntries" to (extractStats?.lastExtractEntries ?: 0L),
@@ -425,6 +459,7 @@ class FeatherRuntimeController internal constructor(
      * then immediately boots `dsh web`.
      */
     fun installAndStart(callerEnv: Map<String, String> = emptyMap()) {
+        awaitInitialStateBriefly()
         val gen: Int
         val alreadyInstalled: Boolean
         synchronized(stateLock) {
@@ -603,6 +638,7 @@ class FeatherRuntimeController internal constructor(
 
     /** Starts the already-installed local DSH runtime. Returns false if not installed. */
     fun start(callerEnv: Map<String, String> = emptyMap()): Boolean {
+        awaitInitialStateBriefly()
         val gen: Int
         synchronized(stateLock) {
             if (phase == RuntimePhase.RUNNING ||
@@ -909,6 +945,7 @@ class FeatherRuntimeController internal constructor(
                     callerEnv = callerEnv,
                     directFailed = currentDirectFailed,
                     tawcFailed = currentTawcFailed,
+                    preferredMethod = plannedMethod,
                 )
                 synchronized(stateLock) {
                     if (activeProcess === proc && expectedGen == operationGen) {
@@ -995,6 +1032,9 @@ class FeatherRuntimeController internal constructor(
     }
 
     private fun isInstalledLocked(): Boolean {
+        if (installedVersion != null && cachedManifest != null) {
+            return true
+        }
         val ver = FeatherRuntimeDownloader.installedVersionInDir(runtimeDir)
         if (ver == null) {
             installedVersion = null
@@ -1002,12 +1042,7 @@ class FeatherRuntimeController internal constructor(
             dshVersion = null
             return false
         }
-        val versionChanged = installedVersion != ver
-        val manifest = if (versionChanged || cachedManifest == null || cachedManifest?.runtimeVersion != ver) {
-            FeatherRuntimeDownloader.loadInstalledManifestInDir(runtimeDir)
-        } else {
-            cachedManifest
-        }
+        val manifest = FeatherRuntimeDownloader.loadInstalledManifestInDir(runtimeDir)
         if (manifest == null) {
             installedVersion = null
             cachedManifest = null
@@ -1055,7 +1090,7 @@ class FeatherRuntimeController internal constructor(
     }
 
     private fun broadcastStatus() {
-        val snapshot = status()
+        val snapshot = synchronized(stateLock) { snapshotLocked() }
         postMain {
             val targets = synchronized(listenersLock) { listeners.toList() }
             for (target in targets) {
@@ -1081,6 +1116,7 @@ class FeatherRuntimeController internal constructor(
         internal const val KEY_TAWC_FAILED_VERSION = "tawc_failed_version"
         private const val NOTIF_PROGRESS_STEP_PCT = 5
         private const val NOTIF_PROGRESS_INTERVAL_MS = 2_000L
+        private const val INITIAL_STATE_WAIT_MS = 50L
         private val COMPILE_CACHE_SEGMENTS = listOf("root", ".cache", "node-compile-cache")
 
         private fun readDeviceMemoryInfo(app: Context): Pair<Long?, Boolean> = runCatching {
@@ -1105,6 +1141,82 @@ class FeatherRuntimeController internal constructor(
             companion object {
                 val EMPTY = DirectoryStats(0L, 0)
             }
+        }
+
+        internal data class RootfsDirectoryStats(
+            val rootfs: DirectoryStats,
+            val compileCache: DirectoryStats,
+        ) {
+            companion object {
+                val EMPTY = RootfsDirectoryStats(DirectoryStats.EMPTY, DirectoryStats.EMPTY)
+            }
+        }
+
+        /**
+         * Single-pass `walkFileTree` over [rootfs] (never following symlinks) that computes
+         * both total rootfs bytes and `root/.cache/node-compile-cache` bytes/file count at once.
+         */
+        internal fun computeRootfsAndCompileCacheStats(rootfs: File): RootfsDirectoryStats {
+            val rootPath = rootfs.toPath()
+            if (Files.isSymbolicLink(rootPath) || !Files.isDirectory(rootPath, LinkOption.NOFOLLOW_LINKS)) {
+                return RootfsDirectoryStats.EMPTY
+            }
+            val cachePath = resolveCompileCacheDir(rootfs)?.toPath()
+            var rootfsBytes = 0L
+            var rootfsFiles = 0
+            var cacheBytes = 0L
+            var cacheFiles = 0
+            var cacheDepth = 0
+            runCatching {
+                Files.walkFileTree(
+                    rootPath,
+                    object : SimpleFileVisitor<Path>() {
+                        override fun preVisitDirectory(
+                            d: Path,
+                            attrs: BasicFileAttributes,
+                        ): FileVisitResult {
+                            if (attrs.isSymbolicLink) return FileVisitResult.SKIP_SUBTREE
+                            if (cachePath != null && (cacheDepth > 0 || d == cachePath)) {
+                                cacheDepth++
+                            }
+                            return FileVisitResult.CONTINUE
+                        }
+
+                        override fun postVisitDirectory(
+                            d: Path,
+                            exc: IOException?,
+                        ): FileVisitResult {
+                            if (cacheDepth > 0) {
+                                cacheDepth--
+                            }
+                            return FileVisitResult.CONTINUE
+                        }
+
+                        override fun visitFile(
+                            file: Path,
+                            attrs: BasicFileAttributes,
+                        ): FileVisitResult {
+                            if (attrs.isRegularFile) {
+                                val sz = attrs.size().coerceAtLeast(0L)
+                                rootfsBytes += sz
+                                rootfsFiles++
+                                if (cacheDepth > 0) {
+                                    cacheBytes += sz
+                                    cacheFiles++
+                                }
+                            }
+                            return FileVisitResult.CONTINUE
+                        }
+
+                        override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult =
+                            FileVisitResult.CONTINUE
+                    },
+                )
+            }
+            return RootfsDirectoryStats(
+                rootfs = DirectoryStats(bytes = rootfsBytes, files = rootfsFiles),
+                compileCache = DirectoryStats(bytes = cacheBytes, files = cacheFiles),
+            )
         }
 
         /**

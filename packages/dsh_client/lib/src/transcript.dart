@@ -212,6 +212,7 @@ class ChatTranscript {
   final Map<String, UserQuestionRequest> _questions = {};
   Map<String, List<Message>> _inbox = const {'next-turn': [], 'next-step': []};
   List<ChatItem>? _durable;
+  List<ChatItem>? _liveDraftItems;
   // The live projection also stays stable until its durable base or drafts change.
   List<ChatItem>? _items;
   _DurableFold? _durableFold;
@@ -393,6 +394,7 @@ class ChatTranscript {
     // keeps the built items, and the list: nothing shown changed.
     if (appended == null || _DurableFold.folds(appended, showSyntheticUserMessages)) {
       _durable = null;
+      _liveDraftItems = null;
       _items = null;
     }
     if (_traces case final traces?) _previousTraces = traces;
@@ -418,10 +420,22 @@ class ChatTranscript {
     }
   }
 
-  List<ChatItem> get items {
-    final durable = _durable ??= _build();
-    if (_drafts.isEmpty) return durable;
-    if (_items case final cached?) return cached;
+  List<ChatItem> _ensureDurable() => _durable ??= _build();
+
+  /// Cached unmodifiable snapshot of settled durable chat items.
+  ///
+  /// Object identity (`identical`) stays unchanged across streaming draft ticks
+  /// and non-visual events until a durable event or pending approval mutates
+  /// the folded durable transcript.
+  List<ChatItem> get durableItems => _ensureDurable();
+
+  /// Cached unmodifiable snapshot of currently active streaming draft items
+  /// (`const <ChatItem>[]` when idle).
+  List<ChatItem> get liveDraftItems {
+    if (_drafts.isEmpty) return const <ChatItem>[];
+    if (_liveDraftItems case final cached?) return cached;
+    // Ensure _durableFold is up to date before checking committed messageKeys.
+    _ensureDurable();
     // A draft shares its step's row key with the message it commits to; keys stay unique when a step
     // is already committed or has more than one live attempt (the latest keeps the key).
     final durableKeys = _durableFold!.messageKeys;
@@ -440,6 +454,15 @@ class ChatTranscript {
         for (final draft in _drafts.values) ...draft.items(useRowKey: identical(latest[draft.rowKey], draft)),
       ];
     }
+    if (draftItems.isEmpty) return _liveDraftItems = const <ChatItem>[];
+    return _liveDraftItems = List<ChatItem>.unmodifiable(draftItems);
+  }
+
+  List<ChatItem> get items {
+    final durable = durableItems;
+    if (_drafts.isEmpty) return durable;
+    if (_items case final cached?) return cached;
+    final draftItems = liveDraftItems;
     if (draftItems.isEmpty) return _items = durable;
     return _items = _ConcatListView(durable, draftItems);
   }
@@ -494,6 +517,7 @@ class ChatTranscript {
             _runningOverride = false;
           case AssistantMessageEvent(:final turn, :final step) || AssistantAttemptEvent(:final turn, :final step):
             _drafts.removeWhere((_, d) => d.turn == turn && d.step == step && d.startedAfterSeq < event.seq);
+            _liveDraftItems = null;
             _items = null;
           default:
             break;
@@ -502,6 +526,7 @@ class ChatTranscript {
         return true;
       case AssistantStreamStarted():
         _drafts[event.attemptId] = _Draft(event.attemptId, event.turn, event.step, event.startedAfterSeq);
+        _liveDraftItems = null;
         _items = null;
         return true;
       case AssistantChunkEvent():
@@ -509,6 +534,7 @@ class ChatTranscript {
         if (draft == null || event.index < draft.nextIndex) return false;
         draft.apply(event.chunk);
         draft.nextIndex = event.index + 1;
+        _liveDraftItems = null;
         _items = null;
         return true;
       case AssistantStreamEnded():
@@ -520,6 +546,7 @@ class ChatTranscript {
         } else {
           draft.streaming = false;
         }
+        _liveDraftItems = null;
         _items = null;
         return true;
       case ApprovalRequestedEvent(:final request):
@@ -629,6 +656,8 @@ class _DurableFold {
   final unresolved = <_ToolBuilder>{};
   final Set<_ToolBuilder> _dirtyTools = {};
   Map<_ToolBuilder, ApprovalRequest> _previousPendingOwners = const {};
+  bool _dirty = true;
+  List<ChatItem>? _cachedSnapshot;
 
   /// Whether [apply] can change what [build] gives for [event].
   static bool folds(SessionLogEvent event, bool showSyntheticUserMessages) => switch (event) {
@@ -655,6 +684,7 @@ class _DurableFold {
     _built.add(_toolSlotPlaceholder);
     unresolved.add(builder);
     _dirtyTools.add(builder);
+    _dirty = true;
     return builder;
   }
 
@@ -678,6 +708,7 @@ class _DurableFold {
             sourceKind: message.source.kind,
           ),
         );
+        _dirty = true;
       case AssistantMessageEvent(:final message):
         final text = message.text;
         final reasoning = message.reasoning;
@@ -700,6 +731,7 @@ class _DurableFold {
               model: message.source.model,
             ),
           );
+          _dirty = true;
         }
         for (final call in message.toolCalls) {
           tool(call.id, call.name, call.arguments, event.seq, start: true);
@@ -750,7 +782,10 @@ class _DurableFold {
         }
         unresolved.clear();
         final notice = ChatTranscript._turnNotice(event.seq, reason);
-        if (notice != null) _built.add(notice);
+        if (notice != null) {
+          _built.add(notice);
+          _dirty = true;
+        }
       case LlmRetryEvent():
         _built.add(
           NoticeChatItem(
@@ -762,6 +797,7 @@ class _DurableFold {
             failure: event.failure,
           ),
         );
+        _dirty = true;
       default:
         break;
     }
@@ -793,13 +829,19 @@ class _DurableFold {
     }
     if (_dirtyTools.isNotEmpty) {
       for (final builder in _dirtyTools) {
-        _built[builder.index] = builder.build(pendingByOwner[builder]);
+        final built = builder.build(pendingByOwner[builder]);
+        if (!identical(_built[builder.index], built)) {
+          _built[builder.index] = built;
+          _dirty = true;
+        }
       }
       _dirtyTools.clear();
     }
-    // Growable copy keeps published snapshots isolated from _built while
-    // remaining compatible with callers/tests that mutate the returned list.
-    return List<ChatItem>.of(_built);
+    if (_dirty || _cachedSnapshot == null) {
+      _cachedSnapshot = _built.isEmpty ? const <ChatItem>[] : List<ChatItem>.unmodifiable(_built);
+      _dirty = false;
+    }
+    return _cachedSnapshot!;
   }
 }
 
