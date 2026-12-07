@@ -20,6 +20,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPOutputStream
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -1027,6 +1028,386 @@ class FeatherRuntimeDownloaderTest {
         assertNull(FeatherRuntimeController.resolveCompileCacheDir(rootfs))
         assertEquals(0L, FeatherRuntimeController.clearCompileCacheInRootfs(rootfs))
         assertEquals(4096L, secretFile.length())
+    }
+
+    @Test
+    fun schema2FreshInstallAndDeltaEngineOnlyUpgradeSkipBaseDownloadCompletely() {
+        val runtimeDir = File(tempDir, "schema2-rt")
+        val baseTarGz = buildTarGz(
+            listOf(
+                "etc/os-release" to "Ubuntu 24.04.5 LTS\n".toByteArray(),
+                "opt/node/bin/node" to "#!/bin/sh\necho v24.22.1\n".toByteArray(),
+                "root/default.txt" to "base-home\n".toByteArray(),
+                "data/ws/welcome.txt" to "base-ws\n".toByteArray(),
+            ),
+        )
+        val engineV1TarGz = buildTarGz(
+            listOf(
+                "opt/dsh/cli.js" to "console.log('engine-v1');\n".toByteArray(),
+                "opt/dsh-go/direct/preload.mjs" to "// preload-v1\n".toByteArray(),
+                "usr/local/bin/dsh" to "#!/bin/sh\necho dsh-v1\n".toByteArray(),
+            ),
+        )
+        val engineV2TarGz = buildTarGz(
+            listOf(
+                "opt/dsh/cli.js" to "console.log('engine-v2');\n".toByteArray(),
+                "opt/dsh-go/direct/preload.mjs" to "// preload-v2\n".toByteArray(),
+                "usr/local/bin/dsh" to "#!/bin/sh\necho dsh-v2\n".toByteArray(),
+            ),
+        )
+        val baseSha = sha256(baseTarGz)
+        val engineV1Sha = sha256(engineV1TarGz)
+        val engineV2Sha = sha256(engineV2TarGz)
+
+        val manifestV1Bytes = schema2ManifestBytes(
+            version = "r17-fresh",
+            baseAsset = "base-arm64-v8a.tar.gz",
+            baseBytes = baseTarGz.size.toLong(),
+            baseSha = baseSha,
+            engineAsset = "engine-arm64-v8a.tar.gz",
+            engineBytes = engineV1TarGz.size.toLong(),
+            engineSha = engineV1Sha,
+        )
+        val manifestV1Sha = sha256(manifestV1Bytes)
+
+        val manifestV2Bytes = schema2ManifestBytes(
+            version = "r18-delta",
+            baseAsset = "base-arm64-v8a.tar.gz",
+            baseBytes = baseTarGz.size.toLong(),
+            baseSha = baseSha,
+            engineAsset = "engine-arm64-v8a.tar.gz",
+            engineBytes = engineV2TarGz.size.toLong(),
+            engineSha = engineV2Sha,
+        )
+        val manifestV2Sha = sha256(manifestV2Bytes)
+
+        val baseDownloadCount = AtomicInteger(0)
+        val engineDownloadCount = AtomicInteger(0)
+        val activeEnginePayload = AtomicReference(engineV1TarGz)
+        val activeManifestPayload = AtomicReference(manifestV1Bytes)
+
+        withServer(
+            configure = { server ->
+                server.createContext("/manifest.json") { ex ->
+                    serveRangePayload(ex, activeManifestPayload.get())
+                }
+                server.createContext("/base-arm64-v8a.tar.gz") { ex ->
+                    baseDownloadCount.incrementAndGet()
+                    serveRangePayload(ex, baseTarGz)
+                }
+                server.createContext("/engine-arm64-v8a.tar.gz") { ex ->
+                    engineDownloadCount.incrementAndGet()
+                    serveRangePayload(ex, activeEnginePayload.get())
+                }
+            },
+        ) { baseUrl ->
+            // 1. Fresh Schema-2 install downloads base + engine and writes base SHA-256 & extract stats.
+            val freshDl = FeatherRuntimeDownloader(
+                manifestUrl = "$baseUrl/manifest.json",
+                manifestSha256 = manifestV1Sha,
+                rootfsUrl = "$baseUrl/base-arm64-v8a.tar.gz",
+                rootfsSha256 = baseSha,
+                rootfsSizeBytes = (baseTarGz.size + engineV1TarGz.size).toLong(),
+                baseSizeBytes = baseTarGz.size.toLong(),
+                engineUrl = "$baseUrl/engine-arm64-v8a.tar.gz",
+                engineSha256 = engineV1Sha,
+                engineSizeBytes = engineV1TarGz.size.toLong(),
+                segmentedThresholdBytes = Long.MAX_VALUE,
+            )
+            val dlProgress = mutableListOf<Pair<Long, Long>>()
+            val exProgress = mutableListOf<Pair<Long, Long>>()
+            val installedV1 = freshDl.installToDirectory(
+                baseDir = runtimeDir,
+                onDownloadProgress = { done, total -> dlProgress += done to total },
+                onExtractProgress = { done, total -> exProgress += done to total },
+                availableSpaceProvider = { Long.MAX_VALUE },
+            )
+
+            assertEquals(2, installedV1.schema)
+            assertTrue(installedV1.isLayered)
+            assertEquals(1, baseDownloadCount.get())
+            assertEquals(1, engineDownloadCount.get())
+            assertTrue(dlProgress.isNotEmpty())
+            assertTrue(exProgress.isNotEmpty())
+
+            val rootfs = FeatherRuntimeDownloader.rootfsDirInDir(runtimeDir)
+            assertEquals("Ubuntu 24.04.5 LTS\n", File(rootfs, "etc/os-release").readText())
+            assertEquals("console.log('engine-v1');\n", File(rootfs, "opt/dsh/cli.js").readText())
+            assertEquals("// preload-v1\n", File(rootfs, "opt/dsh-go/direct/preload.mjs").readText())
+            assertEquals("#!/bin/sh\necho dsh-v1\n", File(rootfs, "usr/local/bin/dsh").readText())
+            assertEquals("r17-fresh", FeatherRuntimeDownloader.installedVersionInDir(runtimeDir))
+            assertEquals(baseSha, FeatherRuntimeDownloader.installedBaseSha256InDir(runtimeDir))
+            assertFalse("Temporary base archive must be deleted", File(runtimeDir, "base-arm64-v8a.tar.gz").exists())
+            assertFalse("Temporary engine archive must be deleted", File(runtimeDir, "engine-arm64-v8a.tar.gz").exists())
+
+            val statsV1 = FeatherRuntimeDownloader.loadExtractStatsInDir(runtimeDir)
+            assertNotNull(statsV1)
+            assertEquals(2, statsV1!!.runtimeSchemaVersion)
+            assertFalse(statsV1.baseLayerCached)
+            assertTrue(statsV1.lastExtractMs > 0L)
+            assertTrue(statsV1.lastExtractBytes > 0L)
+
+            // Add user files in /root and /data/ws that MUST survive delta engine upgrade.
+            File(rootfs, "root/user-notes.txt").writeText("keep-me-home")
+            File(rootfs, "data/ws/project.txt").writeText("keep-me-workspace")
+
+            // 2. Delta engine-only upgrade (r17 -> r18, same baseSha, new engineV2Sha): baseDownloadCount MUST be 0!
+            baseDownloadCount.set(0)
+            engineDownloadCount.set(0)
+            activeManifestPayload.set(manifestV2Bytes)
+            activeEnginePayload.set(engineV2TarGz)
+
+            val deltaDl = FeatherRuntimeDownloader(
+                manifestUrl = "$baseUrl/manifest.json",
+                manifestSha256 = manifestV2Sha,
+                rootfsUrl = "$baseUrl/base-arm64-v8a.tar.gz",
+                rootfsSha256 = baseSha,
+                rootfsSizeBytes = (baseTarGz.size + engineV2TarGz.size).toLong(),
+                baseSizeBytes = baseTarGz.size.toLong(),
+                engineUrl = "$baseUrl/engine-arm64-v8a.tar.gz",
+                engineSha256 = engineV2Sha,
+                engineSizeBytes = engineV2TarGz.size.toLong(),
+                segmentedThresholdBytes = Long.MAX_VALUE,
+            )
+            val installedV2 = deltaDl.installToDirectory(
+                baseDir = runtimeDir,
+                availableSpaceProvider = { Long.MAX_VALUE },
+            )
+
+            assertEquals("r18-delta", installedV2.runtimeVersion)
+            assertEquals("Delta upgrade must skip downloading base archive", 0, baseDownloadCount.get())
+            assertEquals("Delta upgrade must download only engine archive", 1, engineDownloadCount.get())
+            assertEquals("console.log('engine-v2');\n", File(rootfs, "opt/dsh/cli.js").readText())
+            assertEquals("// preload-v2\n", File(rootfs, "opt/dsh-go/direct/preload.mjs").readText())
+            assertEquals("#!/bin/sh\necho dsh-v2\n", File(rootfs, "usr/local/bin/dsh").readText())
+            assertEquals("Ubuntu 24.04.5 LTS\n", File(rootfs, "etc/os-release").readText())
+            assertEquals("keep-me-home", File(rootfs, "root/user-notes.txt").readText())
+            assertEquals("keep-me-workspace", File(rootfs, "data/ws/project.txt").readText())
+            assertEquals("r18-delta", FeatherRuntimeDownloader.installedVersionInDir(runtimeDir))
+            assertEquals(baseSha, FeatherRuntimeDownloader.installedBaseSha256InDir(runtimeDir))
+            assertFalse(File(rootfs, "opt/dsh.old").exists())
+            assertFalse(File(rootfs, "opt/dsh-go.old").exists())
+            assertFalse(File(rootfs, "usr/local/bin/dsh.old").exists())
+            assertFalse(File(runtimeDir, "engine.staging").exists())
+
+            val statsV2 = FeatherRuntimeDownloader.loadExtractStatsInDir(runtimeDir)
+            assertNotNull(statsV2)
+            assertEquals(2, statsV2!!.runtimeSchemaVersion)
+            assertTrue("Delta upgrade must record baseLayerCached=true", statsV2.baseLayerCached)
+        }
+    }
+
+    @Test
+    fun schema1BackwardsCompatibleInstallAndFusedNativeStatsPersistenceWorkCleanly() {
+        val runtimeDir = File(tempDir, "schema1-rt")
+        runtimeDir.mkdirs()
+        // Pre-seed stale Schema-2 base marker to verify Schema-1 install cleans it up.
+        FeatherRuntimeDownloader.baseSha256FileInDir(runtimeDir).writeText("${"a".repeat(64)}\n")
+
+        val rootfsTarGz = buildTarGz(
+            listOf(
+                "etc/hello.txt" to "schema1-ok\n".toByteArray(),
+                "opt/dsh/cli.js" to "console.log('s1');\n".toByteArray(),
+            ),
+        )
+        val rootfsSha = sha256(rootfsTarGz)
+        val manifestBytes = """
+            {
+              "schema": 1,
+              "runtimeVersion": "r16-compat",
+              "abi": "arm64-v8a",
+              "rootfs": "rootfs-arm64-v8a.tar.gz",
+              "rootfsFormat": "tar.gz",
+              "rootfsSha256": "$rootfsSha",
+              "rootfsBytes": ${rootfsTarGz.size},
+              "uncompressedBytes": 4096,
+              "dshVersion": "0.2.2-rc.1",
+              "nodeVersion": "24.22.1",
+              "launch": { "argv": [], "env": {} }
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val manifestSha = sha256(manifestBytes)
+
+        withServer(
+            configure = { server ->
+                server.createContext("/manifest.json") { ex -> serveRangePayload(ex, manifestBytes) }
+                server.createContext("/rootfs-arm64-v8a.tar.gz") { ex -> serveRangePayload(ex, rootfsTarGz) }
+            },
+        ) { baseUrl ->
+            val dl = FeatherRuntimeDownloader(
+                manifestUrl = "$baseUrl/manifest.json",
+                manifestSha256 = manifestSha,
+                rootfsUrl = "$baseUrl/rootfs-arm64-v8a.tar.gz",
+                rootfsSha256 = rootfsSha,
+                rootfsSizeBytes = rootfsTarGz.size.toLong(),
+                segmentedThresholdBytes = Long.MAX_VALUE,
+            )
+            val manifest = dl.installToDirectory(
+                baseDir = runtimeDir,
+                availableSpaceProvider = { Long.MAX_VALUE },
+            )
+            assertEquals(1, manifest.schema)
+            assertFalse(manifest.isLayered)
+            assertEquals("r16-compat", FeatherRuntimeDownloader.installedVersionInDir(runtimeDir))
+            assertNull("Schema-1 install must clear stale rootfs.base.sha256", FeatherRuntimeDownloader.installedBaseSha256InDir(runtimeDir))
+            assertEquals("schema1-ok\n", File(FeatherRuntimeDownloader.rootfsDirInDir(runtimeDir), "etc/hello.txt").readText())
+            val stats = FeatherRuntimeDownloader.loadExtractStatsInDir(runtimeDir)
+            assertNotNull(stats)
+            assertEquals(1, stats!!.runtimeSchemaVersion)
+            assertFalse(stats.baseLayerCached)
+        }
+
+        // Also verify Schema-2 .tar.zst forwards expectedSha256Hex to nativeExtractVerified and sums telemetry.
+        val zstDir = File(tempDir, "schema2-zst-telemetry")
+        val baseFakeZst = samplePayload(4096)
+        val engineFakeZst = samplePayload(2048)
+        val baseZstSha = sha256(baseFakeZst)
+        val engineZstSha = sha256(engineFakeZst)
+        val zstManifestBytes = schema2ManifestBytes(
+            version = "r17-zst-stats",
+            baseAsset = "base-arm64-v8a.tar.zst",
+            baseBytes = baseFakeZst.size.toLong(),
+            baseSha = baseZstSha,
+            engineAsset = "engine-arm64-v8a.tar.zst",
+            engineBytes = engineFakeZst.size.toLong(),
+            engineSha = engineZstSha,
+        )
+        val verifiedShas = mutableListOf<String?>()
+
+        withServer(
+            configure = { server ->
+                server.createContext("/manifest.json") { ex -> serveRangePayload(ex, zstManifestBytes) }
+                server.createContext("/base-arm64-v8a.tar.zst") { ex -> serveRangePayload(ex, baseFakeZst) }
+                server.createContext("/engine-arm64-v8a.tar.zst") { ex -> serveRangePayload(ex, engineFakeZst) }
+            },
+        ) { baseUrl ->
+            val dl = FeatherRuntimeDownloader(
+                manifestUrl = "$baseUrl/manifest.json",
+                manifestSha256 = sha256(zstManifestBytes),
+                rootfsUrl = "$baseUrl/base-arm64-v8a.tar.zst",
+                rootfsSha256 = baseZstSha,
+                rootfsSizeBytes = (baseFakeZst.size + engineFakeZst.size).toLong(),
+                baseSizeBytes = baseFakeZst.size.toLong(),
+                engineUrl = "$baseUrl/engine-arm64-v8a.tar.zst",
+                engineSha256 = engineZstSha,
+                engineSizeBytes = engineFakeZst.size.toLong(),
+                segmentedThresholdBytes = Long.MAX_VALUE,
+            )
+            dl.installToDirectory(
+                baseDir = zstDir,
+                nativeAvailable = { true },
+                nativeWorkers = { 4 },
+                nativeExtractVerified = { file, dest, expectedSha, _, _, onProgress ->
+                    verifiedShas += expectedSha
+                    onProgress(file.length(), file.length(), 100L)
+                    if (file.name.startsWith("base-")) {
+                        File(dest, "etc/base.ok").apply { parentFile?.mkdirs(); writeText("base") }
+                        FeatherRuntimeDownloader.ArchiveExtractMetrics(
+                            elapsedMs = 1200L,
+                            extractedBytes = 400_000_000L,
+                            entriesExtracted = 9_500L,
+                        )
+                    } else {
+                        File(dest, "opt/dsh/cli.js").apply { parentFile?.mkdirs(); writeText("engine") }
+                        FeatherRuntimeDownloader.ArchiveExtractMetrics(
+                            elapsedMs = 450L,
+                            extractedBytes = 150_000_000L,
+                            entriesExtracted = 3_200L,
+                        )
+                    }
+                },
+                availableSpaceProvider = { Long.MAX_VALUE },
+            )
+        }
+
+        assertEquals(listOf<String?>(baseZstSha, engineZstSha), verifiedShas)
+        val zstStats = FeatherRuntimeDownloader.loadExtractStatsInDir(zstDir)
+        assertNotNull(zstStats)
+        assertEquals(1650L, zstStats!!.lastExtractMs)
+        assertEquals(550_000_000L, zstStats.lastExtractBytes)
+        assertEquals(12_700L, zstStats.lastExtractEntries)
+        assertEquals(2, zstStats.runtimeSchemaVersion)
+        assertFalse(zstStats.baseLayerCached)
+    }
+
+    private fun schema2ManifestBytes(
+        version: String,
+        baseAsset: String,
+        baseBytes: Long,
+        baseSha: String,
+        engineAsset: String,
+        engineBytes: Long,
+        engineSha: String,
+    ): ByteArray {
+        val format = when {
+            baseAsset.endsWith(".tar.zst") -> "tar.zst"
+            baseAsset.endsWith(".tar.xz") -> "tar.xz"
+            else -> "tar.gz"
+        }
+        return """
+            {
+              "schema": 2,
+              "runtimeVersion": "$version",
+              "abi": "arm64-v8a",
+              "dshVersion": "0.2.2-rc.1",
+              "nodeVersion": "24.22.1",
+              "rootfsFormat": "$format",
+              "archives": [
+                {
+                  "role": "base",
+                  "asset": "$baseAsset",
+                  "bytes": $baseBytes,
+                  "sha256": "$baseSha",
+                  "uncompressedBytes": ${baseBytes * 2}
+                },
+                {
+                  "role": "engine",
+                  "asset": "$engineAsset",
+                  "bytes": $engineBytes,
+                  "sha256": "$engineSha",
+                  "uncompressedBytes": ${engineBytes * 2}
+                }
+              ],
+              "launch": { "argv": [], "env": {} }
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+    }
+
+    private fun buildTarGz(files: List<Pair<String, ByteArray>>): ByteArray {
+        val tarOut = ByteArrayOutputStream()
+        for ((name, content) in files) {
+            val header = ByteArray(512)
+            val nameBytes = name.toByteArray(Charsets.UTF_8)
+            System.arraycopy(nameBytes, 0, header, 0, nameBytes.size)
+            fun writeOctal(value: Long, offset: Int, width: Int) {
+                val formatted = java.lang.Long.toOctalString(value).padStart(width - 1, '0')
+                val bytes = formatted.toByteArray(Charsets.US_ASCII)
+                System.arraycopy(bytes, 0, header, offset, bytes.size)
+                header[offset + width - 1] = 0
+            }
+            writeOctal(0b110_100_100L, 100, 8) // 0644
+            writeOctal(0L, 108, 8)
+            writeOctal(0L, 116, 8)
+            writeOctal(content.size.toLong(), 124, 12)
+            writeOctal(0L, 136, 12)
+            for (i in 148 until 156) header[i] = ' '.code.toByte()
+            header[156] = '0'.code.toByte()
+            "ustar\u000000".toByteArray(Charsets.US_ASCII).copyInto(header, 257)
+            var sum = 0L
+            for (b in header) sum += (b.toInt() and 0xFF)
+            val cksum = java.lang.Long.toOctalString(sum).padStart(6, '0').toByteArray(Charsets.US_ASCII)
+            System.arraycopy(cksum, 0, header, 148, 6)
+            header[154] = 0
+            header[155] = ' '.code.toByte()
+            tarOut.write(header)
+            tarOut.write(content)
+            val pad = (512 - (content.size % 512)) % 512
+            if (pad > 0) tarOut.write(ByteArray(pad))
+        }
+        tarOut.write(ByteArray(1024))
+        val gzOut = ByteArrayOutputStream()
+        GZIPOutputStream(gzOut).use { it.write(tarOut.toByteArray()) }
+        return gzOut.toByteArray()
     }
 
     private fun singleFileTar(name: String, content: ByteArray): ByteArray {

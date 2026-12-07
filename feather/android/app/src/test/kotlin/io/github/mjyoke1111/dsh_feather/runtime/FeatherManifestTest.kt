@@ -3,6 +3,8 @@ package io.github.mjyoke1111.dsh_feather.runtime
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -96,17 +98,23 @@ class FeatherManifestTest {
         assertFalse(manifest.primaryArchive.isGzip)
         assertEquals(sha, manifest.rootfsSha256)
         assertEquals(172733699L, manifest.rootfsBytes)
+        assertEquals(172733699L, manifest.totalBytes)
         assertEquals(781667414L, manifest.uncompressedBytes)
+        assertFalse(manifest.isLayered)
+        assertNull(manifest.baseArchive)
+        assertNull(manifest.engineArchive)
+        assertNull(manifest.primaryArchive.role)
     }
 
     @Test
     fun parsesSchema2LayeredZstdManifest() {
-        val sha = "d".repeat(64)
+        val baseSha = "d".repeat(64)
+        val engineSha = "c".repeat(64)
         val tarSha = "e".repeat(64)
         val json = """
             {
               "schema": 2,
-              "runtimeVersion": "r16-layered-zstd",
+              "runtimeVersion": "r17-layered-zstd",
               "abi": "arm64-v8a",
               "dshVersion": "0.2.2-rc.1",
               "nodeVersion": "24.22.1",
@@ -116,7 +124,7 @@ class FeatherManifestTest {
                   "bytes": 110000000,
                   "tarBytes": 400000000,
                   "uncompressedBytes": 420000000,
-                  "sha256": "$sha",
+                  "sha256": "$baseSha",
                   "tarSha256": "$tarSha"
                 },
                 "engine": {
@@ -124,7 +132,7 @@ class FeatherManifestTest {
                   "bytes": 55000000,
                   "tarBytes": 180000000,
                   "uncompressedBytes": 190000000,
-                  "sha256": "$sha",
+                  "sha256": "$engineSha",
                   "tarSha256": "$tarSha"
                 }
               },
@@ -136,11 +144,121 @@ class FeatherManifestTest {
         assertEquals(2, manifest.schema)
         assertEquals(2, manifest.archives.size)
         assertTrue(manifest.isZstd)
+        assertTrue(manifest.isLayered)
         assertTrue(manifest.archives[0].isZstd)
         assertTrue(manifest.archives[1].isZstd)
+        assertEquals("base", manifest.archives[0].role)
+        assertEquals("engine", manifest.archives[1].role)
         assertEquals("base-arm64-v8a.tar.zst", manifest.archives[0].asset)
         assertEquals("engine-arm64-v8a.tar.zst", manifest.archives[1].asset)
+        assertNotNull(manifest.baseArchive)
+        assertNotNull(manifest.engineArchive)
+        assertEquals(baseSha, manifest.baseArchive!!.sha256)
+        assertEquals(engineSha, manifest.engineArchive!!.sha256)
         assertEquals(165000000L, manifest.rootfsBytes)
+        assertEquals(165000000L, manifest.totalBytes)
+        assertNull(manifest.rootfsSha256)
+    }
+
+    @Test
+    fun parsesSchema2ArchivesArrayManifest() {
+        val baseSha = "1".repeat(64)
+        val engineSha = "2".repeat(64)
+        val json = """
+            {
+              "schema": 2,
+              "runtimeVersion": "r17-dsh0.2.2-rc.1-node24.22.1-ubuntu24.04.5-111111111111",
+              "abi": "arm64-v8a",
+              "dshVersion": "0.2.2-rc.1",
+              "nodeVersion": "24.22.1",
+              "rootfsFormat": "tar.zst",
+              "archives": [
+                {
+                  "role": "base",
+                  "asset": "base-arm64-v8a.tar.zst",
+                  "bytes": 112000000,
+                  "sha256": "${baseSha.uppercase()}",
+                  "uncompressedBytes": 410000000
+                },
+                {
+                  "role": "engine",
+                  "asset": "engine-arm64-v8a.tar.zst",
+                  "bytes": 38000000,
+                  "sha256": "$engineSha",
+                  "uncompressedBytes": 165000000
+                }
+              ],
+              "launch": { "argv": ["/bin/sh"], "env": { "HOME": "/root" } }
+            }
+        """.trimIndent()
+
+        val manifest = FeatherManifest.parse(json)
+        assertEquals(2, manifest.schema)
+        assertTrue(manifest.isLayered)
+        assertTrue(manifest.isZstd)
+        assertEquals(2, manifest.archives.size)
+        assertEquals("base", manifest.baseArchive?.role)
+        assertEquals("base-arm64-v8a.tar.zst", manifest.baseArchive?.asset)
+        assertEquals(baseSha, manifest.baseArchive?.sha256)
+        assertEquals("engine", manifest.engineArchive?.role)
+        assertEquals("engine-arm64-v8a.tar.zst", manifest.engineArchive?.asset)
+        assertEquals(engineSha, manifest.engineArchive?.sha256)
+        assertEquals(150000000L, manifest.totalBytes)
+        assertEquals(150000000L, manifest.rootfsBytes)
+        assertEquals(575000000L, manifest.uncompressedBytes)
+        assertEquals(listOf("/bin/sh"), manifest.launchArgv)
+        assertEquals("/root", manifest.launchEnv["HOME"])
+    }
+
+    @Test
+    fun pinnedR17Schema2ConstantsAndManifestContractAreConsistent() {
+        assertEquals("runtime-arm64-v8a-r17", FeatherRuntimeDownloader.RELEASE_TAG)
+        assertEquals(
+            FeatherRuntimeDownloader.BASE_SIZE_BYTES + FeatherRuntimeDownloader.ENGINE_SIZE_BYTES,
+            FeatherRuntimeDownloader.ROOTFS_SIZE_BYTES,
+        )
+        assertTrue(FeatherRuntimeDownloader.ROOTFS_URL.endsWith("/base-arm64-v8a.tar.zst"))
+        assertTrue(FeatherRuntimeDownloader.ENGINE_URL.endsWith("/engine-arm64-v8a.tar.zst"))
+
+        val r17Json = """
+            {
+              "schema": 2,
+              "runtimeVersion": "${FeatherRuntimeDownloader.RUNTIME_VERSION}",
+              "abi": "arm64-v8a",
+              "dshVersion": "${FeatherRuntimeDownloader.DSH_VERSION}",
+              "nodeVersion": "${FeatherRuntimeDownloader.NODE_VERSION}",
+              "layers": {
+                "base": {
+                  "asset": "base-arm64-v8a.tar.zst",
+                  "bytes": ${FeatherRuntimeDownloader.BASE_SIZE_BYTES},
+                  "tarBytes": 411340800,
+                  "uncompressedBytes": 401723651,
+                  "sha256": "${FeatherRuntimeDownloader.ROOTFS_SHA256}",
+                  "tarSha256": "3473bd16a73ad0e202a68ac0c842049e898c1d24a9de54c77f768df7cba0f7ec"
+                },
+                "engine": {
+                  "asset": "engine-arm64-v8a.tar.zst",
+                  "bytes": ${FeatherRuntimeDownloader.ENGINE_SIZE_BYTES},
+                  "tarBytes": 377866240,
+                  "uncompressedBytes": 363953541,
+                  "sha256": "${FeatherRuntimeDownloader.ENGINE_SHA256}",
+                  "tarSha256": "471fe4e18c6a6f7cbb7089955d8b0f553057f147a46784d4c2cbe0606c04b9f5"
+                }
+              },
+              "launch": { "argv": [], "env": {} }
+            }
+        """.trimIndent()
+
+        val manifest = FeatherManifest.parse(r17Json)
+        assertEquals(2, manifest.schema)
+        assertTrue(manifest.isLayered)
+        assertTrue(manifest.isZstd)
+        assertEquals(FeatherRuntimeDownloader.RUNTIME_VERSION, manifest.runtimeVersion)
+        assertEquals(FeatherRuntimeDownloader.ROOTFS_SIZE_BYTES, manifest.totalBytes)
+        assertEquals(FeatherRuntimeDownloader.BASE_SIZE_BYTES, manifest.baseArchive?.bytes)
+        assertEquals(FeatherRuntimeDownloader.ROOTFS_SHA256, manifest.baseArchive?.sha256)
+        assertEquals(FeatherRuntimeDownloader.ENGINE_SIZE_BYTES, manifest.engineArchive?.bytes)
+        assertEquals(FeatherRuntimeDownloader.ENGINE_SHA256, manifest.engineArchive?.sha256)
     }
 
     @Test
@@ -269,6 +387,38 @@ class FeatherManifestTest {
         assertThrows(IllegalArgumentException::class.java) {
             FeatherManifest.parse(
                 """{"schema":1,"runtimeVersion":"r16","rootfs":"rootfs-arm64-v8a.tar.zst","launch":{"env":{"KEY":null}}}""",
+            )
+        }
+        // Schema 2 invalid archive/layer configurations must fail fast.
+        val validSha = "a".repeat(64)
+        assertThrows(IllegalArgumentException::class.java) {
+            FeatherManifest.parse(
+                """{"schema":2,"runtimeVersion":"r17","abi":"arm64-v8a","archives":[{"role":"base","asset":"base-arm64-v8a.tar.zst","bytes":100,"sha256":"$validSha","uncompressedBytes":200}]}""",
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            FeatherManifest.parse(
+                """{"schema":2,"runtimeVersion":"r17","abi":"arm64-v8a","archives":[{"role":"engine","asset":"engine-arm64-v8a.tar.zst","bytes":50,"sha256":"$validSha","uncompressedBytes":100},{"role":"base","asset":"base-arm64-v8a.tar.zst","bytes":100,"sha256":"$validSha","uncompressedBytes":200}]}""",
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            FeatherManifest.parse(
+                """{"schema":2,"runtimeVersion":"r17","abi":"arm64-v8a","archives":[{"role":"base","asset":"base-arm64-v8a.tar.zst","bytes":100,"sha256":"$validSha","uncompressedBytes":200},{"role":"base","asset":"engine-arm64-v8a.tar.zst","bytes":50,"sha256":"$validSha","uncompressedBytes":100}]}""",
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            FeatherManifest.parse(
+                """{"schema":2,"runtimeVersion":"r17","abi":"arm64-v8a","rootfsFormat":"tar.xz","archives":[{"role":"base","asset":"base-arm64-v8a.tar.zst","bytes":100,"sha256":"$validSha","uncompressedBytes":200},{"role":"engine","asset":"engine-arm64-v8a.tar.zst","bytes":50,"sha256":"$validSha","uncompressedBytes":100}]}""",
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            FeatherManifest.parse(
+                """{"schema":2,"runtimeVersion":"r17","abi":"arm64-v8a","archives":[{"role":"base","asset":"../escape.tar.zst","bytes":100,"sha256":"$validSha","uncompressedBytes":200},{"role":"engine","asset":"engine-arm64-v8a.tar.zst","bytes":50,"sha256":"$validSha","uncompressedBytes":100}]}""",
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            FeatherManifest.parse(
+                """{"schema":2,"runtimeVersion":"r17","abi":"arm64-v8a","layers":{},"archives":[]}""",
             )
         }
     }

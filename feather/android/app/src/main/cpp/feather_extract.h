@@ -17,7 +17,8 @@ typedef enum {
     FEATHER_EXTRACT_ERR_TAR = -4,
     FEATHER_EXTRACT_ERR_OOM = -5,
     FEATHER_EXTRACT_ERR_SECURITY = -6,
-    FEATHER_EXTRACT_ERR_THREAD = -7
+    FEATHER_EXTRACT_ERR_THREAD = -7,
+    FEATHER_EXTRACT_ERR_CHECKSUM = -8
 } feather_extract_status_t;
 
 /*
@@ -37,6 +38,7 @@ typedef struct {
     uint64_t progress_interval_bytes;     /* 0 uses default (1 MiB) */
     feather_extract_progress_cb progress_cb;
     void *progress_user_data;
+    const char *expected_sha256_hex;      /* optional 64-char hex (case-insensitive); NULL disables verification */
 } feather_extract_options_t;
 
 typedef struct {
@@ -49,7 +51,25 @@ typedef struct {
     uint64_t symlinks_created;
     uint64_t hardlinks_copied;
     uint64_t entries_skipped;
+    uint64_t elapsed_ms;
+    char computed_sha256[65];             /* NUL-terminated lowercase 64-char hex of all bytes read from archive_path */
 } feather_extract_stats_t;
+
+/*
+ * Zero-dependency FIPS 180-4 SHA-256 streaming context (hidden visibility in
+ * libfeather_extract.so; exposed in this header for C unit test verification).
+ */
+typedef struct {
+    uint32_t state[8];
+    uint64_t total_bytes;
+    uint8_t block[64];
+    size_t block_len;
+} feather_sha256_ctx_t;
+
+void feather_sha256_init(feather_sha256_ctx_t *ctx);
+void feather_sha256_update(feather_sha256_ctx_t *ctx, const void *data, size_t len);
+void feather_sha256_final(feather_sha256_ctx_t *ctx, uint8_t digest_out[32]);
+void feather_sha256_to_hex(const uint8_t digest[32], char hex_out[65]);
 
 /*
  * Streams a Zstandard-compressed tar archive (.tar.zst) from archive_path into

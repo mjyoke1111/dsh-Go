@@ -14,6 +14,7 @@ import java.io.FileOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.Inet4Address
@@ -40,6 +41,7 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import java.util.zip.GZIPInputStream
 import kotlin.concurrent.withLock
+import org.json.JSONObject
 
 /**
  * Downloads, SHA-256 verifies, extracts, and initializes the pinned standalone
@@ -59,6 +61,10 @@ class FeatherRuntimeDownloader(
     private val rootfsUrl: String = ROOTFS_URL,
     private val rootfsSha256: String = ROOTFS_SHA256,
     private val rootfsSizeBytes: Long = ROOTFS_SIZE_BYTES,
+    private val baseSizeBytes: Long = BASE_SIZE_BYTES,
+    private val engineUrl: String = ENGINE_URL,
+    private val engineSha256: String = ENGINE_SHA256,
+    private val engineSizeBytes: Long = ENGINE_SIZE_BYTES,
     private val segmentedThresholdBytes: Long = DEFAULT_SEGMENTED_THRESHOLD_BYTES,
     private val segmentSizeBytes: Long = DEFAULT_SEGMENT_SIZE_BYTES,
     private val maxSegmentWorkers: Int = DEFAULT_MAX_SEGMENT_WORKERS,
@@ -66,15 +72,27 @@ class FeatherRuntimeDownloader(
     private val retryBaseDelayMs: Long = DEFAULT_RETRY_BASE_DELAY_MS,
 ) {
     private class HttpStatusException(val statusCode: Int, message: String) : IOException(message)
+
+    private data class PlannedArchive(
+        val archive: RuntimeArchive,
+        val url: String,
+        val expectedSha256: String?,
+        val expectedBytes: Long,
+        val targetFile: File,
+        val partFile: File,
+        val stateFile: File,
+    )
+
+    internal data class ArchiveExtractMetrics(
+        val elapsedMs: Long,
+        val extractedBytes: Long,
+        val entriesExtracted: Long,
+    )
+
     /**
-     * Full on-demand install pipeline:
-     * 1. Download & verify `manifest.json`
-     * 2. Check free storage space & native extractor availability (for `.tar.zst`)
-     * 3. Download & verify rootfs archive (parallel segmented or resumable stream)
-     * 4. Extract via `NativeExtractor` (`.tar.zst`) or `ParallelXZInputStream` + `TarExtractor` (`.tar.xz`)
-     * 5. Delete archive immediately
-     * 6. Configure `/etc/resolv.conf`, `/etc/passwd`, `/etc/group`, `/data/ws`, `/root/workspace`
-     * 7. Atomically swap `staging` -> `rootfs` and write `manifest.json` + `rootfs.version`
+     * Full on-demand install / upgrade pipeline supporting Schema-1 single-archive
+     * and Schema-2 layered (`base` + `engine`) runtimes with zero-flash-overhead
+     * delta engine-only upgrades when the installed base layer SHA-256 already matches.
      */
     fun install(
         context: Context,
@@ -84,12 +102,53 @@ class FeatherRuntimeDownloader(
         isCancelled: () -> Boolean = { false },
     ): FeatherManifest {
         val baseDir = runtimeDir(context).apply { mkdirs() }
+        val totalMemBytes = runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val info = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(info)
+            info.totalMem.takeIf { it > 0L }
+        }.getOrNull()
+        return installToDirectory(
+            baseDir = baseDir,
+            totalMemoryBytes = totalMemBytes,
+            onDownloadProgress = onDownloadProgress,
+            onExtractProgress = onExtractProgress,
+            onLog = onLog,
+            isCancelled = isCancelled,
+            configureGuest = { staging, log -> configureGuestRootfs(context, staging, log) },
+        )
+    }
+
+    internal fun installToDirectory(
+        baseDir: File,
+        totalMemoryBytes: Long? = null,
+        onDownloadProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+        onExtractProgress: (processedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+        onLog: (String) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+        configureGuest: (staging: File, onLog: (String) -> Unit) -> Unit = { _, _ -> },
+        nativeAvailable: () -> Boolean = { NativeExtractor.isAvailable },
+        nativeExtractVerified: (
+            archiveFile: File,
+            destDir: File,
+            expectedSha256Hex: String?,
+            workers: Int,
+            isCancelled: () -> Boolean,
+            onProgress: (readBytes: Long, totalBytes: Long, entries: Long) -> Unit,
+        ) -> ArchiveExtractMetrics = Companion::defaultNativeExtractVerified,
+        nativeWorkers: () -> Int = NativeExtractor::defaultWorkerCount,
+        availableSpaceProvider: (File) -> Long = { it.usableSpace },
+        beforeEngineSwapCommit: () -> Unit = {},
+    ): FeatherManifest {
+        baseDir.mkdirs()
         val staging = File(baseDir, "staging")
+        val engineStaging = File(baseDir, "engine.staging")
         val retired = File(baseDir, "rootfs.old")
         val manifestTemp = File(baseDir, "manifest.json.download")
-        var archiveFile: File? = null
+        val downloadedArchives = ArrayList<File>(2)
 
         deleteRecursivelySafely(staging)
+        deleteRecursivelySafely(engineStaging)
         deleteRecursivelySafely(retired)
         manifestTemp.delete()
 
@@ -98,42 +157,149 @@ class FeatherRuntimeDownloader(
             downloadFile(
                 urlString = manifestUrl,
                 targetFile = manifestTemp,
-                expectedSha256 = manifestSha256,
+                expectedSha256 = manifestSha256.ifEmpty { null },
                 fallbackTotalBytes = 0L,
                 onProgress = { _, _ -> },
                 isCancelled = isCancelled,
                 resumable = false,
             )
             val manifest = FeatherManifest.load(manifestTemp)
-            onLog("[feather] manifest verified: ${manifest.runtimeVersion} (dsh ${manifest.dshVersion}, node ${manifest.nodeVersion})")
+            onLog(
+                "[feather] manifest verified: ${manifest.runtimeVersion} " +
+                    "(schema ${manifest.schema}, dsh ${manifest.dshVersion}, node ${manifest.nodeVersion})",
+            )
 
-            val archiveName = manifest.rootfsAsset
-            val targetArchive = File(baseDir, archiveName)
-            archiveFile = targetArchive
-            val archivePart = rootfsPartFile(baseDir, archiveName, rootfsSha256)
-            val archiveState = segmentStateFile(archivePart)
-            targetArchive.delete()
-            cleanupStaleRootfsParts(baseDir, archiveName, archivePart.name, archiveState.name)
-
-            val expectedArchiveBytes = manifest.rootfsBytes.takeIf { it > 0L } ?: rootfsSizeBytes
-            val expectedUncompressed = manifest.uncompressedBytes.takeIf { it > 0L } ?: DEFAULT_UNCOMPRESSED_BYTES
-            val existingPartBytes = if (archivePart.isFile) {
-                archivePart.length().coerceIn(0L, expectedArchiveBytes)
-            } else {
-                0L
+            val archivePlan = resolveArchivePlan(baseDir, manifest)
+            val keepPartNames = HashSet<String>(archivePlan.size * 2)
+            for (planned in archivePlan) {
+                keepPartNames.add(planned.partFile.name)
+                keepPartNames.add(planned.stateFile.name)
             }
-            val existingResumedBytes = if (archiveState.isFile) {
-                val state = loadSegmentState(archiveState)
-                if (state != null && archivePart.isFile && archivePart.length() == state.totalBytes) {
-                    state.completedBytes().coerceIn(0L, expectedArchiveBytes)
-                } else {
-                    0L
+            cleanupStaleArchiveParts(baseDir, keepPartNames)
+
+            // Fail fast before downloading if any archive requires NativeExtractor and it is unavailable.
+            val firstZstd = archivePlan.firstOrNull { it.archive.isZstd }
+            if (firstZstd != null && !nativeAvailable()) {
+                throw IOException(
+                    "Native Zstandard extractor (libfeather_extract.so) is unavailable on this device; " +
+                        "cannot install ${firstZstd.archive.asset}",
+                )
+            }
+
+            // Fast delta engine-only upgrade when installed base layer SHA-256 matches and rootfs is healthy.
+            if (canUseDeltaEngineUpgrade(baseDir, manifest)) {
+                val baseArchive = manifest.baseArchive
+                val engineArchive = manifest.engineArchive
+                val baseSha = baseArchive?.sha256
+                val enginePlan = archivePlan.firstOrNull { it.archive === engineArchive }
+                if (baseSha != null && enginePlan != null) {
+                    val engineResumed = existingResumedBytes(
+                        partFile = enginePlan.partFile,
+                        stateFile = enginePlan.stateFile,
+                        expectedArchiveBytes = enginePlan.expectedBytes,
+                    )
+                    val engineUncompressed = enginePlan.archive.uncompressedBytes.takeIf { it > 0L }
+                        ?: DEFAULT_ENGINE_UNCOMPRESSED_BYTES
+                    val engineRequiredBytes =
+                        (enginePlan.expectedBytes - engineResumed).coerceAtLeast(0L) +
+                            (engineUncompressed * 115L / 100L)
+                    val freeBytes = availableSpaceProvider(baseDir)
+                    if (freeBytes < engineRequiredBytes) {
+                        throw IOException(
+                            "Insufficient storage: need ${engineRequiredBytes / (1024 * 1024)} MB free, " +
+                                "only ${freeBytes / (1024 * 1024)} MB available",
+                        )
+                    }
+
+                    onLog(
+                        "[feather] base layer cached (${baseSha.take(12)}); " +
+                            "skipping base download and performing delta engine-only upgrade " +
+                            "(${enginePlan.expectedBytes / (1024 * 1024)} MB)",
+                    )
+                    enginePlan.targetFile.delete()
+                    downloadedArchives.add(enginePlan.targetFile)
+                    downloadFile(
+                        urlString = enginePlan.url,
+                        targetFile = enginePlan.targetFile,
+                        expectedSha256 = enginePlan.expectedSha256,
+                        fallbackTotalBytes = enginePlan.expectedBytes,
+                        onProgress = onDownloadProgress,
+                        isCancelled = isCancelled,
+                        resumable = true,
+                        partFile = enginePlan.partFile,
+                    )
+                    if (isCancelled()) throw IOException("Installation cancelled")
+                    val engineLen = enginePlan.targetFile.length().takeIf { it > 0L } ?: enginePlan.expectedBytes
+                    onLog("[feather] engine layer SHA-256 verified ($engineLen bytes); extracting delta")
+
+                    val engineMetrics = extractArchiveWithMetrics(
+                        archiveFile = enginePlan.targetFile,
+                        staging = engineStaging,
+                        expectedSha256Hex = enginePlan.expectedSha256,
+                        expectedUncompressedBytes = enginePlan.archive.uncompressedBytes,
+                        totalMemoryBytes = totalMemoryBytes,
+                        onExtractProgress = onExtractProgress,
+                        onLog = onLog,
+                        isCancelled = isCancelled,
+                        nativeAvailable = nativeAvailable,
+                        nativeExtractVerified = nativeExtractVerified,
+                        nativeWorkers = nativeWorkers,
+                    )
+                    enginePlan.targetFile.delete()
+                    enginePlan.partFile.delete()
+                    enginePlan.stateFile.delete()
+
+                    try {
+                        applyEngineSwap(
+                            baseDir = baseDir,
+                            engineStaging = engineStaging,
+                            manifestTemp = manifestTemp,
+                            runtimeVersion = manifest.runtimeVersion,
+                            baseLayerSha256 = baseSha,
+                            beforeCommitHook = beforeEngineSwapCommit,
+                        )
+                        manifestTemp.delete()
+                        runCatching {
+                            persistExtractStatsInDir(
+                                baseDir = baseDir,
+                                stats = ExtractStats(
+                                    lastExtractMs = engineMetrics.elapsedMs,
+                                    lastExtractBytes = engineMetrics.extractedBytes,
+                                    lastExtractEntries = engineMetrics.entriesExtracted,
+                                    runtimeSchemaVersion = manifest.schema,
+                                    baseLayerCached = true,
+                                ),
+                            )
+                        }
+                        onLog("[feather] delta engine upgrade activated: ${manifest.runtimeVersion}")
+                        return manifest
+                    } catch (swapErr: Throwable) {
+                        deleteRecursivelySafely(engineStaging)
+                        if (isCancelled() || swapErr is InterruptedIOException) {
+                            throw swapErr
+                        }
+                        onLog(
+                            "[feather] delta engine swap failed " +
+                                "(${swapErr.message ?: swapErr.javaClass.simpleName}); " +
+                                "falling back to full layered install",
+                        )
+                    }
                 }
-            } else {
-                existingPartBytes
             }
-            val requiredBytes = (expectedArchiveBytes - existingResumedBytes) + (expectedUncompressed * 115L / 100L)
-            val freeBytes = baseDir.usableSpace
+
+            // Full staged install (Schema 1 single-archive OR Schema 2 base + engine).
+            val expectedUncompressed = manifest.uncompressedBytes.takeIf { it > 0L } ?: DEFAULT_UNCOMPRESSED_BYTES
+            var remainingDownloadBytes = 0L
+            for (planned in archivePlan) {
+                val resumed = existingResumedBytes(
+                    partFile = planned.partFile,
+                    stateFile = planned.stateFile,
+                    expectedArchiveBytes = planned.expectedBytes,
+                )
+                remainingDownloadBytes += (planned.expectedBytes - resumed).coerceAtLeast(0L)
+            }
+            val requiredBytes = remainingDownloadBytes + (expectedUncompressed * 115L / 100L)
+            val freeBytes = availableSpaceProvider(baseDir)
             if (freeBytes < requiredBytes) {
                 throw IOException(
                     "Insufficient storage: need ${requiredBytes / (1024 * 1024)} MB free, " +
@@ -141,74 +307,335 @@ class FeatherRuntimeDownloader(
                 )
             }
 
-            // Cross-check pinned SHA-256 against manifest digest if manifest provides one.
-            val manifestDigest = manifest.rootfsSha256
-            if (manifestDigest != null && !manifestDigest.equals(rootfsSha256, ignoreCase = true)) {
-                throw IOException("Manifest rootfs SHA-256 does not match pinned release checksum")
-            }
-
-            // Fail fast before downloading if a .tar.zst runtime requires NativeExtractor and it is unavailable.
-            if (manifest.primaryArchive.isZstd && !NativeExtractor.isAvailable) {
-                throw IOException(
-                    "Native Zstandard extractor (libfeather_extract.so) is unavailable on this device; " +
-                        "cannot install $archiveName",
+            val combinedDownloadTotal = archivePlan.sumOf { it.expectedBytes.coerceAtLeast(1L) }
+            var completedDownloadBytes = 0L
+            for (planned in archivePlan) {
+                if (isCancelled()) throw IOException("Installation cancelled")
+                planned.targetFile.delete()
+                downloadedArchives.add(planned.targetFile)
+                val label = planned.archive.role ?: "rootfs"
+                val resumed = existingResumedBytes(
+                    partFile = planned.partFile,
+                    stateFile = planned.stateFile,
+                    expectedArchiveBytes = planned.expectedBytes,
                 )
-            }
-
-            if (existingResumedBytes > 0L) {
-                onLog(
-                    "[feather] resuming rootfs download from " +
-                        "${existingResumedBytes / (1024 * 1024)} / ${expectedArchiveBytes / (1024 * 1024)} MB",
+                if (resumed > 0L) {
+                    onLog(
+                        "[feather] resuming $label download from " +
+                            "${resumed / (1024 * 1024)} / ${planned.expectedBytes / (1024 * 1024)} MB",
+                    )
+                } else {
+                    onLog("[feather] downloading $label (${planned.expectedBytes / (1024 * 1024)} MB)")
+                }
+                val baseOffset = completedDownloadBytes
+                downloadFile(
+                    urlString = planned.url,
+                    targetFile = planned.targetFile,
+                    expectedSha256 = planned.expectedSha256,
+                    fallbackTotalBytes = planned.expectedBytes,
+                    onProgress = { done, archiveTotal ->
+                        val effectiveTotal = maxOf(combinedDownloadTotal, baseOffset + archiveTotal)
+                        onDownloadProgress(
+                            (baseOffset + done).coerceIn(0L, effectiveTotal),
+                            effectiveTotal,
+                        )
+                    },
+                    isCancelled = isCancelled,
+                    resumable = true,
+                    partFile = planned.partFile,
                 )
-            } else {
-                onLog("[feather] downloading rootfs (${expectedArchiveBytes / (1024 * 1024)} MB)")
+                if (isCancelled()) throw IOException("Installation cancelled")
+                val actualLen = planned.targetFile.length().takeIf { it > 0L } ?: planned.expectedBytes
+                completedDownloadBytes += actualLen
+                onLog("[feather] $label SHA-256 verified ($actualLen bytes)")
             }
-            downloadFile(
-                urlString = rootfsUrl,
-                targetFile = targetArchive,
-                expectedSha256 = rootfsSha256,
-                fallbackTotalBytes = expectedArchiveBytes,
-                onProgress = onDownloadProgress,
-                isCancelled = isCancelled,
-                resumable = true,
-                partFile = archivePart,
-            )
-            if (isCancelled()) throw IOException("Installation cancelled")
-            val archiveLength = targetArchive.length().takeIf { it > 0L } ?: expectedArchiveBytes
-            onLog("[feather] rootfs SHA-256 verified ($archiveLength bytes); extracting")
 
-            val totalMemBytes = runCatching {
-                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-                val info = ActivityManager.MemoryInfo()
-                am.getMemoryInfo(info)
-                info.totalMem.takeIf { it > 0L }
-            }.getOrNull()
-            extractArchive(
-                archiveFile = targetArchive,
+            val combinedExtractTotal = archivePlan.sumOf {
+                it.targetFile.length().takeIf { len -> len > 0L } ?: it.expectedBytes.coerceAtLeast(1L)
+            }
+            var completedExtractBytes = 0L
+            var totalExtractMs = 0L
+            var totalExtractedBytes = 0L
+            var totalExtractEntries = 0L
+            for (planned in archivePlan) {
+                if (isCancelled()) throw IOException("Installation cancelled")
+                val archiveLength = planned.targetFile.length().coerceAtLeast(1L)
+                val extractOffset = completedExtractBytes
+                val metrics = extractArchiveWithMetrics(
+                    archiveFile = planned.targetFile,
+                    staging = staging,
+                    expectedSha256Hex = planned.expectedSha256,
+                    expectedUncompressedBytes = planned.archive.uncompressedBytes,
+                    totalMemoryBytes = totalMemoryBytes,
+                    onExtractProgress = { done, total ->
+                        val effectiveTotal = maxOf(combinedExtractTotal, extractOffset + total)
+                        onExtractProgress(
+                            (extractOffset + done).coerceIn(0L, effectiveTotal),
+                            effectiveTotal,
+                        )
+                    },
+                    onLog = onLog,
+                    isCancelled = isCancelled,
+                    nativeAvailable = nativeAvailable,
+                    nativeExtractVerified = nativeExtractVerified,
+                    nativeWorkers = nativeWorkers,
+                )
+                totalExtractMs += metrics.elapsedMs
+                totalExtractedBytes += metrics.extractedBytes
+                totalExtractEntries += metrics.entriesExtracted
+                completedExtractBytes += archiveLength
+                // Delete each archive immediately after extraction to reclaim flash before next layer/activation.
+                planned.targetFile.delete()
+                planned.partFile.delete()
+                planned.stateFile.delete()
+            }
+            onLog("[feather] extraction complete; removed temporary archives to reclaim flash")
+
+            configureGuest(staging, onLog)
+            activateRootfs(
+                baseDir = baseDir,
                 staging = staging,
-                totalMemoryBytes = totalMemBytes,
-                onExtractProgress = onExtractProgress,
-                onLog = onLog,
-                isCancelled = isCancelled,
+                manifestTemp = manifestTemp,
+                runtimeVersion = manifest.runtimeVersion,
+                baseLayerSha256 = if (manifest.isLayered) manifest.baseArchive?.sha256 else null,
             )
-            onLog("[feather] extraction complete; removing archive to reclaim flash")
-
-            // Delete archive immediately after extraction before guest setup & activation.
-            targetArchive.delete()
-            archivePart.delete()
-            archiveState.delete()
-
-            configureGuestRootfs(context, staging, onLog)
-            activateRootfs(baseDir, staging, manifestTemp, manifest.runtimeVersion)
+            runCatching {
+                persistExtractStatsInDir(
+                    baseDir = baseDir,
+                    stats = ExtractStats(
+                        lastExtractMs = totalExtractMs,
+                        lastExtractBytes = totalExtractedBytes,
+                        lastExtractEntries = totalExtractEntries,
+                        runtimeSchemaVersion = manifest.schema,
+                        baseLayerCached = false,
+                    ),
+                )
+            }
             onLog("[feather] runtime activated: ${manifest.runtimeVersion}")
             return manifest
         } catch (e: Throwable) {
             deleteRecursivelySafely(staging)
+            deleteRecursivelySafely(engineStaging)
             manifestTemp.delete()
             throw e
         } finally {
-            archiveFile?.delete()
+            for (file in downloadedArchives) {
+                file.delete()
+            }
         }
+    }
+
+    private fun resolveArchivePlan(baseDir: File, manifest: FeatherManifest): List<PlannedArchive> {
+        if (!manifest.isLayered) {
+            val archive = manifest.primaryArchive
+            val manifestDigest = manifest.rootfsSha256
+            if (manifestDigest != null && rootfsSha256.isNotEmpty() &&
+                !manifestDigest.equals(rootfsSha256, ignoreCase = true)
+            ) {
+                throw IOException("Manifest rootfs SHA-256 does not match pinned release checksum")
+            }
+            val expectedSha = rootfsSha256.ifEmpty { manifestDigest }
+            val expectedBytes = archive.bytes.takeIf { it > 0L } ?: rootfsSizeBytes
+            val target = File(baseDir, archive.asset)
+            val part = rootfsPartFile(baseDir, archive.asset, expectedSha.orEmpty())
+            return listOf(
+                PlannedArchive(
+                    archive = archive,
+                    url = rootfsUrl,
+                    expectedSha256 = expectedSha,
+                    expectedBytes = expectedBytes,
+                    targetFile = target,
+                    partFile = part,
+                    stateFile = segmentStateFile(part),
+                ),
+            )
+        }
+
+        return manifest.archives.mapIndexed { index, archive ->
+            val isBase = archive.role.equals("base", ignoreCase = true) ||
+                (archive.role == null && index == 0)
+            val isEngine = archive.role.equals("engine", ignoreCase = true) ||
+                (archive.role == null && index == 1)
+            val url: String
+            val pinnedSha: String
+            val fallbackBytes: Long
+            when {
+                isBase -> {
+                    url = rootfsUrl
+                    pinnedSha = rootfsSha256
+                    fallbackBytes = baseSizeBytes.takeIf { it > 0L } ?: archive.bytes
+                }
+                isEngine -> {
+                    url = engineUrl.ifEmpty { resolveSiblingUrl(manifestUrl, archive.asset) }
+                    pinnedSha = engineSha256
+                    fallbackBytes = engineSizeBytes.takeIf { it > 0L } ?: archive.bytes
+                }
+                else -> {
+                    url = resolveSiblingUrl(manifestUrl, archive.asset)
+                    pinnedSha = ""
+                    fallbackBytes = archive.bytes
+                }
+            }
+            val manifestSha = archive.sha256
+            if (manifestSha != null && pinnedSha.isNotEmpty() &&
+                !manifestSha.equals(pinnedSha, ignoreCase = true)
+            ) {
+                val label = archive.role ?: archive.asset
+                throw IOException("Manifest $label archive SHA-256 does not match pinned release checksum")
+            }
+            val expectedSha = pinnedSha.ifEmpty { manifestSha }
+            val expectedBytes = archive.bytes.takeIf { it > 0L } ?: fallbackBytes
+            val target = File(baseDir, archive.asset)
+            val part = rootfsPartFile(baseDir, archive.asset, expectedSha.orEmpty())
+            PlannedArchive(
+                archive = archive,
+                url = url,
+                expectedSha256 = expectedSha,
+                expectedBytes = expectedBytes,
+                targetFile = target,
+                partFile = part,
+                stateFile = segmentStateFile(part),
+            )
+        }
+    }
+
+    private fun resolveSiblingUrl(baseUrl: String, assetName: String): String =
+        URL(URL(baseUrl), assetName).toString()
+
+    private fun existingResumedBytes(partFile: File, stateFile: File, expectedArchiveBytes: Long): Long {
+        if (stateFile.isFile) {
+            val state = loadSegmentState(stateFile)
+            if (state != null && partFile.isFile && partFile.length() == state.totalBytes) {
+                return state.completedBytes().coerceIn(0L, expectedArchiveBytes.coerceAtLeast(0L))
+            }
+            return 0L
+        }
+        return if (partFile.isFile) {
+            partFile.length().coerceIn(0L, expectedArchiveBytes.coerceAtLeast(0L))
+        } else {
+            0L
+        }
+    }
+
+    internal fun canUseDeltaEngineUpgrade(baseDir: File, manifest: FeatherManifest): Boolean {
+        if (!manifest.isLayered || manifest.archives.size != 2) return false
+        val baseArchive = manifest.baseArchive ?: return false
+        val engineArchive = manifest.engineArchive ?: return false
+        val expectedBaseSha = baseArchive.sha256?.takeIf { SHA256_REGEX.matches(it) } ?: return false
+        if (engineArchive.sha256.isNullOrEmpty()) return false
+
+        val installedBaseSha = installedBaseSha256InDir(baseDir) ?: return false
+        if (!installedBaseSha.equals(expectedBaseSha, ignoreCase = true)) return false
+
+        val installedVer = installedVersionInDir(baseDir) ?: return false
+        val installedManifest = loadInstalledManifestInDir(baseDir) ?: return false
+        if (installedManifest.runtimeVersion != installedVer) return false
+        if (!installedManifest.abi.equals(manifest.abi, ignoreCase = true)) return false
+        if (installedManifest.isLayered) {
+            val prevBaseSha = installedManifest.baseArchive?.sha256
+            if (prevBaseSha != null && !prevBaseSha.equals(expectedBaseSha, ignoreCase = true)) {
+                return false
+            }
+        }
+
+        val rootfs = rootfsDirInDir(baseDir)
+        if (!Files.isDirectory(rootfs.toPath(), LinkOption.NOFOLLOW_LINKS)) return false
+        val entries = rootfs.listFiles() ?: return false
+        if (entries.isEmpty()) return false
+
+        // If a previous crashed engine swap left an orphaned `.old` backup without its live target, force full install.
+        for (relPath in ENGINE_SWAP_TARGETS) {
+            val live = File(rootfs, relPath)
+            val backup = File(live.parentFile, "${live.name}.old")
+            if (Files.exists(backup.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                !Files.exists(live.toPath(), LinkOption.NOFOLLOW_LINKS)
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /**
+     * Extracts [archiveFile] into [staging] with fused SHA-256 verification (for `.tar.zst`)
+     * and returns extraction timing, byte volume, and entry telemetry.
+     */
+    internal fun extractArchiveWithMetrics(
+        archiveFile: File,
+        staging: File,
+        expectedSha256Hex: String? = null,
+        expectedUncompressedBytes: Long = 0L,
+        totalMemoryBytes: Long? = null,
+        onExtractProgress: (processedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+        onLog: (String) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+        nativeAvailable: () -> Boolean = { NativeExtractor.isAvailable },
+        nativeExtractVerified: (
+            archiveFile: File,
+            destDir: File,
+            expectedSha256Hex: String?,
+            workers: Int,
+            isCancelled: () -> Boolean,
+            onProgress: (readBytes: Long, totalBytes: Long, entries: Long) -> Unit,
+        ) -> ArchiveExtractMetrics = Companion::defaultNativeExtractVerified,
+        nativeWorkers: () -> Int = NativeExtractor::defaultWorkerCount,
+    ): ArchiveExtractMetrics {
+        if (isCancelled()) throw IOException("Installation cancelled")
+        val archiveLength = archiveFile.length().coerceAtLeast(1L)
+        staging.mkdirs()
+
+        if (archiveFile.name.endsWith(".tar.zst", ignoreCase = true)) {
+            if (!nativeAvailable()) {
+                throw IOException(
+                    "Native Zstandard extractor (libfeather_extract.so) is unavailable; " +
+                        "cannot extract ${archiveFile.name}",
+                )
+            }
+            val workers = nativeWorkers().coerceAtLeast(1)
+            onLog("[feather] extracting ${archiveFile.name} via native Zstd extractor ($workers workers)")
+            var lastReported = -1L
+            val metrics = nativeExtractVerified(
+                archiveFile,
+                staging,
+                expectedSha256Hex,
+                workers,
+                isCancelled,
+            ) { readBytes, totalBytes, _ ->
+                val effectiveTotal = totalBytes.takeIf { it > 0L } ?: archiveLength
+                val clamped = readBytes.coerceIn(0L, effectiveTotal)
+                if (lastReported < 0L ||
+                    clamped - lastReported >= EXTRACT_PROGRESS_INTERVAL_BYTES ||
+                    clamped >= effectiveTotal
+                ) {
+                    lastReported = clamped
+                    onExtractProgress(clamped, effectiveTotal)
+                }
+            }
+            if (isCancelled()) throw IOException("Installation cancelled")
+            if (lastReported < archiveLength) {
+                onExtractProgress(archiveLength, archiveLength)
+            }
+            return metrics
+        }
+
+        val startNanos = System.nanoTime()
+        extractArchive(
+            archiveFile = archiveFile,
+            staging = staging,
+            totalMemoryBytes = totalMemoryBytes,
+            onExtractProgress = onExtractProgress,
+            onLog = onLog,
+            isCancelled = isCancelled,
+            nativeAvailable = nativeAvailable,
+            nativeWorkers = nativeWorkers,
+        )
+        val elapsedMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+        val extractedBytes = expectedUncompressedBytes.takeIf { it > 0L } ?: archiveLength
+        return ArchiveExtractMetrics(
+            elapsedMs = elapsedMs,
+            extractedBytes = extractedBytes,
+            entriesExtracted = 0L,
+        )
     }
 
     /**
@@ -1145,7 +1572,7 @@ class FeatherRuntimeDownloader(
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 requestMethod = method
-                setRequestProperty("User-Agent", "DSH-Feather/2.4")
+                setRequestProperty("User-Agent", "DSH-Feather/2.6")
                 setRequestProperty("Accept-Encoding", "identity")
                 if (rangeHeader != null) {
                     setRequestProperty("Range", rangeHeader)
@@ -1199,18 +1626,18 @@ class FeatherRuntimeDownloader(
         }
     }
 
-    private fun cleanupStaleRootfsParts(
+    private fun cleanupStaleArchiveParts(
         baseDir: File,
-        archiveName: String,
-        keepPartName: String,
-        keepStateName: String,
+        keepNames: Set<String>,
     ) {
-        val prefix = "$archiveName."
         baseDir.listFiles()?.forEach { file ->
             val name = file.name
-            val isStaleRootfsPart = (name.startsWith(prefix) || name.startsWith("rootfs-")) &&
-                (name.endsWith(".part") || name.endsWith(".part.state"))
-            if (isStaleRootfsPart && name != keepPartName && name != keepStateName) {
+            val isStaleArchivePart = (
+                name.startsWith("rootfs-") ||
+                    name.startsWith("base-") ||
+                    name.startsWith("engine-")
+                ) && (name.endsWith(".part") || name.endsWith(".part.state"))
+            if (isStaleArchivePart && name !in keepNames) {
                 file.delete()
             }
         }
@@ -1311,6 +1738,274 @@ class FeatherRuntimeDownloader(
         return additions.size
     }
 
+    private data class EngineSwapRecord(
+        val liveTarget: File,
+        val backupTarget: File,
+        val stagedSource: File,
+        var backedUpOld: Boolean = false,
+        var movedNewIntoPlace: Boolean = false,
+    )
+
+    private fun validateEngineStagingLayout(engineStaging: File): List<String> {
+        val rootPath = engineStaging.toPath()
+        if (Files.isSymbolicLink(rootPath) || !Files.isDirectory(rootPath, LinkOption.NOFOLLOW_LINKS)) {
+            throw IOException("Engine staging directory is missing or not a directory: ${engineStaging.path}")
+        }
+        val allowedContainers = mapOf(
+            "" to setOf("opt", "usr"),
+            "opt" to setOf("dsh", "dsh-go"),
+            "usr" to setOf("local"),
+            "usr/local" to setOf("bin"),
+            "usr/local/bin" to setOf("dsh"),
+        )
+        for ((containerRel, allowedChildren) in allowedContainers) {
+            val dir = if (containerRel.isEmpty()) engineStaging else File(engineStaging, containerRel)
+            val dirPath = dir.toPath()
+            if (!Files.exists(dirPath, LinkOption.NOFOLLOW_LINKS)) continue
+            if (Files.isSymbolicLink(dirPath) || !Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS)) {
+                throw IOException("Engine archive contains non-directory container: $containerRel")
+            }
+            val names = dir.list() ?: emptyArray()
+            for (name in names) {
+                if (name !in allowedChildren) {
+                    val badRel = if (containerRel.isEmpty()) name else "$containerRel/$name"
+                    throw IOException("Engine archive modifies path outside engine swap targets: $badRel")
+                }
+            }
+        }
+        val present = ENGINE_SWAP_TARGETS.filter { rel ->
+            Files.exists(File(engineStaging, rel).toPath(), LinkOption.NOFOLLOW_LINKS)
+        }
+        if (present.isEmpty()) {
+            throw IOException("Engine archive contains no recognized engine targets")
+        }
+        return present
+    }
+
+    private fun validateNoSymlinkParents(rootfs: File, relPath: String) {
+        val parts = relPath.split('/').dropLast(1)
+        var current = rootfs
+        val rootPath = current.toPath()
+        if (Files.isSymbolicLink(rootPath) || !Files.isDirectory(rootPath, LinkOption.NOFOLLOW_LINKS)) {
+            throw IOException("Active rootfs is missing or not a directory: ${rootfs.path}")
+        }
+        for (segment in parts) {
+            current = File(current, segment)
+            val path = current.toPath()
+            if (Files.isSymbolicLink(path)) {
+                throw IOException("Refusing engine swap through symlink parent: $segment")
+            }
+            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) &&
+                !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)
+            ) {
+                throw IOException("Engine swap parent is not a directory: $segment")
+            }
+        }
+    }
+
+    private fun movePathStrict(src: File, dst: File) {
+        if (src.renameTo(dst)) return
+        try {
+            Files.move(src.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        } catch (e: Exception) {
+            throw IOException("Failed to move ${src.path} -> ${dst.path}: ${e.message}", e)
+        }
+    }
+
+    private fun writeFileSynced(target: File, text: String) {
+        FileOutputStream(target).use { out ->
+            out.write(text.toByteArray(Charsets.UTF_8))
+            out.flush()
+            out.fd.sync()
+        }
+    }
+
+    /**
+     * Atomically swaps staged engine targets (`opt/dsh`, `opt/dsh-go`, `usr/local/bin/dsh`)
+     * inside an already-healthy `baseDir/rootfs` whose base layer SHA-256 matches,
+     * preserving `opt/dsh.old` backups until `manifest.json` + `rootfs.version` commit
+     * and rolling back every moved target cleanly on any failure.
+     *
+     * Does not delete [manifestTemp] on failure so callers may cleanly fall back to a
+     * full staged install without re-downloading `manifest.json`.
+     */
+    internal fun applyEngineSwap(
+        baseDir: File,
+        engineStaging: File,
+        manifestTemp: File,
+        runtimeVersion: String,
+        baseLayerSha256: String,
+        beforeCommitHook: () -> Unit = {},
+    ) {
+        val rootfs = rootfsDirInDir(baseDir)
+        val presentTargets = validateEngineStagingLayout(engineStaging)
+        if (!Files.isRegularFile(manifestTemp.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            throw IOException("Staged manifest file is missing: ${manifestTemp.path}")
+        }
+
+        val records = presentTargets.map { rel ->
+            validateNoSymlinkParents(rootfs, rel)
+            val live = File(rootfs, rel)
+            val parent = live.parentFile
+                ?: throw IOException("Engine target has no parent directory: $rel")
+            parent.mkdirs()
+            val backup = File(parent, "${live.name}.old")
+            if (Files.exists(backup.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                deleteRecursivelySafely(backup)
+            }
+            EngineSwapRecord(
+                liveTarget = live,
+                backupTarget = backup,
+                stagedSource = File(engineStaging, rel),
+            )
+        }
+
+        val versionFile = versionFileInDir(baseDir)
+        val versionTemp = File(baseDir, "rootfs.version.tmp")
+        val manifestFile = manifestFileInDir(baseDir)
+        val manifestSwapTemp = File(baseDir, "manifest.json.swap")
+        val manifestBackup = File(baseDir, "manifest.json.bak")
+        val baseShaFile = baseSha256FileInDir(baseDir)
+        val baseShaTemp = File(baseDir, "rootfs.base.sha256.tmp")
+        val baseShaBackup = File(baseDir, "rootfs.base.sha256.bak")
+
+        val previousVersion = if (Files.isRegularFile(versionFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            runCatching { versionFile.readText(Charsets.UTF_8) }.getOrNull()
+        } else {
+            null
+        }
+
+        var versionRetired = false
+        var manifestCommitted = false
+        var baseShaCommitted = false
+
+        try {
+            // Prepare & sync all commit metadata files before mutating any live engine target.
+            writeFileSynced(versionTemp, "$runtimeVersion\n")
+            writeFileSynced(baseShaTemp, "${baseLayerSha256.lowercase()}\n")
+            Files.copy(
+                manifestTemp.toPath(),
+                manifestSwapTemp.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+            if (Files.isRegularFile(manifestFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                Files.copy(
+                    manifestFile.toPath(),
+                    manifestBackup.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+            } else {
+                manifestBackup.delete()
+            }
+            if (Files.isRegularFile(baseShaFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                Files.copy(
+                    baseShaFile.toPath(),
+                    baseShaBackup.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+            } else {
+                baseShaBackup.delete()
+            }
+
+            // Retire version marker right before mutating active rootfs.
+            versionFile.delete()
+            versionRetired = true
+
+            for (rec in records) {
+                if (Files.exists(rec.liveTarget.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    movePathStrict(rec.liveTarget, rec.backupTarget)
+                    rec.backedUpOld = true
+                }
+                movePathStrict(rec.stagedSource, rec.liveTarget)
+                rec.movedNewIntoPlace = true
+            }
+
+            beforeCommitHook()
+
+            moveAtomically(manifestSwapTemp, manifestFile)
+            manifestCommitted = true
+            moveAtomically(baseShaTemp, baseShaFile)
+            baseShaCommitted = true
+            moveAtomically(versionTemp, versionFile)
+        } catch (e: Throwable) {
+            runCatching { versionTemp.delete() }
+            runCatching { manifestSwapTemp.delete() }
+            runCatching { baseShaTemp.delete() }
+            if (manifestCommitted) {
+                if (Files.isRegularFile(manifestBackup.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    runCatching { moveAtomically(manifestBackup, manifestFile) }
+                } else {
+                    runCatching { manifestFile.delete() }
+                }
+            } else {
+                runCatching { manifestBackup.delete() }
+            }
+            if (baseShaCommitted) {
+                if (Files.isRegularFile(baseShaBackup.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    runCatching { moveAtomically(baseShaBackup, baseShaFile) }
+                } else {
+                    runCatching { baseShaFile.delete() }
+                }
+            } else {
+                runCatching { baseShaBackup.delete() }
+            }
+
+            var allRestored = true
+            for (rec in records.asReversed()) {
+                if (rec.movedNewIntoPlace &&
+                    Files.exists(rec.liveTarget.toPath(), LinkOption.NOFOLLOW_LINKS)
+                ) {
+                    val returned = if (!Files.exists(rec.stagedSource.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                        runCatching {
+                            movePathStrict(rec.liveTarget, rec.stagedSource)
+                            true
+                        }.getOrDefault(false)
+                    } else {
+                        false
+                    }
+                    if (!returned) {
+                        runCatching { deleteRecursivelySafely(rec.liveTarget) }
+                    }
+                }
+                if (rec.backedUpOld) {
+                    val backupExists = Files.exists(rec.backupTarget.toPath(), LinkOption.NOFOLLOW_LINKS)
+                    val liveFree = !Files.exists(rec.liveTarget.toPath(), LinkOption.NOFOLLOW_LINKS)
+                    if (backupExists && liveFree) {
+                        val ok = runCatching {
+                            movePathStrict(rec.backupTarget, rec.liveTarget)
+                            true
+                        }.getOrDefault(false)
+                        if (!ok) allRestored = false
+                    } else if (backupExists) {
+                        allRestored = false
+                    }
+                }
+            }
+
+            if (versionRetired &&
+                allRestored &&
+                previousVersion != null &&
+                !Files.exists(versionFile.toPath(), LinkOption.NOFOLLOW_LINKS)
+            ) {
+                runCatching { versionFile.writeText(previousVersion, Charsets.UTF_8) }
+            }
+            throw e
+        }
+
+        runCatching { manifestBackup.delete() }
+        runCatching { baseShaBackup.delete() }
+        FeatherLaunch.clearPreparedDirectCache()
+        for (rec in records) {
+            if (Files.exists(rec.backupTarget.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                deleteRecursivelySafely(rec.backupTarget)
+            }
+        }
+        deleteRecursivelySafely(engineStaging)
+    }
+
     /**
      * Atomically swaps [staging] into `baseDir/rootfs` while preserving `/root` and `/data/ws`.
      * Verifies symlink safety (`NOFOLLOW_LINKS`) and every `renameTo()` return value, rolling back
@@ -1321,6 +2016,7 @@ class FeatherRuntimeDownloader(
         staging: File,
         manifestTemp: File,
         runtimeVersion: String,
+        baseLayerSha256: String? = null,
     ) {
         if (!Files.isDirectory(staging.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             throw IOException("Staged rootfs directory is missing or not a directory: ${staging.path}")
@@ -1333,6 +2029,9 @@ class FeatherRuntimeDownloader(
         val versionTemp = File(baseDir, "rootfs.version.tmp")
         val manifestFile = File(baseDir, "manifest.json")
         val manifestBackup = File(baseDir, "manifest.json.bak")
+        val baseShaFile = baseSha256FileInDir(baseDir)
+        val baseShaTemp = File(baseDir, "rootfs.base.sha256.tmp")
+        val baseShaBackup = File(baseDir, "rootfs.base.sha256.bak")
 
         val previousVersion = if (Files.isRegularFile(versionFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             runCatching { versionFile.readText(Charsets.UTF_8) }.getOrNull()
@@ -1348,6 +2047,7 @@ class FeatherRuntimeDownloader(
         var movedRootfsToRetired = false
         var movedStagingToRootfs = false
         var manifestCommitted = false
+        var baseShaCommitted = false
 
         // Retire version marker before mutating active rootfs.
         versionFile.delete()
@@ -1406,12 +2106,13 @@ class FeatherRuntimeDownloader(
                 restoredWsIntoNewRootfs = true
             }
 
-            // Prepare & sync versionTemp before overwriting manifestFile so a partial I/O failure
-            // cannot leave a mismatched manifest.json and rootfs.version behind.
-            FileOutputStream(versionTemp).use { out ->
-                out.write("$runtimeVersion\n".toByteArray(Charsets.UTF_8))
-                out.flush()
-                out.fd.sync()
+            // Prepare & sync versionTemp and baseShaTemp before overwriting manifestFile so a partial
+            // I/O failure cannot leave mismatched manifest.json, rootfs.base.sha256, and rootfs.version.
+            writeFileSynced(versionTemp, "$runtimeVersion\n")
+            if (baseLayerSha256 != null) {
+                writeFileSynced(baseShaTemp, "${baseLayerSha256.lowercase()}\n")
+            } else {
+                baseShaTemp.delete()
             }
 
             if (Files.isRegularFile(manifestFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
@@ -1424,12 +2125,29 @@ class FeatherRuntimeDownloader(
             } else {
                 manifestBackup.delete()
             }
+            if (Files.isRegularFile(baseShaFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                Files.copy(
+                    baseShaFile.toPath(),
+                    baseShaBackup.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+            } else {
+                baseShaBackup.delete()
+            }
 
             moveAtomically(manifestTemp, manifestFile)
             manifestCommitted = true
+            if (baseLayerSha256 != null) {
+                moveAtomically(baseShaTemp, baseShaFile)
+            } else {
+                baseShaFile.delete()
+            }
+            baseShaCommitted = true
             moveAtomically(versionTemp, versionFile)
         } catch (e: Throwable) {
             runCatching { versionTemp.delete() }
+            runCatching { baseShaTemp.delete() }
             if (manifestCommitted) {
                 if (Files.isRegularFile(manifestBackup.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                     runCatching { moveAtomically(manifestBackup, manifestFile) }
@@ -1438,6 +2156,15 @@ class FeatherRuntimeDownloader(
                 }
             } else {
                 runCatching { manifestBackup.delete() }
+            }
+            if (baseShaCommitted) {
+                if (Files.isRegularFile(baseShaBackup.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    runCatching { moveAtomically(baseShaBackup, baseShaFile) }
+                } else {
+                    runCatching { baseShaFile.delete() }
+                }
+            } else {
+                runCatching { baseShaBackup.delete() }
             }
             // Rollback cleanly and NEVER delete `retired` on failure.
             var returnedStaging = false
@@ -1500,28 +2227,53 @@ class FeatherRuntimeDownloader(
         }
 
         runCatching { manifestBackup.delete() }
+        runCatching { baseShaBackup.delete() }
         FeatherLaunch.clearPreparedDirectCache()
         if (Files.exists(retired.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             deleteRecursivelySafely(retired)
         }
     }
 
+    data class ExtractStats(
+        val lastExtractMs: Long,
+        val lastExtractBytes: Long,
+        val lastExtractEntries: Long,
+        val runtimeSchemaVersion: Int,
+        val baseLayerCached: Boolean,
+    ) {
+        companion object {
+            val EMPTY = ExtractStats(
+                lastExtractMs = 0L,
+                lastExtractBytes = 0L,
+                lastExtractEntries = 0L,
+                runtimeSchemaVersion = 1,
+                baseLayerCached = false,
+            )
+        }
+    }
+
     companion object {
-        const val RELEASE_TAG = "runtime-arm64-v8a-r16"
-        const val RUNTIME_VERSION = "r16-dsh0.2.2-rc.1-node24.22.1-ubuntu24.04.5-dcf4b109449b"
+        const val RELEASE_TAG = "runtime-arm64-v8a-r17"
+        const val RUNTIME_VERSION = "r17-dsh0.2.2-rc.1-node24.22.1-ubuntu24.04.5-8ae721a2da9f"
         const val DSH_VERSION = "0.2.2-rc.1"
         const val NODE_VERSION = "24.22.1"
 
         const val MANIFEST_URL =
-            "https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r16/manifest.json"
+            "https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r17/manifest.json"
         const val MANIFEST_SHA256 =
-            "a2b3438f54c85d72915ed0d055fd1451f331fd5286949eebc821f163d9aaa669"
+            "d0b5e7cc94063018afb4dd34621d5d1b234c187948b5b06e1356504f359c22a5"
 
         const val ROOTFS_URL =
-            "https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r16/rootfs-arm64-v8a.tar.zst"
+            "https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r17/base-arm64-v8a.tar.zst"
         const val ROOTFS_SHA256 =
-            "dcf4b109449b1caa3261fc958cc04359bc6ac42fb679b33155a68463eb18fe9e"
-        const val ROOTFS_SIZE_BYTES = 172733699L
+            "40890f0d1318a5fc2c7a9cb0d09ff12c945ff74f71fdfe14afe3944205776c8d"
+        const val ROOTFS_SIZE_BYTES = 170806360L
+        const val BASE_SIZE_BYTES = 93982537L
+        const val ENGINE_URL =
+            "https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r17/engine-arm64-v8a.tar.zst"
+        const val ENGINE_SHA256 =
+            "4d737e3001c3b846dd4c7ca85cd6fb4fb3070cf79c14ff89c6ce2e76e417082c"
+        const val ENGINE_SIZE_BYTES = 76823823L
 
         const val WORKSPACE_GUEST_PATH = "/data/ws"
 
@@ -1535,6 +2287,7 @@ class FeatherRuntimeDownloader(
         private const val PROGRESS_INTERVAL_BYTES = 256L * 1024L
         private const val EXTRACT_PROGRESS_INTERVAL_BYTES = 512L * 1024L
         private const val DEFAULT_UNCOMPRESSED_BYTES = 780L * 1024L * 1024L
+        private const val DEFAULT_ENGINE_UNCOMPRESSED_BYTES = 220L * 1024L * 1024L
         private const val MAX_REDIRECTS = 10
         const val DEFAULT_MAX_RETRIES = 5
         const val DEFAULT_RETRY_BASE_DELAY_MS = 650L
@@ -1543,6 +2296,8 @@ class FeatherRuntimeDownloader(
         private const val CONNECT_TIMEOUT_MS = 30_000
         private const val READ_TIMEOUT_MS = 60_000
         private const val HTTP_RANGE_NOT_SATISFIABLE = 416
+        private val SHA256_REGEX = Regex("[0-9a-fA-F]{64}")
+        private val ENGINE_SWAP_TARGETS = listOf("opt/dsh", "opt/dsh-go", "usr/local/bin/dsh")
         private val CONTENT_RANGE_REGEX = Regex(
             "^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$",
             RegexOption.IGNORE_CASE,
@@ -1560,11 +2315,50 @@ class FeatherRuntimeDownloader(
 
         fun runtimeDir(context: Context): File = File(context.filesDir, "runtime")
 
-        fun rootfsDir(context: Context): File = File(runtimeDir(context), "rootfs")
+        fun rootfsDir(context: Context): File = rootfsDirInDir(runtimeDir(context))
 
-        fun manifestFile(context: Context): File = File(runtimeDir(context), "manifest.json")
+        fun manifestFile(context: Context): File = manifestFileInDir(runtimeDir(context))
 
-        fun versionFile(context: Context): File = File(runtimeDir(context), "rootfs.version")
+        fun versionFile(context: Context): File = versionFileInDir(runtimeDir(context))
+
+        fun baseSha256File(context: Context): File = baseSha256FileInDir(runtimeDir(context))
+
+        fun extractStatsFile(context: Context): File = extractStatsFileInDir(runtimeDir(context))
+
+        internal fun rootfsDirInDir(baseDir: File): File = File(baseDir, "rootfs")
+
+        internal fun manifestFileInDir(baseDir: File): File = File(baseDir, "manifest.json")
+
+        internal fun versionFileInDir(baseDir: File): File = File(baseDir, "rootfs.version")
+
+        internal fun baseSha256FileInDir(baseDir: File): File = File(baseDir, "rootfs.base.sha256")
+
+        internal fun extractStatsFileInDir(baseDir: File): File = File(baseDir, "extract-stats.json")
+
+        internal fun defaultNativeExtractVerified(
+            archiveFile: File,
+            destDir: File,
+            expectedSha256Hex: String?,
+            workers: Int,
+            isCancelled: () -> Boolean,
+            onProgress: (readBytes: Long, totalBytes: Long, entries: Long) -> Unit,
+        ): ArchiveExtractMetrics {
+            val stats = NativeExtractor.extractZstdTarVerified(
+                archiveFile = archiveFile,
+                destDir = destDir,
+                expectedSha256Hex = expectedSha256Hex,
+                workerThreads = workers,
+                isCancelled = isCancelled,
+                onProgress = onProgress,
+            )
+            val extractedBytes = stats.uncompressedBytes.takeIf { it > 0L }
+                ?: stats.bytesRead.coerceAtLeast(0L)
+            return ArchiveExtractMetrics(
+                elapsedMs = stats.elapsedMs.coerceAtLeast(0L),
+                extractedBytes = extractedBytes,
+                entriesExtracted = stats.entriesExtracted.coerceAtLeast(0L),
+            )
+        }
 
         internal fun rootfsPartFile(
             baseDir: File,
@@ -1662,18 +2456,75 @@ class FeatherRuntimeDownloader(
             )
         }.getOrNull()
 
-        fun installedVersion(context: Context): String? {
-            val rootfs = rootfsDir(context)
-            val version = versionFile(context)
-            val manifest = manifestFile(context)
-            if (!rootfs.isDirectory || !version.isFile || !manifest.isFile) return null
+        fun installedVersion(context: Context): String? = installedVersionInDir(runtimeDir(context))
+
+        internal fun installedVersionInDir(baseDir: File): String? {
+            val rootfs = rootfsDirInDir(baseDir)
+            val version = versionFileInDir(baseDir)
+            val manifest = manifestFileInDir(baseDir)
+            if (!Files.isDirectory(rootfs.toPath(), LinkOption.NOFOLLOW_LINKS) ||
+                !Files.isRegularFile(version.toPath(), LinkOption.NOFOLLOW_LINKS) ||
+                !Files.isRegularFile(manifest.toPath(), LinkOption.NOFOLLOW_LINKS)
+            ) {
+                return null
+            }
             return runCatching { version.readText(Charsets.UTF_8).trim().ifEmpty { null } }.getOrNull()
         }
 
-        fun loadInstalledManifest(context: Context): FeatherManifest? {
-            val file = manifestFile(context)
-            if (!file.isFile) return null
+        fun loadInstalledManifest(context: Context): FeatherManifest? =
+            loadInstalledManifestInDir(runtimeDir(context))
+
+        internal fun loadInstalledManifestInDir(baseDir: File): FeatherManifest? {
+            val file = manifestFileInDir(baseDir)
+            if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
             return runCatching { FeatherManifest.load(file) }.getOrNull()
+        }
+
+        internal fun installedBaseSha256InDir(baseDir: File): String? {
+            val file = baseSha256FileInDir(baseDir)
+            if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
+            val text = runCatching { file.readText(Charsets.UTF_8).trim().lowercase() }.getOrNull() ?: return null
+            return text.takeIf { SHA256_REGEX.matches(it) }
+        }
+
+        internal fun persistExtractStatsInDir(baseDir: File, stats: ExtractStats) {
+            baseDir.mkdirs()
+            val target = extractStatsFileInDir(baseDir)
+            val tmp = File(baseDir, "extract-stats.json.tmp")
+            val json = JSONObject().apply {
+                put("lastExtractMs", stats.lastExtractMs.coerceAtLeast(0L))
+                put("lastExtractBytes", stats.lastExtractBytes.coerceAtLeast(0L))
+                put("lastExtractEntries", stats.lastExtractEntries.coerceAtLeast(0L))
+                put("runtimeSchemaVersion", stats.runtimeSchemaVersion.coerceAtLeast(1))
+                put("baseLayerCached", stats.baseLayerCached)
+            }
+            try {
+                FileOutputStream(tmp).use { out ->
+                    out.write((json.toString() + "\n").toByteArray(Charsets.UTF_8))
+                    out.flush()
+                    out.fd.sync()
+                }
+                moveAtomically(tmp, target)
+            } finally {
+                tmp.delete()
+            }
+        }
+
+        fun loadExtractStats(context: Context): ExtractStats? = loadExtractStatsInDir(runtimeDir(context))
+
+        internal fun loadExtractStatsInDir(baseDir: File): ExtractStats? {
+            val file = extractStatsFileInDir(baseDir)
+            if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
+            return runCatching {
+                val json = JSONObject(file.readText(Charsets.UTF_8))
+                ExtractStats(
+                    lastExtractMs = json.optLong("lastExtractMs", 0L).coerceAtLeast(0L),
+                    lastExtractBytes = json.optLong("lastExtractBytes", 0L).coerceAtLeast(0L),
+                    lastExtractEntries = json.optLong("lastExtractEntries", 0L).coerceAtLeast(0L),
+                    runtimeSchemaVersion = json.optInt("runtimeSchemaVersion", 1).coerceAtLeast(1),
+                    baseLayerCached = json.optBoolean("baseLayerCached", false),
+                )
+            }.getOrNull()
         }
 
         /**

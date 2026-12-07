@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 /* =========================================================================
@@ -158,6 +159,238 @@ static int ftruncate_retry(int fd, off_t length) {
         rc = ftruncate(fd, length);
     } while (rc < 0 && errno == EINTR);
     return rc;
+}
+
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0ULL;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+/* =========================================================================
+ * Zero-Dependency FIPS 180-4 Streaming SHA-256
+ * ========================================================================= */
+
+static const uint32_t kSha256K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+    0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+    0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+    0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+    0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+static inline uint32_t sha256_rotr32(uint32_t x, unsigned n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static inline uint32_t sha256_load_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24u) |
+           ((uint32_t)p[1] << 16u) |
+           ((uint32_t)p[2] << 8u)  |
+           ((uint32_t)p[3]);
+}
+
+static inline void sha256_store_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24u) & 0xFFu);
+    p[1] = (uint8_t)((v >> 16u) & 0xFFu);
+    p[2] = (uint8_t)((v >> 8u) & 0xFFu);
+    p[3] = (uint8_t)(v & 0xFFu);
+}
+
+static void sha256_compress(uint32_t state[8], const uint8_t block[64]) {
+    uint32_t w[64];
+    for (size_t i = 0; i < 16u; i++) {
+        w[i] = sha256_load_be32(block + i * 4u);
+    }
+    for (size_t i = 16u; i < 64u; i++) {
+        uint32_t s0 = sha256_rotr32(w[i - 15u], 7u) ^ sha256_rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
+        uint32_t s1 = sha256_rotr32(w[i - 2u], 17u) ^ sha256_rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
+        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+
+    uint32_t a = state[0];
+    uint32_t b = state[1];
+    uint32_t c = state[2];
+    uint32_t d = state[3];
+    uint32_t e = state[4];
+    uint32_t f = state[5];
+    uint32_t g = state[6];
+    uint32_t h = state[7];
+
+    for (size_t i = 0; i < 64u; i++) {
+        uint32_t S1 = sha256_rotr32(e, 6u) ^ sha256_rotr32(e, 11u) ^ sha256_rotr32(e, 25u);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = h + S1 + ch + kSha256K[i] + w[i];
+        uint32_t S0 = sha256_rotr32(a, 2u) ^ sha256_rotr32(a, 13u) ^ sha256_rotr32(a, 22u);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t temp2 = S0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + temp1;
+        d = c;
+        c = b;
+        b = a;
+        a = temp1 + temp2;
+    }
+
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+
+void feather_sha256_init(feather_sha256_ctx_t *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->state[0] = 0x6a09e667u;
+    ctx->state[1] = 0xbb67ae85u;
+    ctx->state[2] = 0x3c6ef372u;
+    ctx->state[3] = 0xa54ff53au;
+    ctx->state[4] = 0x510e527fu;
+    ctx->state[5] = 0x9b05688cu;
+    ctx->state[6] = 0x1f83d9abu;
+    ctx->state[7] = 0x5be0cd19u;
+    ctx->total_bytes = 0ULL;
+    ctx->block_len = 0u;
+}
+
+void feather_sha256_update(feather_sha256_ctx_t *ctx, const void *data, size_t len) {
+    if (ctx == NULL || data == NULL || len == 0u) {
+        return;
+    }
+    const uint8_t *p = (const uint8_t *)data;
+    ctx->total_bytes += (uint64_t)len;
+
+    if (ctx->block_len > 0u) {
+        size_t need = 64u - ctx->block_len;
+        if (len < need) {
+            memcpy(ctx->block + ctx->block_len, p, len);
+            ctx->block_len += len;
+            return;
+        }
+        memcpy(ctx->block + ctx->block_len, p, need);
+        sha256_compress(ctx->state, ctx->block);
+        ctx->block_len = 0u;
+        p += need;
+        len -= need;
+    }
+
+    while (len >= 64u) {
+        sha256_compress(ctx->state, p);
+        p += 64u;
+        len -= 64u;
+    }
+
+    if (len > 0u) {
+        memcpy(ctx->block, p, len);
+        ctx->block_len = len;
+    }
+}
+
+void feather_sha256_final(feather_sha256_ctx_t *ctx, uint8_t digest_out[32]) {
+    if (ctx == NULL || digest_out == NULL) {
+        return;
+    }
+    uint64_t bit_len = ctx->total_bytes * 8ULL;
+
+    ctx->block[ctx->block_len++] = 0x80u;
+    if (ctx->block_len > 56u) {
+        if (ctx->block_len < 64u) {
+            memset(ctx->block + ctx->block_len, 0, 64u - ctx->block_len);
+        }
+        sha256_compress(ctx->state, ctx->block);
+        ctx->block_len = 0u;
+    }
+    if (ctx->block_len < 56u) {
+        memset(ctx->block + ctx->block_len, 0, 56u - ctx->block_len);
+    }
+    sha256_store_be32(ctx->block + 56u, (uint32_t)(bit_len >> 32u));
+    sha256_store_be32(ctx->block + 60u, (uint32_t)(bit_len & 0xFFFFFFFFu));
+    sha256_compress(ctx->state, ctx->block);
+
+    for (size_t i = 0; i < 8u; i++) {
+        sha256_store_be32(digest_out + i * 4u, ctx->state[i]);
+    }
+    ctx->block_len = 0u;
+}
+
+void feather_sha256_to_hex(const uint8_t digest[32], char hex_out[65]) {
+    static const char kHex[] = "0123456789abcdef";
+    if (digest == NULL || hex_out == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < 32u; i++) {
+        hex_out[i * 2u] = kHex[(digest[i] >> 4u) & 0x0Fu];
+        hex_out[i * 2u + 1u] = kHex[digest[i] & 0x0Fu];
+    }
+    hex_out[64] = '\0';
+}
+
+static int sha256_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') {
+        return (int)(c - '0');
+    }
+    if (c >= 'a' && c <= 'f') {
+        return (int)(c - 'a' + 10);
+    }
+    if (c >= 'A' && c <= 'F') {
+        return (int)(c - 'A' + 10);
+    }
+    return -1;
+}
+
+static int sha256_parse_hex(const char *hex, uint8_t out[32]) {
+    if (hex == NULL || out == NULL) {
+        return -1;
+    }
+    for (size_t i = 0; i < 32u; i++) {
+        char c0 = hex[i * 2u];
+        if (c0 == '\0') {
+            return -1;
+        }
+        char c1 = hex[i * 2u + 1u];
+        if (c1 == '\0') {
+            return -1;
+        }
+        int hi = sha256_hex_nibble(c0);
+        int lo = sha256_hex_nibble(c1);
+        if (hi < 0 || lo < 0) {
+            return -1;
+        }
+        out[i] = (uint8_t)(((unsigned)hi << 4u) | (unsigned)lo);
+    }
+    if (hex[64] != '\0') {
+        return -1;
+    }
+    return 0;
+}
+
+static int sha256_digest_equal_ct(const uint8_t a[32], const uint8_t b[32]) {
+    volatile uint8_t diff = 0u;
+    for (size_t i = 0; i < 32u; i++) {
+        diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
+    }
+    return diff == 0u;
 }
 
 /* =========================================================================
@@ -1620,6 +1853,18 @@ static int ensure_dir(extract_ctx_t *ctx, const char *dir_path, size_t dir_len) 
                     set_error(ctx->err_buf, ctx->err_buf_len, "Non-directory path component exists at '%s'", buf);
                     return FEATHER_EXTRACT_ERR_IO;
                 }
+                if ((st.st_mode & 0700) != 0700) {
+                    /* Existing read-only directory (e.g. from Layer 1): temporarily allow owner rwx and restore later. */
+                    int dfd = open_retry(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+                    if (dfd >= 0) {
+                        (void)fchmod_retry(dfd, (mode_t)((st.st_mode & 0777) | 0700));
+                        close(dfd);
+                        if (deferred_dir_push(&ctx->deferred_dirs, buf, pos, (mode_t)(st.st_mode & 07777)) != 0) {
+                            set_error(ctx->err_buf, ctx->err_buf_len, "Out of memory recording existing dir mode");
+                            return FEATHER_EXTRACT_ERR_OOM;
+                        }
+                    }
+                }
                 if (strset_add(&ctx->created_dirs, buf, pos) < 0 ||
                     strset_add(&ctx->written_paths, buf, pos) < 0) {
                     set_error(ctx->err_buf, ctx->err_buf_len, "Out of memory tracking existing directory");
@@ -2166,10 +2411,18 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
             return FEATHER_EXTRACT_ERR_OOM;
         }
         if (!ctx->fresh_root || added == 0) {
-            /* Path existed previously or may be in flight; flush pool and unlink safely first. */
-            rc = writer_pool_flush(&ctx->pool, ctx->err_buf, ctx->err_buf_len);
-            if (rc != FEATHER_EXTRACT_OK) {
-                return rc;
+            /*
+             * Flush writer pool only when this path was already touched in the
+             * current extraction (added == 0); pre-existing files/symlinks on a
+             * non-fresh root (e.g. Schema-2 Layer 2 overlay) can be unlinked
+             * safely without serializing parallel small-file workers, while
+             * pre-existing directories flush inside delete_if_exists_always().
+             */
+            if (added == 0) {
+                rc = writer_pool_flush(&ctx->pool, ctx->err_buf, ctx->err_buf_len);
+                if (rc != FEATHER_EXTRACT_OK) {
+                    return rc;
+                }
             }
             rc = delete_if_exists_always(ctx, target, target_len);
             if (rc != FEATHER_EXTRACT_OK) {
@@ -2490,10 +2743,28 @@ int feather_extract_zstd_tar(
     if (err_buf != NULL && err_buf_len > 0) {
         err_buf[0] = '\0';
     }
+    if (stats_out != NULL) {
+        memset(stats_out, 0, sizeof(*stats_out));
+    }
     if (archive_path == NULL || archive_path[0] == '\0' || dest_dir == NULL || dest_dir[0] == '\0') {
         set_error(err_buf, err_buf_len, "archive_path and dest_dir must be non-empty");
         return FEATHER_EXTRACT_ERR_INVALID_ARG;
     }
+
+    int has_expected_sha256 = 0;
+    uint8_t expected_digest[32];
+    char expected_hex_norm[65];
+    expected_hex_norm[0] = '\0';
+    if (options != NULL && options->expected_sha256_hex != NULL) {
+        if (sha256_parse_hex(options->expected_sha256_hex, expected_digest) != 0) {
+            set_error(err_buf, err_buf_len, "Invalid expected_sha256_hex: must be 64 hex characters");
+            return FEATHER_EXTRACT_ERR_INVALID_ARG;
+        }
+        feather_sha256_to_hex(expected_digest, expected_hex_norm);
+        has_expected_sha256 = 1;
+    }
+
+    uint64_t start_ms = monotonic_ms();
 
     int worker_threads = (options != NULL) ? options->worker_threads : DEFAULT_WORKER_THREADS;
     uint64_t progress_interval = (options != NULL && options->progress_interval_bytes > 0)
@@ -2508,6 +2779,10 @@ int feather_extract_zstd_tar(
     ctx.err_buf = err_buf;
     ctx.err_buf_len = err_buf_len;
     writer_pool_init_struct(&ctx.pool, worker_threads);
+
+    feather_sha256_ctx_t sha_ctx;
+    feather_sha256_init(&sha_ctx);
+    int sha_finalized = 0;
 
     int archive_fd = -1;
     ZSTD_DStream *dstream = NULL;
@@ -2618,6 +2893,7 @@ int feather_extract_zstd_tar(
         }
 
         saw_input = 1;
+        feather_sha256_update(&sha_ctx, in_buf, (size_t)nread);
         ctx.stats.bytes_read += (uint64_t)nread;
 
         if (progress_cb != NULL &&
@@ -2676,6 +2952,12 @@ int feather_extract_zstd_tar(
         }
     }
 
+    /* Finalize full-file SHA-256 across all bytes read from archive_path */
+    uint8_t computed_digest[32];
+    feather_sha256_final(&sha_ctx, computed_digest);
+    sha_finalized = 1;
+    feather_sha256_to_hex(computed_digest, ctx.stats.computed_sha256);
+
     if (!saw_input) {
         set_error(err_buf, err_buf_len, "Empty zstd archive");
         status = FEATHER_EXTRACT_ERR_ZSTD;
@@ -2698,6 +2980,18 @@ int feather_extract_zstd_tar(
         goto cleanup;
     }
 
+    if (has_expected_sha256 && !sha256_digest_equal_ct(computed_digest, expected_digest)) {
+        set_error(
+            err_buf,
+            err_buf_len,
+            "Archive SHA-256 mismatch: expected %s, got %s",
+            expected_hex_norm,
+            ctx.stats.computed_sha256
+        );
+        status = FEATHER_EXTRACT_ERR_CHECKSUM;
+        goto cleanup;
+    }
+
     /* Final cancellation check before committing deferred directory permissions */
     if (progress_cb != NULL) {
         if (progress_cb(ctx.stats.bytes_read, ctx.stats.total_bytes, ctx.stats.entries_extracted, progress_user_data) != 0) {
@@ -2710,6 +3004,12 @@ int feather_extract_zstd_tar(
     apply_deferred_dir_modes(&ctx);
 
 cleanup:
+    if (!sha_finalized) {
+        uint8_t partial_digest[32];
+        feather_sha256_final(&sha_ctx, partial_digest);
+        feather_sha256_to_hex(partial_digest, ctx.stats.computed_sha256);
+        sha_finalized = 1;
+    }
     if (ctx.large_fd >= 0) {
         close(ctx.large_fd);
         ctx.large_fd = -1;
@@ -2739,6 +3039,11 @@ cleanup:
     free(in_buf);
     if (archive_fd >= 0) {
         close(archive_fd);
+    }
+
+    {
+        uint64_t end_ms = monotonic_ms();
+        ctx.stats.elapsed_ms = (end_ms >= start_ms) ? (end_ms - start_ms) : 0ULL;
     }
 
     if (stats_out != NULL) {

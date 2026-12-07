@@ -1287,6 +1287,9 @@ static void test_benchmark_20mb_5000_files(void) {
     ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
     ASSERT_EQ_INT(5000, stats.files_written);
     ASSERT_EQ_INT(100, stats.dirs_created);
+    ASSERT_EQ_INT(64, (int)strlen(stats.computed_sha256));
+    ASSERT_TRUE(stats.bytes_read == (uint64_t)zst_st.st_size);
+    ASSERT_TRUE(stats.uncompressed_bytes == (uint64_t)uncompressed_tar_len);
 
     /* Spot-check extracted large blob (b == 4 is still in large_blob) & small files */
     snprintf(p, sizeof(p), "%s/usr/lib/libblob_4.so", root);
@@ -1570,6 +1573,461 @@ static void test_readonly_0555_dir_replacement_suid_modes_and_strict_pax_size(vo
     rm_rf_test(tmp);
 }
 
+/* =========================================================================
+ * Test 20: FIPS 180-4 SHA-256 Known-Answer Vectors & Multi-Chunk Streaming
+ * ========================================================================= */
+
+static void compute_sha256_hex_buf(const void *data, size_t len, char out_hex[65]) {
+    feather_sha256_ctx_t ctx;
+    uint8_t digest[32];
+    feather_sha256_init(&ctx);
+    feather_sha256_update(&ctx, data, len);
+    feather_sha256_final(&ctx, digest);
+    feather_sha256_to_hex(digest, out_hex);
+}
+
+static void compute_sha256_hex_file(const char *path, char out_hex[65]) {
+    size_t sz = 0;
+    char *raw = read_file_all(path, &sz);
+    ASSERT_TRUE(raw != NULL);
+    compute_sha256_hex_buf(raw, sz, out_hex);
+    free(raw);
+}
+
+static void test_sha256_fips_180_4_vectors(void) {
+    char hex[65];
+
+    /* 1. Empty string "" */
+    compute_sha256_hex_buf("", 0u, hex);
+    ASSERT_TRUE(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+
+    /* 2. NIST "abc" */
+    compute_sha256_hex_buf("abc", 3u, hex);
+    ASSERT_TRUE(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+
+    /* 3. NIST 448-bit (56-byte) two-block boundary vector */
+    static const char kNist56[] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    compute_sha256_hex_buf(kNist56, strlen(kNist56), hex);
+    ASSERT_TRUE(strcmp(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") == 0);
+
+    /* 4. NIST 896-bit (112-byte) multi-block vector */
+    static const char kNist112[] =
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+        "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    compute_sha256_hex_buf(kNist112, strlen(kNist112), hex);
+    ASSERT_TRUE(strcmp(hex, "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1") == 0);
+
+    /* 5. Exact padding boundary lengths: 55, 56, 63, 64, 65 bytes of 'a' */
+    char a65[65];
+    memset(a65, 'a', sizeof(a65));
+    compute_sha256_hex_buf(a65, 55u, hex);
+    ASSERT_TRUE(strcmp(hex, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318") == 0);
+    compute_sha256_hex_buf(a65, 56u, hex);
+    ASSERT_TRUE(strcmp(hex, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a") == 0);
+    compute_sha256_hex_buf(a65, 63u, hex);
+    ASSERT_TRUE(strcmp(hex, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34") == 0);
+    compute_sha256_hex_buf(a65, 64u, hex);
+    ASSERT_TRUE(strcmp(hex, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb") == 0);
+    compute_sha256_hex_buf(a65, 65u, hex);
+    ASSERT_TRUE(strcmp(hex, "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0") == 0);
+
+    /* 6. NIST 1,000,000 repetitions of 'a' (single shot + irregular multi-chunk streaming) */
+    const size_t one_million = 1000000u;
+    uint8_t *million_a = (uint8_t *)malloc(one_million);
+    ASSERT_TRUE(million_a != NULL);
+    memset(million_a, 'a', one_million);
+
+    compute_sha256_hex_buf(million_a, one_million, hex);
+    ASSERT_TRUE(strcmp(hex, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0") == 0);
+
+    static const size_t kChunkSchedule[] = { 1u, 3u, 7u, 13u, 55u, 56u, 63u, 64u, 65u, 127u, 131u, 4093u };
+    feather_sha256_ctx_t stream_ctx;
+    feather_sha256_init(&stream_ctx);
+    size_t off = 0;
+    size_t sched_idx = 0;
+    while (off < one_million) {
+        size_t take = kChunkSchedule[sched_idx % (sizeof(kChunkSchedule) / sizeof(kChunkSchedule[0]))];
+        if (take > one_million - off) {
+            take = one_million - off;
+        }
+        feather_sha256_update(&stream_ctx, million_a + off, take);
+        off += take;
+        sched_idx++;
+    }
+    uint8_t stream_digest[32];
+    feather_sha256_final(&stream_ctx, stream_digest);
+    feather_sha256_to_hex(stream_digest, hex);
+    ASSERT_TRUE(strcmp(hex, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0") == 0);
+
+    free(million_a);
+}
+
+/* =========================================================================
+ * Test 21: Fused Streaming SHA-256 Verification, Invalid Hex & Trailing Bytes
+ * ========================================================================= */
+
+static void test_fused_sha256_verification_and_trailing_bytes(void) {
+    char tmp[256], arc[512], root[512], err[384], expected_hex[65], upper_hex[65];
+    make_temp_dir(tmp, sizeof(tmp));
+    snprintf(arc, sizeof(arc), "%s/verified.tar.zst", tmp);
+
+    /* Build realistic archive with extra trailing tar zero-padding after EOF blocks */
+    bytebuf_t tar;
+    bb_init(&tar);
+    tar_add_dir(&tar, "opt", 0755);
+    tar_add_file_str(&tar, "opt/hello.txt", "fused-sha256-payload", 0644);
+    tar_add_eof(&tar);
+    bb_append_zeros(&tar, 64u * 1024u); /* trailing tar padding after EOF */
+    write_tar_as_zst(arc, &tar);
+    bb_free(&tar);
+
+    compute_sha256_hex_file(arc, expected_hex);
+    for (size_t i = 0; i < 64u; i++) {
+        char c = expected_hex[i];
+        upper_hex[i] = (c >= 'a' && c <= 'f') ? (char)(c - 'a' + 'A') : c;
+    }
+    upper_hex[64] = '\0';
+
+    /* 1. Unverified extraction still computes exact lowercase SHA-256 and elapsed_ms */
+    {
+        snprintf(root, sizeof(root), "%s/r_unverified", tmp);
+        feather_extract_stats_t stats;
+        int rc = feather_extract_zstd_tar(arc, root, NULL, &stats, err, sizeof(err));
+        ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+        ASSERT_TRUE(strcmp(stats.computed_sha256, expected_hex) == 0);
+        ASSERT_TRUE(stats.bytes_read > 0);
+        ASSERT_TRUE(stats.uncompressed_bytes > 64u * 1024u);
+        ASSERT_EQ_INT(2, stats.entries_extracted);
+    }
+
+    /* 2. Exact lowercase expected_sha256_hex succeeds */
+    {
+        snprintf(root, sizeof(root), "%s/r_lower", tmp);
+        feather_extract_options_t opts = {
+            .worker_threads = 2,
+            .progress_interval_bytes = 0,
+            .progress_cb = NULL,
+            .progress_user_data = NULL,
+            .expected_sha256_hex = expected_hex
+        };
+        feather_extract_stats_t stats;
+        int rc = feather_extract_zstd_tar(arc, root, &opts, &stats, err, sizeof(err));
+        ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+        ASSERT_TRUE(strcmp(stats.computed_sha256, expected_hex) == 0);
+    }
+
+    /* 3. Case-insensitive UPPERCASE expected_sha256_hex succeeds, computed_sha256 stays lowercase */
+    {
+        snprintf(root, sizeof(root), "%s/r_upper", tmp);
+        feather_extract_options_t opts = {
+            .worker_threads = 2,
+            .progress_interval_bytes = 0,
+            .progress_cb = NULL,
+            .progress_user_data = NULL,
+            .expected_sha256_hex = upper_hex
+        };
+        feather_extract_stats_t stats;
+        int rc = feather_extract_zstd_tar(arc, root, &opts, &stats, err, sizeof(err));
+        ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+        ASSERT_TRUE(strcmp(stats.computed_sha256, expected_hex) == 0);
+    }
+
+    /* 4. Single-nibble mismatch (both last char and first char) returns FEATHER_EXTRACT_ERR_CHECKSUM */
+    {
+        char wrong_last[65];
+        memcpy(wrong_last, expected_hex, 65);
+        wrong_last[63] = (wrong_last[63] == '0') ? '1' : '0';
+
+        snprintf(root, sizeof(root), "%s/r_mismatch_last", tmp);
+        feather_extract_options_t opts = {
+            .worker_threads = 2,
+            .expected_sha256_hex = wrong_last
+        };
+        feather_extract_stats_t stats;
+        int rc = feather_extract_zstd_tar(arc, root, &opts, &stats, err, sizeof(err));
+        ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_CHECKSUM, rc);
+        ASSERT_TRUE(strstr(err, "SHA-256 mismatch") != NULL);
+        ASSERT_TRUE(strstr(err, wrong_last) != NULL);
+        ASSERT_TRUE(strstr(err, expected_hex) != NULL);
+        ASSERT_TRUE(strcmp(stats.computed_sha256, expected_hex) == 0);
+
+        char wrong_first[65];
+        memcpy(wrong_first, expected_hex, 65);
+        wrong_first[0] = (wrong_first[0] == 'a') ? 'b' : 'a';
+        opts.expected_sha256_hex = wrong_first;
+        snprintf(root, sizeof(root), "%s/r_mismatch_first", tmp);
+        rc = feather_extract_zstd_tar(arc, root, &opts, &stats, err, sizeof(err));
+        ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_CHECKSUM, rc);
+        ASSERT_TRUE(strstr(err, "SHA-256 mismatch") != NULL);
+    }
+
+    /* 5. Malformed expected_sha256_hex rejected upfront with FEATHER_EXTRACT_ERR_INVALID_ARG */
+    {
+        static const char *kBadHex[] = {
+            "",
+            "abc",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",     /* 63 chars */
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",   /* 65 chars */
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg",    /* non-hex 'g' */
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde "     /* trailing space */
+        };
+        for (size_t i = 0; i < sizeof(kBadHex) / sizeof(kBadHex[0]); i++) {
+            snprintf(root, sizeof(root), "%s/r_badhex_%zu", tmp, i);
+            feather_extract_options_t opts = { .expected_sha256_hex = kBadHex[i] };
+            int rc = feather_extract_zstd_tar(arc, root, &opts, NULL, err, sizeof(err));
+            ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_INVALID_ARG, rc);
+            ASSERT_TRUE(!file_exists_lstat(root));
+        }
+    }
+
+    /* 6. Valid Zstd skippable frame appended after tar frame: full-file SHA-256 includes trailing frame */
+    {
+        char skip_arc[512], skip_hex[65];
+        snprintf(skip_arc, sizeof(skip_arc), "%s/with_skippable.tar.zst", tmp);
+
+        size_t base_sz = 0;
+        char *base_raw = read_file_all(arc, &base_sz);
+        ASSERT_TRUE(base_raw != NULL);
+
+        bytebuf_t combined;
+        bb_init(&combined);
+        bb_append(&combined, base_raw, base_sz);
+        free(base_raw);
+        /* RFC 8878 Zstd skippable frame: magic 0x184D2A50 (LE) + size 16 (LE) + 16 payload bytes */
+        static const uint8_t kSkipFrame[24] = {
+            0x50, 0x2A, 0x4D, 0x18,
+            0x10, 0x00, 0x00, 0x00,
+            'F', 'E', 'A', 'T', 'H', 'E', 'R', '-', 'T', 'R', 'A', 'I', 'L', 'E', 'R', '!'
+        };
+        bb_append(&combined, kSkipFrame, sizeof(kSkipFrame));
+        write_file_all(skip_arc, combined.data, combined.len, 0644);
+        bb_free(&combined);
+
+        compute_sha256_hex_file(skip_arc, skip_hex);
+        ASSERT_TRUE(strcmp(skip_hex, expected_hex) != 0);
+
+        /* Passing pre-trailer hash MUST fail with FEATHER_EXTRACT_ERR_CHECKSUM */
+        snprintf(root, sizeof(root), "%s/r_skip_fail", tmp);
+        feather_extract_options_t opts_old = { .expected_sha256_hex = expected_hex };
+        feather_extract_stats_t stats;
+        int rc = feather_extract_zstd_tar(skip_arc, root, &opts_old, &stats, err, sizeof(err));
+        ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_CHECKSUM, rc);
+        ASSERT_TRUE(strcmp(stats.computed_sha256, skip_hex) == 0);
+
+        /* Passing exact full-file hash (including skippable trailer) MUST succeed */
+        snprintf(root, sizeof(root), "%s/r_skip_ok", tmp);
+        feather_extract_options_t opts_full = { .expected_sha256_hex = skip_hex };
+        rc = feather_extract_zstd_tar(skip_arc, root, &opts_full, &stats, err, sizeof(err));
+        ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+        ASSERT_TRUE(strcmp(stats.computed_sha256, skip_hex) == 0);
+    }
+
+    /* 7. Trailing non-Zstd garbage bytes after valid frame MUST fail cleanly */
+    {
+        char junk_arc[512];
+        snprintf(junk_arc, sizeof(junk_arc), "%s/with_junk.tar.zst", tmp);
+
+        size_t base_sz = 0;
+        char *base_raw = read_file_all(arc, &base_sz);
+        ASSERT_TRUE(base_raw != NULL);
+        bytebuf_t combined;
+        bb_init(&combined);
+        bb_append(&combined, base_raw, base_sz);
+        free(base_raw);
+        static const uint8_t kJunk[8] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04 };
+        bb_append(&combined, kJunk, sizeof(kJunk));
+        write_file_all(junk_arc, combined.data, combined.len, 0644);
+        bb_free(&combined);
+
+        snprintf(root, sizeof(root), "%s/r_junk", tmp);
+        feather_extract_options_t opts = { .expected_sha256_hex = expected_hex };
+        int rc = feather_extract_zstd_tar(junk_arc, root, &opts, NULL, err, sizeof(err));
+        ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_ZSTD, rc);
+    }
+
+    rm_rf_test(tmp);
+}
+
+/* =========================================================================
+ * Test 22: Schema-2 Two-Layer Sequential Extraction (Base + Engine Overlay)
+ * ========================================================================= */
+
+static void test_schema2_two_layer_extraction(void) {
+    char tmp[256], base_arc[512], engine_arc[512], root[512], p[1024], err[384];
+    char base_sha[65], engine_sha[65];
+    make_temp_dir(tmp, sizeof(tmp));
+    snprintf(base_arc, sizeof(base_arc), "%s/base-arm64-v8a.tar.zst", tmp);
+    snprintf(engine_arc, sizeof(engine_arc), "%s/engine-arm64-v8a.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/rootfs.staging", tmp);
+
+    /* Layer 1: Base OS + Node + usr-merge symlinks + preexisting files/ro dirs */
+    {
+        bytebuf_t tar;
+        bb_init(&tar);
+        tar_add_dir(&tar, "usr", 0755);
+        tar_add_dir(&tar, "usr/lib", 0755);
+        tar_add_dir(&tar, "usr/bin", 0755);
+        tar_add_dir(&tar, "usr/local", 0755);
+        tar_add_dir(&tar, "usr/local/bin", 0755);
+        tar_add_dir(&tar, "opt", 0755);
+        tar_add_dir(&tar, "etc", 0755);
+        tar_add_symlink(&tar, "lib", "usr/lib");
+        tar_add_symlink(&tar, "bin", "usr/bin");
+        tar_add_file_str(&tar, "usr/lib/libc.so.6", "BASE-LIBC", 0755);
+        tar_add_file_str(&tar, "usr/bin/node", "#!/bin/sh\necho v24.22.1\n", 0755);
+        tar_add_file_str(&tar, "etc/ca-certificates.crt", "BASE-CERTS", 0644);
+        /* Preexisting files & 0555 directories that Layer 2 will overlay/replace */
+        tar_add_dir(&tar, "opt/dsh", 0755);
+        tar_add_file_str(&tar, "opt/dsh/version.txt", "old-r16", 0644);
+        tar_add_dir(&tar, "opt/dsh/stale_dir", 0555);
+        tar_add_file_str(&tar, "opt/dsh/stale_dir/old.txt", "stale", 0444);
+        tar_add_file_str(&tar, "usr/local/bin/dsh", "old-dsh-launcher", 0755);
+        tar_add_dir(&tar, "usr/share/ro_plugins", 0555);
+        tar_add_file_str(&tar, "usr/share/ro_plugins/base.json", "{\"layer\":1}", 0444);
+        tar_add_eof(&tar);
+        write_tar_as_zst(base_arc, &tar);
+        bb_free(&tar);
+    }
+
+    /* Layer 2: Engine overlay (/opt/dsh, /opt/dsh-go, /usr/local/bin/dsh, usr-merge lib/ file, 300 small files + 1 large file) */
+    const size_t large_sz = 300u * 1024u;
+    uint8_t *large_bin = (uint8_t *)malloc(large_sz);
+    ASSERT_TRUE(large_bin != NULL);
+    for (size_t i = 0; i < large_sz; i++) {
+        large_bin[i] = (((i >> 12u) & 3u) == 3u) ? 0u : (uint8_t)((i * 29u + 7u) & 0xFFu);
+    }
+
+    {
+        bytebuf_t tar;
+        bb_init(&tar);
+        tar_add_dir(&tar, "opt", 0755);
+        tar_add_dir(&tar, "opt/dsh", 0755);
+        tar_add_dir(&tar, "opt/dsh-go", 0755);
+        tar_add_dir(&tar, "usr", 0755);
+        tar_add_dir(&tar, "usr/local", 0755);
+        tar_add_dir(&tar, "usr/local/bin", 0755);
+        tar_add_file_str(&tar, "opt/dsh/version.txt", "new-r17", 0644);
+        tar_add_file_str(&tar, "opt/dsh/stale_dir", "replaced-with-file", 0644);
+        tar_add_file_str(&tar, "opt/dsh/boot-cache.mjs", "export const boot = true;\n", 0644);
+        tar_add_file(&tar, "opt/dsh-go/dsh-engine", large_bin, large_sz, 0755);
+        tar_add_symlink(&tar, "usr/local/bin/dsh", "../../opt/dsh-go/dsh-engine");
+        /* Write through preexisting Layer-1 usr-merge symlink `lib -> usr/lib` */
+        tar_add_file_str(&tar, "lib/libengine_addon.so", "ENGINE-ADDON", 0755);
+        /* Write inside preexisting 0555 read-only dir from Layer 1 */
+        tar_add_file_str(&tar, "usr/share/ro_plugins/engine.json", "{\"layer\":2}", 0644);
+        /* 300 parallel small files inside /opt/dsh/node_modules */
+        for (int i = 0; i < 300; i++) {
+            char name[96], body[64];
+            snprintf(name, sizeof(name), "opt/dsh/node_modules/pkg_%02d/mod_%03d.mjs", i % 20, i);
+            snprintf(body, sizeof(body), "export const id = %d;\n", i);
+            tar_add_file_str(&tar, name, body, 0644);
+        }
+        tar_add_eof(&tar);
+        write_tar_as_zst(engine_arc, &tar);
+        bb_free(&tar);
+    }
+
+    compute_sha256_hex_file(base_arc, base_sha);
+    compute_sha256_hex_file(engine_arc, engine_sha);
+
+    /* Step 1: Extract base layer with fused SHA-256 verification */
+    feather_extract_options_t base_opts = {
+        .worker_threads = 4,
+        .expected_sha256_hex = base_sha
+    };
+    feather_extract_stats_t base_stats;
+    int rc = feather_extract_zstd_tar(base_arc, root, &base_opts, &base_stats, err, sizeof(err));
+    if (rc != FEATHER_EXTRACT_OK) fprintf(stderr, "schema2 base err=%s\n", err);
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+    ASSERT_TRUE(strcmp(base_stats.computed_sha256, base_sha) == 0);
+
+    /* Step 2: Extract engine layer into the SAME staging root with fused SHA-256 verification */
+    feather_extract_options_t engine_opts = {
+        .worker_threads = 6,
+        .expected_sha256_hex = engine_sha
+    };
+    feather_extract_stats_t engine_stats;
+    rc = feather_extract_zstd_tar(engine_arc, root, &engine_opts, &engine_stats, err, sizeof(err));
+    if (rc != FEATHER_EXTRACT_OK) fprintf(stderr, "schema2 engine err=%s\n", err);
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+    ASSERT_TRUE(strcmp(engine_stats.computed_sha256, engine_sha) == 0);
+
+    /* Verify Layer 1 files & usr-merge symlinks survived intact */
+    struct stat st;
+    snprintf(p, sizeof(p), "%s/lib", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && S_ISLNK(st.st_mode));
+    snprintf(p, sizeof(p), "%s/bin", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && S_ISLNK(st.st_mode));
+
+    char *s;
+    snprintf(p, sizeof(p), "%s/usr/lib/libc.so.6", root);
+    s = read_file_all(p, NULL);
+    ASSERT_TRUE(s != NULL && strcmp(s, "BASE-LIBC") == 0);
+    free(s);
+
+    snprintf(p, sizeof(p), "%s/etc/ca-certificates.crt", root);
+    s = read_file_all(p, NULL);
+    ASSERT_TRUE(s != NULL && strcmp(s, "BASE-CERTS") == 0);
+    free(s);
+
+    /* Verify Layer 2 overwrites, dir->file replacement, symlink replacement, and usr-merge resolution */
+    snprintf(p, sizeof(p), "%s/opt/dsh/version.txt", root);
+    s = read_file_all(p, NULL);
+    ASSERT_TRUE(s != NULL && strcmp(s, "new-r17") == 0);
+    free(s);
+
+    snprintf(p, sizeof(p), "%s/opt/dsh/stale_dir", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && S_ISREG(st.st_mode));
+    s = read_file_all(p, NULL);
+    ASSERT_TRUE(s != NULL && strcmp(s, "replaced-with-file") == 0);
+    free(s);
+
+    snprintf(p, sizeof(p), "%s/usr/local/bin/dsh", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && S_ISLNK(st.st_mode));
+    char link_target[256];
+    ssize_t ln = readlink(p, link_target, sizeof(link_target) - 1u);
+    ASSERT_TRUE(ln > 0);
+    link_target[ln] = '\0';
+    ASSERT_TRUE(strcmp(link_target, "../../opt/dsh-go/dsh-engine") == 0);
+
+    snprintf(p, sizeof(p), "%s/usr/lib/libengine_addon.so", root);
+    s = read_file_all(p, NULL);
+    ASSERT_TRUE(s != NULL && strcmp(s, "ENGINE-ADDON") == 0);
+    free(s);
+
+    snprintf(p, sizeof(p), "%s/opt/dsh-go/dsh-engine", root);
+    size_t got_large_sz = 0;
+    s = read_file_all(p, &got_large_sz);
+    ASSERT_TRUE(s != NULL && got_large_sz == large_sz && memcmp(s, large_bin, large_sz) == 0);
+    free(s);
+
+    /* Verify preexisting 0555 dir received Layer 2 file AND kept 0555 permissions */
+    snprintf(p, sizeof(p), "%s/usr/share/ro_plugins/base.json", root);
+    s = read_file_all(p, NULL);
+    ASSERT_TRUE(s != NULL && strcmp(s, "{\"layer\":1}") == 0);
+    free(s);
+    snprintf(p, sizeof(p), "%s/usr/share/ro_plugins/engine.json", root);
+    s = read_file_all(p, NULL);
+    ASSERT_TRUE(s != NULL && strcmp(s, "{\"layer\":2}") == 0);
+    free(s);
+    snprintf(p, sizeof(p), "%s/usr/share/ro_plugins", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && S_ISDIR(st.st_mode));
+    ASSERT_EQ_INT(0555, (int)(st.st_mode & 0777));
+
+    /* Verify all 300 parallel small files in Layer 2 */
+    for (int i = 0; i < 300; i++) {
+        char expected_body[64];
+        snprintf(p, sizeof(p), "%s/opt/dsh/node_modules/pkg_%02d/mod_%03d.mjs", root, i % 20, i);
+        snprintf(expected_body, sizeof(expected_body), "export const id = %d;\n", i);
+        s = read_file_all(p, NULL);
+        ASSERT_TRUE(s != NULL && strcmp(s, expected_body) == 0);
+        free(s);
+    }
+
+    free(large_bin);
+    rm_rf_test(tmp);
+}
+
 static void run_test(const char *name, void (*fn)(void)) {
     g_tests_run++;
     printf("[RUN ] %s\n", name);
@@ -1596,6 +2054,9 @@ int main(void) {
     run_test("17_pax_size_before_gnu_longname_and_dir_file_conflict", test_pax_size_before_gnu_longname_and_dir_file_conflict);
     run_test("18_readonly_0555_dir_suid_modes_and_strict_pax_size", test_readonly_0555_dir_replacement_suid_modes_and_strict_pax_size);
     run_test("19_benchmark_20mb_5000_files", test_benchmark_20mb_5000_files);
+    run_test("20_sha256_fips_180_4_vectors", test_sha256_fips_180_4_vectors);
+    run_test("21_fused_sha256_verification_and_trailing_bytes", test_fused_sha256_verification_and_trailing_bytes);
+    run_test("22_schema2_two_layer_extraction", test_schema2_two_layer_extraction);
 
     printf("\nALL %d/%d TESTS PASSED!\n", g_tests_passed, g_tests_run);
     return 0;

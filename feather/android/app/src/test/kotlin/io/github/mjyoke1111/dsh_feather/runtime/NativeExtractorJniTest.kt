@@ -8,6 +8,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
+import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
@@ -340,6 +341,195 @@ class NativeExtractorJniTest {
         }
         assertEquals(0, NativeExtractor.activeCallbackCount())
     }
+
+    @Test
+    fun extractZstdTarVerifiedReturnsAccurateStatsAndVerifiesSha256CaseInsensitively() {
+        requireNativeExtractor()
+
+        val payloadA = "verified-jni-a-".repeat(1024).toByteArray(Charsets.UTF_8)
+        val payloadB = "verified-jni-b-".repeat(512).toByteArray(Charsets.UTF_8)
+        val tarBytes = buildTar(
+            listOf(
+                TarEntry.dir("etc", mode = 0x1ED),
+                TarEntry.file("etc/a.txt", payloadA, mode = 0x1A4),
+                TarEntry.file("etc/b.txt", payloadB, mode = 0x1A4),
+                TarEntry.dir("usr", mode = 0x1ED),
+                TarEntry.file("usr/run.sh", "#!/bin/sh\necho ok\n".toByteArray(), mode = 0x1ED),
+            ),
+        )
+        val archive = writeZstFile("verified-ok.tar.zst", tarBytes)
+        val expectedSha = sha256(archive.readBytes())
+        val destDir = File(tempDir, "dest-verified-ok")
+        val progressEvents = CopyOnWriteArrayList<Triple<Long, Long, Long>>()
+
+        val stats = NativeExtractor.extractZstdTarVerified(
+            archiveFile = archive,
+            destDir = destDir,
+            expectedSha256Hex = expectedSha.uppercase(),
+            workerThreads = 4,
+            onProgress = { readBytes, totalBytes, entries ->
+                progressEvents += Triple(readBytes, totalBytes, entries)
+            },
+        )
+
+        assertEquals(expectedSha, stats.sha256Hex)
+        assertEquals(archive.length(), stats.bytesRead)
+        assertTrue(
+            "Expected uncompressedBytes >= payload sum, got ${stats.uncompressedBytes}",
+            stats.uncompressedBytes >= (payloadA.size + payloadB.size).toLong(),
+        )
+        assertTrue("Expected entriesExtracted >= 5, got ${stats.entriesExtracted}", stats.entriesExtracted >= 5L)
+        assertTrue("Expected non-negative elapsedMs, got ${stats.elapsedMs}", stats.elapsedMs >= 0L)
+        for ((read, total, entries) in progressEvents) {
+            assertEquals(archive.length(), total)
+            assertTrue("readBytes must be in 0..total, got $read", read in 0L..total)
+            assertTrue("entries must be >= 0, got $entries", entries >= 0L)
+        }
+        assertArrayEquals(payloadA, File(destDir, "etc/a.txt").readBytes())
+        assertArrayEquals(payloadB, File(destDir, "etc/b.txt").readBytes())
+        assertTrue(File(destDir, "usr/run.sh").canExecute())
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+
+        // Passing expectedSha256Hex = null still computes and returns the exact digest.
+        val destUnchecked = File(tempDir, "dest-verified-null")
+        val statsNull = NativeExtractor.extractZstdTarVerified(
+            archiveFile = archive,
+            destDir = destUnchecked,
+            expectedSha256Hex = null,
+            workerThreads = 2,
+        )
+        assertEquals(expectedSha, statsNull.sha256Hex)
+        assertEquals(archive.length(), statsNull.bytesRead)
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+    }
+
+    @Test
+    fun extractZstdTarVerifiedRejectsSha256MismatchAndInvalidHex() {
+        requireNativeExtractor()
+
+        val tarBytes = buildTar(
+            listOf(
+                TarEntry.file("hello.txt", "mismatch-test".toByteArray(), mode = 0x1A4),
+            ),
+        )
+        val archive = writeZstFile("verified-mismatch.tar.zst", tarBytes)
+        val actualSha = sha256(archive.readBytes())
+        val wrongFirst = if (actualSha[0] == '0') '1' else '0'
+        val wrongSha = wrongFirst + actualSha.substring(1)
+
+        val mismatchErr = assertThrows(IOException::class.java) {
+            NativeExtractor.extractZstdTarVerified(
+                archiveFile = archive,
+                destDir = File(tempDir, "dest-mismatch"),
+                expectedSha256Hex = wrongSha,
+                workerThreads = 2,
+            )
+        }
+        assertTrue(
+            "Expected SHA-256 mismatch message, got: ${mismatchErr.message}",
+            mismatchErr.message.orEmpty().contains("SHA-256 mismatch", ignoreCase = true),
+        )
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+
+        // Malformed expected hex must be rejected upfront before creating/writing destination files.
+        val badHexDest = File(tempDir, "dest-bad-hex")
+        for (badHex in listOf("", "short", "g".repeat(64))) {
+            assertThrows(IOException::class.java) {
+                NativeExtractor.extractZstdTarVerified(
+                    archiveFile = archive,
+                    destDir = badHexDest,
+                    expectedSha256Hex = badHex,
+                )
+            }
+        }
+        assertFalse(File(badHexDest, "hello.txt").exists())
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+    }
+
+    @Test
+    fun extractZstdTarVerifiedSupportsSchema2TwoLayerSequentialExtraction() {
+        requireNativeExtractor()
+
+        // Layer 1: base OS + Node + usr-merge `lib -> usr/lib` symlink + initial read-only `opt/dsh` dir.
+        val baseTar = buildTar(
+            listOf(
+                TarEntry.dir("etc", mode = 0x1ED),
+                TarEntry.file("etc/os-release", "Ubuntu 24.04.5 LTS\n".toByteArray(), mode = 0x1A4),
+                TarEntry.dir("usr", mode = 0x1ED),
+                TarEntry.dir("usr/lib", mode = 0x1ED),
+                TarEntry.file("usr/lib/libc.so.6", "base-libc".toByteArray(), mode = 0x1A4),
+                TarEntry.symlink("lib", "usr/lib"),
+                TarEntry.dir("usr/local", mode = 0x1ED),
+                TarEntry.dir("usr/local/bin", mode = 0x1ED),
+                TarEntry.dir("opt", mode = 0x1ED),
+                TarEntry.dir("opt/node", mode = 0x1ED),
+                TarEntry.dir("opt/node/bin", mode = 0x1ED),
+                TarEntry.file("opt/node/bin/node", "#!/bin/sh\necho v24.22.1\n".toByteArray(), mode = 0x1ED),
+                TarEntry.dir("opt/dsh", mode = 0x16D), // 0555 read-only dir to verify layer-2 overlay unlock
+                TarEntry.file("opt/dsh/old.js", "base-placeholder".toByteArray(), mode = 0x1A4),
+            ),
+        )
+        val baseArchive = writeZstFile("base-arm64-v8a.tar.zst", baseTar)
+        val baseSha = sha256(baseArchive.readBytes())
+
+        // Layer 2: engine overlay replacing files inside `opt/dsh`, adding `opt/dsh-go` & `usr/local/bin/dsh`,
+        // and writing through Layer 1's `lib -> usr/lib` symlink.
+        val engineTar = buildTar(
+            listOf(
+                TarEntry.dir("opt", mode = 0x1ED),
+                TarEntry.dir("opt/dsh", mode = 0x1ED),
+                TarEntry.file("opt/dsh/old.js", "replaced-by-engine-layer2".toByteArray(), mode = 0x1A4),
+                TarEntry.file("opt/dsh/cli.js", "console.log('r17-engine');\n".toByteArray(), mode = 0x1A4),
+                TarEntry.dir("opt/dsh-go", mode = 0x1ED),
+                TarEntry.dir("opt/dsh-go/direct", mode = 0x1ED),
+                TarEntry.file("opt/dsh-go/direct/preload.mjs", "// r17 preload\n".toByteArray(), mode = 0x1A4),
+                TarEntry.dir("usr", mode = 0x1ED),
+                TarEntry.dir("usr/local", mode = 0x1ED),
+                TarEntry.dir("usr/local/bin", mode = 0x1ED),
+                TarEntry.file("usr/local/bin/dsh", "#!/bin/sh\nexec /opt/node/bin/node /opt/dsh/cli.js\n".toByteArray(), mode = 0x1ED),
+                TarEntry.file("lib/addon.so", "via-usr-merge-symlink".toByteArray(), mode = 0x1A4),
+            ),
+        )
+        val engineArchive = writeZstFile("engine-arm64-v8a.tar.zst", engineTar)
+        val engineSha = sha256(engineArchive.readBytes())
+
+        val staging = File(tempDir, "schema2-jni-staging")
+        val baseStats = NativeExtractor.extractZstdTarVerified(
+            archiveFile = baseArchive,
+            destDir = staging,
+            expectedSha256Hex = baseSha,
+            workerThreads = 4,
+        )
+        val engineStats = NativeExtractor.extractZstdTarVerified(
+            archiveFile = engineArchive,
+            destDir = staging,
+            expectedSha256Hex = engineSha,
+            workerThreads = 4,
+        )
+
+        assertEquals(baseSha, baseStats.sha256Hex)
+        assertEquals(engineSha, engineStats.sha256Hex)
+        assertTrue(baseStats.entriesExtracted > 0L)
+        assertTrue(engineStats.entriesExtracted > 0L)
+
+        // Base layer preserved.
+        assertEquals("Ubuntu 24.04.5 LTS\n", File(staging, "etc/os-release").readText())
+        assertEquals("base-libc", File(staging, "usr/lib/libc.so.6").readText())
+        assertTrue(File(staging, "opt/node/bin/node").canExecute())
+        assertTrue(Files.isSymbolicLink(File(staging, "lib").toPath()))
+        assertEquals("usr/lib", Files.readSymbolicLink(File(staging, "lib").toPath()).toString())
+        assertEquals("via-usr-merge-symlink", File(staging, "usr/lib/addon.so").readText())
+
+        // Engine layer applied cleanly over base.
+        assertEquals("replaced-by-engine-layer2", File(staging, "opt/dsh/old.js").readText())
+        assertEquals("console.log('r17-engine');\n", File(staging, "opt/dsh/cli.js").readText())
+        assertEquals("// r17 preload\n", File(staging, "opt/dsh-go/direct/preload.mjs").readText())
+        assertTrue(File(staging, "usr/local/bin/dsh").canExecute())
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+    }
+
+    private fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     private fun writeZstFile(name: String, tarBytes: ByteArray): File =
         File(tempDir, name).apply { writeBytes(encodeZstdRawFrame(tarBytes)) }

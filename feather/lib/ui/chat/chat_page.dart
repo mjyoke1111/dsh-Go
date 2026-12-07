@@ -20,7 +20,9 @@ import 'chat_banners.dart';
 import 'chat_message_list.dart';
 import 'chat_search_bar.dart';
 import 'composer_bar.dart';
+import 'conversation_outline_sheet.dart';
 import 'engine_host_sheet.dart';
+import 'session_export_sheet.dart';
 
 /// Primary DSH Feather chat workspace — decomposed orchestrator connecting the
 /// app bar, collapsible in-chat search, banners, settled/live sliver message
@@ -41,6 +43,11 @@ class _ChatPageState extends ConsumerState<ChatPage> {
   int _activeMatchCursor = 0;
   int _searchScrollNonce = 0;
 
+  String? _jumpTargetKey;
+  int _jumpTargetIndex = -1;
+  int _jumpTotalItems = 0;
+  int _jumpScrollNonce = 0;
+
   UserChatItem? _editingMessage;
 
   @override
@@ -59,6 +66,10 @@ class _ChatPageState extends ConsumerState<ChatPage> {
 
   void _handleMenuAction(ChatMenuAction action) {
     switch (action) {
+      case ChatMenuAction.outline:
+        _openOutline();
+      case ChatMenuAction.exportStats:
+        _openExportSheet();
       case ChatMenuAction.compact:
         unawaited(ref.read(chatProvider.notifier).sendMessage('/compact'));
       case ChatMenuAction.copyMarkdown:
@@ -66,6 +77,40 @@ class _ChatPageState extends ConsumerState<ChatPage> {
       case ChatMenuAction.settings:
         _openSettings();
     }
+  }
+
+  void _openOutline() {
+    final items = ref.read(chatProvider).items;
+    unawaited(
+      showConversationOutlineSheet(
+        context,
+        items: items,
+        onJumpToItem: _jumpToItem,
+      ),
+    );
+  }
+
+  void _jumpToItem(String itemKey, int itemIndex) {
+    final totalItems = ref.read(chatProvider).items.length;
+    if (itemIndex < 0 || itemIndex >= totalItems) return;
+    setState(() {
+      _jumpTargetKey = itemKey;
+      _jumpTargetIndex = itemIndex;
+      _jumpTotalItems = totalItems;
+      _jumpScrollNonce++;
+    });
+  }
+
+  void _openExportSheet() {
+    final chat = ref.read(chatProvider);
+    unawaited(
+      showSessionExportSheet(
+        context,
+        items: chat.items,
+        title: chat.title,
+        sessionId: chat.sessionId,
+      ),
+    );
   }
 
   void _copyMarkdown() {
@@ -96,8 +141,13 @@ class _ChatPageState extends ConsumerState<ChatPage> {
 
   void _startNewChat() {
     _closeSearch();
-    if (_editingMessage != null) {
-      setState(() => _editingMessage = null);
+    if (_editingMessage != null || _jumpTargetKey != null) {
+      setState(() {
+        _editingMessage = null;
+        _jumpTargetKey = null;
+        _jumpTargetIndex = -1;
+        _jumpTotalItems = 0;
+      });
     }
     ref.read(activeSessionIdProvider.notifier).select(null);
   }
@@ -221,8 +271,13 @@ class _ChatPageState extends ConsumerState<ChatPage> {
         if (_searchOpen || _searchQuery.isNotEmpty) {
           _closeSearch();
         }
-        if (_editingMessage != null) {
-          setState(() => _editingMessage = null);
+        if (_editingMessage != null || _jumpTargetKey != null) {
+          setState(() {
+            _editingMessage = null;
+            _jumpTargetKey = null;
+            _jumpTargetIndex = -1;
+            _jumpTotalItems = 0;
+          });
         }
       }
     });
@@ -355,6 +410,10 @@ class _ChatPageState extends ConsumerState<ChatPage> {
                   activeSearchItemIndex: activeMatch?.itemIndex ?? -1,
                   searchTotalItems: searchItems.length,
                   searchScrollNonce: _searchScrollNonce,
+                  jumpTargetKey: _jumpTargetKey,
+                  jumpTargetIndex: _jumpTargetIndex,
+                  jumpTotalItems: _jumpTotalItems,
+                  jumpScrollNonce: _jumpScrollNonce,
                 ),
               ),
               ChatPendingOverlays(maxHeight: maxPendingHeight),
@@ -363,6 +422,8 @@ class _ChatPageState extends ConsumerState<ChatPage> {
                 editingMessage: _editingMessage,
                 onCancelEdit: _onCancelEdit,
                 onOpenSearch: _openSearch,
+                onOpenOutline: _openOutline,
+                onOpenExport: _openExportSheet,
                 onCopyMarkdown: _copyMarkdown,
                 onNewChat: _startNewChat,
                 onOpenDiagnostics: _openDiagnostics,

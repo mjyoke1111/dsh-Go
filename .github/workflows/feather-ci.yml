@@ -104,7 +104,12 @@ jobs:
               ("rootfsUrl", "ROOTFS_URL", "str"),
               ("rootfsSha256", "ROOTFS_SHA256", "str"),
               ("rootfsSizeBytes", "ROOTFS_SIZE_BYTES", "int"),
+              ("baseSizeBytes", "BASE_SIZE_BYTES", "int"),
+              ("engineUrl", "ENGINE_URL", "str"),
+              ("engineSha256", "ENGINE_SHA256", "str"),
+              ("engineSizeBytes", "ENGINE_SIZE_BYTES", "int"),
           ]
+          values = {}
           for dart_name, kt_name, kind in pairs:
               if kind == "str":
                   md = re.search(rf"static\s+const\s+String\s+{dart_name}\s*=\s*'([^']+)'", dart_src)
@@ -119,7 +124,12 @@ jobs:
               assert dv == kv, (
                   f"Runtime contract mismatch for {dart_name}/{kt_name}: Dart={dv!r} != Kotlin={kv!r}"
               )
-          print(f"RUNTIME_CONTRACT_SYNC=PASS ({len(pairs)} constants verified)")
+              values[dart_name] = dv
+          assert int(values["rootfsSizeBytes"]) == int(values["baseSizeBytes"]) + int(values["engineSizeBytes"]), (
+              f"Schema-2 size invariant failed: rootfsSizeBytes={values['rootfsSizeBytes']} != "
+              f"baseSizeBytes ({values['baseSizeBytes']}) + engineSizeBytes ({values['engineSizeBytes']})"
+          )
+          print(f"RUNTIME_CONTRACT_SYNC=PASS ({len(pairs)} Schema-2 constants verified)")
           PY
 
       - name: Flutter pub get, analyze & unit/widget tests (feather/)

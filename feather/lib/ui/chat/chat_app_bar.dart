@@ -10,7 +10,7 @@ import '../../state/connection_state.dart';
 import '../../state/hosts_state.dart';
 import '../../theme/feather_theme.dart';
 
-enum ChatMenuAction { compact, copyMarkdown, settings }
+enum ChatMenuAction { outline, exportStats, compact, copyMarkdown, settings }
 
 /// Top bar for [ChatPage] with drawer toggle, host/engine pill, in-chat search
 /// toggle, new-chat action, and overflow menu.
@@ -279,6 +279,50 @@ class _ChatAppBarMenu extends ConsumerWidget {
             const PopupMenuDivider(height: 8),
           ],
           PopupMenuItem<ChatMenuAction>(
+            value: ChatMenuAction.outline,
+            enabled: canCopy,
+            child: Row(
+              children: [
+                Icon(
+                  Icons.format_list_numbered_rounded,
+                  size: 17,
+                  color: canCopy ? c.inkSecondary : c.inkMuted,
+                ),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Text(
+                    'Outline',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 13.5, color: canCopy ? c.ink : c.inkMuted),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          PopupMenuItem<ChatMenuAction>(
+            value: ChatMenuAction.exportStats,
+            enabled: canCopy,
+            child: Row(
+              children: [
+                Icon(
+                  Icons.ios_share_rounded,
+                  size: 17,
+                  color: canCopy ? c.inkSecondary : c.inkMuted,
+                ),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Text(
+                    'Export & Stats',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 13.5, color: canCopy ? c.ink : c.inkMuted),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          PopupMenuItem<ChatMenuAction>(
             value: ChatMenuAction.compact,
             enabled: canCompact,
             child: Row(
@@ -289,9 +333,13 @@ class _ChatAppBarMenu extends ConsumerWidget {
                   color: canCompact ? c.inkSecondary : c.inkMuted,
                 ),
                 const SizedBox(width: 10),
-                Text(
-                  'Compact context (/compact)',
-                  style: TextStyle(fontSize: 13.5, color: canCompact ? c.ink : c.inkMuted),
+                Flexible(
+                  child: Text(
+                    'Compact context (/compact)',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 13.5, color: canCompact ? c.ink : c.inkMuted),
+                  ),
                 ),
               ],
             ),
@@ -307,9 +355,13 @@ class _ChatAppBarMenu extends ConsumerWidget {
                   color: canCopy ? c.inkSecondary : c.inkMuted,
                 ),
                 const SizedBox(width: 10),
-                Text(
-                  'Copy chat as Markdown',
-                  style: TextStyle(fontSize: 13.5, color: canCopy ? c.ink : c.inkMuted),
+                Flexible(
+                  child: Text(
+                    'Copy chat as Markdown',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 13.5, color: canCopy ? c.ink : c.inkMuted),
+                  ),
                 ),
               ],
             ),

@@ -73,6 +73,21 @@ class _DiagnosticsPageState extends ConsumerState<DiagnosticsPage> {
     final compileCacheSummary =
         '${formatDiagnosticsBytes(native?.compileCacheBytes ?? 0)} · '
         '$compileCacheFiles ${compileCacheFiles == 1 ? 'file' : 'files'}';
+    final runtimeSchemaLabel = native == null
+        ? '—'
+        : native.runtimeSchemaVersion >= 2
+            ? 'Schema ${native.runtimeSchemaVersion} · Layered'
+            : 'Schema ${native.runtimeSchemaVersion}';
+    final extractMiBPerSec = native?.lastExtractMiBPerSec;
+    final extractThroughputLabel =
+        extractMiBPerSec != null ? '${extractMiBPerSec.toStringAsFixed(1)} MiB/s' : '—';
+    final extractDetailsLabel =
+        native != null && (native.lastExtractEntries > 0 || native.lastExtractMs > 0)
+            ? '${native.lastExtractEntries} entries · ${native.lastExtractMs} ms'
+            : null;
+    final connectionRttLabel =
+        diag.connectionLatencyMs != null ? '${diag.connectionLatencyMs} ms' : '—';
+    final nativeLoadError = native?.nativeLoadError?.trim();
 
     return Scaffold(
       appBar: AppBar(
@@ -172,6 +187,36 @@ class _DiagnosticsPageState extends ConsumerState<DiagnosticsPage> {
                       ),
                       const SizedBox(height: 6),
                       _MetricRow(
+                        label: 'Runtime Schema',
+                        value: runtimeSchemaLabel,
+                      ),
+                      if (native != null &&
+                          (native.runtimeSchemaVersion >= 2 || native.baseLayerCached)) ...[
+                        const SizedBox(height: 6),
+                        _MetricRow(
+                          label: 'Base Layer',
+                          value: native.baseLayerCached ? 'Base layer cached' : 'Not cached',
+                        ),
+                      ],
+                      const SizedBox(height: 6),
+                      _MetricRow(
+                        label: 'Extractor Throughput',
+                        value: extractThroughputLabel,
+                      ),
+                      if (extractDetailsLabel != null) ...[
+                        const SizedBox(height: 6),
+                        _MetricRow(
+                          label: 'Last Extraction',
+                          value: extractDetailsLabel,
+                        ),
+                      ],
+                      const SizedBox(height: 6),
+                      _MetricRow(
+                        label: 'Connection RTT',
+                        value: connectionRttLabel,
+                      ),
+                      const SizedBox(height: 6),
+                      _MetricRow(
                         label: 'V8 Heap Cap',
                         value: native?.v8HeapCapMb != null ? '${native!.v8HeapCapMb} MB' : '—',
                       ),
@@ -185,6 +230,33 @@ class _DiagnosticsPageState extends ConsumerState<DiagnosticsPage> {
                         label: 'Node 24 Compile Cache',
                         value: compileCacheSummary,
                       ),
+                      if (nativeLoadError != null && nativeLoadError.isNotEmpty) ...[
+                        const SizedBox(height: 10),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: c.danger.withValues(alpha: 0.08),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: c.danger.withValues(alpha: 0.35), width: 1),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Padding(
+                                padding: const EdgeInsets.only(top: 1),
+                                child: Icon(Icons.warning_amber_rounded, size: 15, color: c.danger),
+                              ),
+                              const SizedBox(width: 7),
+                              Expanded(
+                                child: Text(
+                                  nativeLoadError,
+                                  style: TextStyle(fontSize: 12, height: 1.35, color: c.danger),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 12),
                       Align(
                         alignment: Alignment.centerLeft,
@@ -415,6 +487,7 @@ class _MetricRow extends StatelessWidget {
       textBaseline: TextBaseline.alphabetic,
       children: [
         Flexible(
+          flex: 2,
           child: Text(
             label,
             maxLines: 1,
@@ -424,10 +497,11 @@ class _MetricRow extends StatelessWidget {
         ),
         const SizedBox(width: 12),
         Expanded(
+          flex: 3,
           child: Text(
             value,
             textAlign: TextAlign.end,
-            maxLines: 1,
+            maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: FeatherStyle.mono(
               fontSize: 12,

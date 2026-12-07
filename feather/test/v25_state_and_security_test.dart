@@ -1042,9 +1042,9 @@ void main() {
     });
   });
 
-  group('UpdateCheckerController v2.5.0 & rate-limit handling', () {
-    test('exposes kFeatherAppVersion 2.5.0 and per_page=30, ignores non-ratelimit 403, clamps past reset', () async {
-      expect(kFeatherAppVersion, '2.5.0');
+  group('UpdateCheckerController v2.6.0 & rate-limit handling', () {
+    test('exposes kFeatherAppVersion 2.6.0 and per_page=30, ignores non-ratelimit 403, clamps past reset', () async {
+      expect(kFeatherAppVersion, '2.6.0');
       expect(kFeatherReleasesApiUrl, contains('per_page=30'));
 
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);

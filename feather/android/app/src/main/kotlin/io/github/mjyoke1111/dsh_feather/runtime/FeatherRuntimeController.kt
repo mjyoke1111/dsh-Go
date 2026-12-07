@@ -2,6 +2,7 @@ package io.github.mjyoke1111.dsh_feather.runtime
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -24,7 +25,177 @@ import kotlin.math.abs
  * redacted log ring buffer, and `RuntimeStatus` broadcasts matching
  * `feather/lib/core/runtime_contract.dart`.
  */
-class FeatherRuntimeController private constructor(private val app: Context) {
+class FeatherRuntimeController internal constructor(
+    private val runtimeDir: File,
+    private val prootTmpDir: File,
+    private val nativeLibraryDir: String,
+    private val apiLevel: Int,
+    private val totalMemoryBytes: Long?,
+    private val lowRamDevice: Boolean,
+    private val failureStore: FailureStore,
+    private val foregroundController: ForegroundController,
+    private val syncWakeLock: () -> Unit,
+    private val refreshResolvConf: (File) -> Unit,
+    private val mainPoster: (() -> Unit) -> Unit,
+    private val elapsedRealtimeMs: () -> Long,
+    private val installRunner: (
+        onDownloadProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+        onExtractProgress: (processedBytes: Long, totalBytes: Long) -> Unit,
+        onLog: (String) -> Unit,
+        isCancelled: () -> Boolean,
+    ) -> FeatherManifest,
+    private val processFactory: (
+        manifest: FeatherManifest,
+        rootfs: File,
+        totalMemoryBytes: Long?,
+        lowRamDevice: Boolean,
+        listener: ProcessListener,
+    ) -> ManagedProcess,
+    private val methodSelector: (
+        rootfs: File,
+        abi: String,
+        nativeLibraryDir: String,
+        apiLevel: Int,
+        directFailed: Boolean,
+        tawcFailed: Boolean,
+    ) -> FeatherLaunch.LaunchMethod = FeatherLaunch::selectMethod,
+    private val nativeExtractorAvailable: () -> Boolean = { NativeExtractor.isAvailable },
+    private val nativeLoadErrorProvider: () -> String? = { NativeExtractor.loadError },
+    loadInitialStateAsync: Boolean = true,
+) {
+
+    private constructor(
+        app: Context,
+        memInfo: Pair<Long?, Boolean> = readDeviceMemoryInfo(app),
+        downloader: FeatherRuntimeDownloader = FeatherRuntimeDownloader(),
+    ) : this(
+        runtimeDir = FeatherRuntimeDownloader.runtimeDir(app),
+        prootTmpDir = File(app.cacheDir, "proot-tmp"),
+        nativeLibraryDir = app.applicationInfo.nativeLibraryDir.orEmpty(),
+        apiLevel = Build.VERSION.SDK_INT,
+        totalMemoryBytes = memInfo.first,
+        lowRamDevice = memInfo.second,
+        failureStore = SharedPrefsFailureStore(app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)),
+        foregroundController = AndroidForegroundController(app),
+        syncWakeLock = { FeatherDshService.syncWakeLock(app) },
+        refreshResolvConf = { rootfs -> FeatherRuntimeDownloader.refreshResolvConf(app, rootfs) },
+        mainPoster = createMainPoster(),
+        elapsedRealtimeMs = { SystemClock.elapsedRealtime() },
+        installRunner = { onDl, onEx, onLog, isCancelled ->
+            downloader.install(
+                context = app,
+                onDownloadProgress = onDl,
+                onExtractProgress = onEx,
+                onLog = onLog,
+                isCancelled = isCancelled,
+            )
+        },
+        processFactory = { manifest, rootfs, mem, lowRam, listener ->
+            RealManagedProcess(app, manifest, rootfs, mem, lowRam, listener)
+        },
+    )
+
+    internal interface FailureStore {
+        fun getString(key: String): String?
+        fun putStrings(entries: Map<String, String>)
+        fun remove(vararg keys: String)
+    }
+
+    internal interface ForegroundController {
+        fun startForegroundEngine(statusText: String)
+        fun stopForegroundEngine()
+        fun updateNotification(statusText: String? = null)
+    }
+
+    internal interface ManagedProcess {
+        val launchMethod: FeatherLaunch.LaunchMethod?
+        val startupError: String?
+        fun start(callerEnv: Map<String, String>, directFailed: Boolean, tawcFailed: Boolean)
+        fun stop(expected: Boolean)
+        fun awaitExit(timeoutMs: Long): Boolean
+    }
+
+    internal interface ProcessListener {
+        fun onLog(redactedLine: String)
+        fun onReady(source: ManagedProcess, baseUrl: String, token: String)
+        fun onExit(source: ManagedProcess, exitCode: Int, expected: Boolean, readySeen: Boolean)
+    }
+
+    private class SharedPrefsFailureStore(private val prefs: SharedPreferences) : FailureStore {
+        override fun getString(key: String): String? = prefs.getString(key, null)
+
+        override fun putStrings(entries: Map<String, String>) {
+            val editor = prefs.edit()
+            for ((k, v) in entries) {
+                editor.putString(k, v)
+            }
+            editor.apply()
+        }
+
+        override fun remove(vararg keys: String) {
+            val editor = prefs.edit()
+            for (k in keys) {
+                editor.remove(k)
+            }
+            editor.apply()
+        }
+    }
+
+    private class AndroidForegroundController(private val app: Context) : ForegroundController {
+        override fun startForegroundEngine(statusText: String) {
+            FeatherDshService.startForegroundEngine(app, statusText)
+        }
+
+        override fun stopForegroundEngine() {
+            FeatherDshService.stopForegroundEngine(app)
+        }
+
+        override fun updateNotification(statusText: String?) {
+            if (statusText != null) {
+                FeatherDshService.updateNotification(app, statusText)
+            } else {
+                FeatherDshService.updateNotification(app)
+            }
+        }
+    }
+
+    private class RealManagedProcess(
+        context: Context,
+        manifest: FeatherManifest,
+        rootfs: File,
+        totalMemoryBytes: Long?,
+        lowRamDevice: Boolean,
+        listener: ProcessListener,
+    ) : ManagedProcess {
+        private val delegate = FeatherDshProcess(
+            context = context,
+            manifest = manifest,
+            rootfs = rootfs,
+            totalMemoryBytes = totalMemoryBytes,
+            lowRamDevice = lowRamDevice,
+            listener = object : FeatherDshProcess.Listener {
+                override fun onLog(redactedLine: String) = listener.onLog(redactedLine)
+                override fun onReady(source: FeatherDshProcess, baseUrl: String, token: String) =
+                    listener.onReady(this@RealManagedProcess, baseUrl, token)
+                override fun onExit(
+                    source: FeatherDshProcess,
+                    exitCode: Int,
+                    expected: Boolean,
+                    readySeen: Boolean,
+                ) = listener.onExit(this@RealManagedProcess, exitCode, expected, readySeen)
+            },
+        )
+
+        override val launchMethod: FeatherLaunch.LaunchMethod? get() = delegate.launchMethod
+        override val startupError: String? get() = delegate.startupError
+
+        override fun start(callerEnv: Map<String, String>, directFailed: Boolean, tawcFailed: Boolean) =
+            delegate.start(callerEnv = callerEnv, directFailed = directFailed, tawcFailed = tawcFailed)
+
+        override fun stop(expected: Boolean) = delegate.stop(expected = expected)
+
+        override fun awaitExit(timeoutMs: Long): Boolean = delegate.awaitExit(timeoutMs)
+    }
 
     enum class RuntimePhase(val wire: String) {
         NOT_INSTALLED("not_installed"),
@@ -41,13 +212,10 @@ class FeatherRuntimeController private constructor(private val app: Context) {
         fun onStatus(snapshot: Map<String, Any?>)
     }
 
-    private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "feather-runtime-worker") }
     private val diagnosticsWorker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "feather-runtime-diagnostics").apply { isDaemon = true }
     }
-    private val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val downloader = FeatherRuntimeDownloader()
 
     private val stateLock = Any()
     private val logLock = Any()
@@ -56,14 +224,12 @@ class FeatherRuntimeController private constructor(private val app: Context) {
     private val listeners = LinkedHashSet<StatusListener>()
     private val logRing = ArrayDeque<String>(FeatherDshProcess.MAX_LOG_LINES)
 
-    private val totalMemoryBytes: Long?
-    private val lowRamDevice: Boolean
-    val v8HeapCapMb: Int
+    val v8HeapCapMb: Int = PerformanceRules.v8HeapCapMb(totalMemoryBytes, lowRamDevice)
 
     private val wakeLockPolicy = WakeLockPolicy(
-        onAcquire = { FeatherDshService.syncWakeLock(app) },
-        onRelease = { FeatherDshService.syncWakeLock(app) },
-        onRenew = { FeatherDshService.syncWakeLock(app) },
+        onAcquire = { syncWakeLock() },
+        onRelease = { syncWakeLock() },
+        onRenew = { syncWakeLock() },
     )
 
     private var phase: RuntimePhase = RuntimePhase.NOT_INSTALLED
@@ -79,28 +245,27 @@ class FeatherRuntimeController private constructor(private val app: Context) {
     private var errorMessage: String? = null
     private var launchMethod: FeatherLaunch.LaunchMethod? = null
 
-    private var activeProcess: FeatherDshProcess? = null
+    private var activeProcess: ManagedProcess? = null
     private var operationGen: Int = 0
 
     init {
-        val (memBytes, lowRam) = runCatching {
-            val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            val info = ActivityManager.MemoryInfo()
-            am.getMemoryInfo(info)
-            info.totalMem.takeIf { it > 0L } to am.isLowRamDevice
-        }.getOrDefault(null to false)
-        totalMemoryBytes = memBytes
-        lowRamDevice = lowRam
-        v8HeapCapMb = PerformanceRules.v8HeapCapMb(totalMemoryBytes, lowRamDevice)
-
-        // Defer disk reads and manifest.json parsing off the UI thread.
+        // Defer disk reads and manifest.json parsing off the UI thread in production.
         phase = RuntimePhase.NOT_INSTALLED
-        worker.execute { loadInitialInstalledState() }
+        if (loadInitialStateAsync) {
+            worker.execute { loadInitialInstalledState() }
+        } else {
+            loadInitialInstalledState()
+        }
+    }
+
+    internal fun closeForTest() {
+        worker.shutdownNow()
+        diagnosticsWorker.shutdownNow()
     }
 
     private fun loadInitialInstalledState() {
-        val version = FeatherRuntimeDownloader.installedVersion(app)
-        val manifest = if (version != null) FeatherRuntimeDownloader.loadInstalledManifest(app) else null
+        val version = FeatherRuntimeDownloader.installedVersionInDir(runtimeDir)
+        val manifest = if (version != null) FeatherRuntimeDownloader.loadInstalledManifestInDir(runtimeDir) else null
         val changed = synchronized(stateLock) {
             if (operationGen != 0 || phase != RuntimePhase.NOT_INSTALLED) {
                 return@synchronized false
@@ -155,13 +320,13 @@ class FeatherRuntimeController private constructor(private val app: Context) {
      * must be called off the UI thread (see [diagnosticsAsync]).
      */
     fun diagnostics(): Map<String, Any?> {
-        val rootfs = FeatherRuntimeDownloader.rootfsDir(app)
+        val rootfs = FeatherRuntimeDownloader.rootfsDirInDir(runtimeDir)
         val (activeMethod, cachedVer, cachedMan) = synchronized(stateLock) {
             Triple(launchMethod, installedVersion, cachedManifest)
         }
-        val resolvedVersion = cachedVer ?: FeatherRuntimeDownloader.installedVersion(app)
+        val resolvedVersion = cachedVer ?: FeatherRuntimeDownloader.installedVersionInDir(runtimeDir)
         val resolvedManifest = cachedMan ?: if (resolvedVersion != null) {
-            FeatherRuntimeDownloader.loadInstalledManifest(app)
+            FeatherRuntimeDownloader.loadInstalledManifestInDir(runtimeDir)
         } else {
             null
         }
@@ -169,17 +334,17 @@ class FeatherRuntimeController private constructor(private val app: Context) {
         val detectedMethod = activeMethod?.wire ?: if (rootfsExists) {
             val abi = resolvedManifest?.abi?.ifEmpty { "arm64-v8a" } ?: "arm64-v8a"
             val directFailed = resolvedVersion != null &&
-                prefs.getString(KEY_DIRECT_FAILED_VERSION, null) == resolvedVersion
+                failureStore.getString(KEY_DIRECT_FAILED_VERSION) == resolvedVersion
             val tawcFailed = resolvedVersion != null &&
-                prefs.getString(KEY_TAWC_FAILED_VERSION, null) == resolvedVersion
+                failureStore.getString(KEY_TAWC_FAILED_VERSION) == resolvedVersion
             runCatching {
-                FeatherLaunch.selectMethod(
-                    rootfs = rootfs,
-                    abi = abi,
-                    nativeLibraryDir = app.applicationInfo.nativeLibraryDir,
-                    apiLevel = Build.VERSION.SDK_INT,
-                    directFailed = directFailed,
-                    tawcFailed = tawcFailed,
+                methodSelector(
+                    rootfs,
+                    abi,
+                    nativeLibraryDir,
+                    apiLevel,
+                    directFailed,
+                    tawcFailed,
                 ).wire
             }.getOrNull()
         } else {
@@ -193,15 +358,25 @@ class FeatherRuntimeController private constructor(private val app: Context) {
         } else {
             DirectoryStats.EMPTY
         }
+        val extractStats = FeatherRuntimeDownloader.loadExtractStatsInDir(runtimeDir)
+        val runtimeSchemaVersion = extractStats?.runtimeSchemaVersion
+            ?: resolvedManifest?.schema
+            ?: 1
 
         return linkedMapOf(
-            "nativeExtractorAvailable" to NativeExtractor.isAvailable,
+            "nativeExtractorAvailable" to nativeExtractorAvailable(),
+            "nativeLoadError" to nativeLoadErrorProvider(),
             "launchMethod" to detectedMethod,
             "runtimeVersion" to resolvedVersion,
             "v8HeapCapMb" to v8HeapCapMb,
             "rootfsBytes" to rootfsStats.bytes,
             "compileCacheBytes" to compileCacheStats.bytes,
             "compileCacheFiles" to compileCacheStats.files,
+            "lastExtractMs" to (extractStats?.lastExtractMs ?: 0L),
+            "lastExtractBytes" to (extractStats?.lastExtractBytes ?: 0L),
+            "lastExtractEntries" to (extractStats?.lastExtractEntries ?: 0L),
+            "runtimeSchemaVersion" to runtimeSchemaVersion,
+            "baseLayerCached" to (extractStats?.baseLayerCached ?: false),
         )
     }
 
@@ -225,7 +400,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
      * the UI thread (see [clearCompileCacheAsync]).
      */
     fun clearCompileCache(): Long {
-        val rootfs = FeatherRuntimeDownloader.rootfsDir(app)
+        val rootfs = FeatherRuntimeDownloader.rootfsDirInDir(runtimeDir)
         val freed = clearCompileCacheInRootfs(rootfs)
         appendLog("[feather] cleared Node compile cache ($freed bytes freed)")
         return freed
@@ -301,7 +476,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
             fun maybeUpdateInstallNotification(targetPhase: RuntimePhase, pct: Int, text: String) {
                 val shouldNotify = synchronized(stateLock) {
                     if (gen != operationGen) return@synchronized false
-                    val now = SystemClock.elapsedRealtime()
+                    val now = elapsedRealtimeMs()
                     val phaseChanged = targetPhase != lastNotifPhase
                     if (!phaseChanged && pct == lastNotifPct) return@synchronized false
                     val pctStepReached = lastNotifPct < 0 || abs(pct - lastNotifPct) >= NOTIF_PROGRESS_STEP_PCT
@@ -316,14 +491,13 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                     }
                 }
                 if (shouldNotify) {
-                    FeatherDshService.updateNotification(app, text)
+                    foregroundController.updateNotification(text)
                 }
             }
 
             try {
-                val manifest = downloader.install(
-                    context = app,
-                    onDownloadProgress = { done, total ->
+                val manifest = installRunner(
+                    { done, total ->
                         val safeDone = done.coerceAtLeast(0L)
                         val safeTotal = if (total > 0L) total else FeatherRuntimeDownloader.ROOTFS_SIZE_BYTES
                         val doneMb = safeDone / (1024L * 1024L)
@@ -332,7 +506,12 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                         val ratio = (safeDone.toDouble() / safeTotal.toDouble()).coerceIn(0.0, 1.0)
                         val shouldBroadcast = synchronized(stateLock) {
                             if (gen != operationGen) return@synchronized false
-                            if (safeDone < downloadedBytes && safeTotal == totalBytes) return@synchronized false
+                            if (phase == RuntimePhase.DOWNLOADING &&
+                                safeDone < downloadedBytes &&
+                                safeTotal == totalBytes
+                            ) {
+                                return@synchronized false
+                            }
                             phase = RuntimePhase.DOWNLOADING
                             downloadedBytes = safeDone
                             totalBytes = safeTotal
@@ -349,7 +528,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                             broadcastStatus()
                         }
                     },
-                    onExtractProgress = { done, total ->
+                    { done, total ->
                         val safeTotal = if (total > 0L) total else FeatherRuntimeDownloader.ROOTFS_SIZE_BYTES
                         val pct = ((done * 100L) / safeTotal).toInt().coerceIn(0, 100)
                         val ratio = (done.toDouble() / safeTotal.toDouble()).coerceIn(0.0, 1.0)
@@ -371,8 +550,8 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                             broadcastStatus()
                         }
                     },
-                    onLog = ::appendLog,
-                    isCancelled = { synchronized(stateLock) { gen != operationGen } },
+                    ::appendLog,
+                    { synchronized(stateLock) { gen != operationGen } },
                 )
 
                 val proceed = synchronized(stateLock) {
@@ -454,7 +633,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
     fun stop(onStopped: (() -> Unit)? = null) {
         wakeLockPolicy.setEngineRunning(false)
         val stopGen: Int
-        val proc: FeatherDshProcess?
+        val proc: ManagedProcess?
         val needsStop: Boolean
         val wasInstalling: Boolean
         synchronized(stateLock) {
@@ -512,7 +691,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
     fun uninstall(onComplete: (Map<String, Any?>) -> Unit = {}) {
         wakeLockPolicy.reset()
         val uninstallGen: Int
-        val proc: FeatherDshProcess?
+        val proc: ManagedProcess?
         synchronized(stateLock) {
             uninstallGen = ++operationGen
             proc = activeProcess
@@ -530,12 +709,9 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                 proc?.awaitExit(10_000L)
                 stopForegroundIfCurrent(uninstallGen)
                 FeatherLaunch.clearPreparedDirectCache()
-                FeatherRuntimeDownloader.deleteRecursivelySafely(FeatherRuntimeDownloader.runtimeDir(app))
-                FeatherRuntimeDownloader.deleteRecursivelySafely(File(app.cacheDir, "proot-tmp"))
-                prefs.edit()
-                    .remove(KEY_DIRECT_FAILED_VERSION)
-                    .remove(KEY_TAWC_FAILED_VERSION)
-                    .apply()
+                FeatherRuntimeDownloader.deleteRecursivelySafely(runtimeDir)
+                FeatherRuntimeDownloader.deleteRecursivelySafely(prootTmpDir)
+                failureStore.remove(KEY_DIRECT_FAILED_VERSION, KEY_TAWC_FAILED_VERSION)
                 appendLog("[feather] local runtime uninstalled")
             } catch (e: Throwable) {
                 appendLog("[feather] uninstall cleanup warning: ${e.message ?: e.javaClass.simpleName}")
@@ -567,8 +743,8 @@ class FeatherRuntimeController private constructor(private val app: Context) {
     }
 
     private fun startInternal(callerEnv: Map<String, String>, expectedGen: Int) {
-        val rootfs = FeatherRuntimeDownloader.rootfsDir(app)
-        val currentVer = FeatherRuntimeDownloader.installedVersion(app)
+        val rootfs = FeatherRuntimeDownloader.rootfsDirInDir(runtimeDir)
+        val currentVer = FeatherRuntimeDownloader.installedVersionInDir(runtimeDir)
         val manifest = if (currentVer == null) {
             synchronized(stateLock) {
                 installedVersion = null
@@ -580,7 +756,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
             val cached = synchronized(stateLock) {
                 cachedManifest?.takeIf { it.runtimeVersion == currentVer }
             }
-            cached ?: FeatherRuntimeDownloader.loadInstalledManifest(app)?.also { loaded ->
+            cached ?: FeatherRuntimeDownloader.loadInstalledManifestInDir(runtimeDir)?.also { loaded ->
                 synchronized(stateLock) {
                     installedVersion = currentVer
                     cachedManifest = loaded
@@ -601,17 +777,17 @@ class FeatherRuntimeController private constructor(private val app: Context) {
         }
 
         if (!startForegroundIfCurrent(expectedGen, "Starting local engine...")) return
-        FeatherRuntimeDownloader.refreshResolvConf(app, rootfs)
+        refreshResolvConf(rootfs)
 
-        var currentDirectFailed = prefs.getString(KEY_DIRECT_FAILED_VERSION, null) == manifest.runtimeVersion
-        var currentTawcFailed = prefs.getString(KEY_TAWC_FAILED_VERSION, null) == manifest.runtimeVersion
+        var currentDirectFailed = failureStore.getString(KEY_DIRECT_FAILED_VERSION) == manifest.runtimeVersion
+        var currentTawcFailed = failureStore.getString(KEY_TAWC_FAILED_VERSION) == manifest.runtimeVersion
 
-        val listener = object : FeatherDshProcess.Listener {
+        val listener = object : ProcessListener {
             override fun onLog(redactedLine: String) {
                 appendRedactedLog(redactedLine)
             }
 
-            override fun onReady(source: FeatherDshProcess, baseUrl: String, token: String) {
+            override fun onReady(source: ManagedProcess, baseUrl: String, token: String) {
                 val updated = synchronized(stateLock) {
                     if (source !== activeProcess || expectedGen != operationGen) return@synchronized false
                     this@FeatherRuntimeController.phase = RuntimePhase.RUNNING
@@ -624,11 +800,11 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                 }
                 if (!updated) return
                 wakeLockPolicy.setEngineRunning(true)
-                FeatherDshService.updateNotification(app)
+                foregroundController.updateNotification()
                 broadcastStatus()
             }
 
-            override fun onExit(source: FeatherDshProcess, exitCode: Int, expected: Boolean, readySeen: Boolean) {
+            override fun onExit(source: ManagedProcess, exitCode: Int, expected: Boolean, readySeen: Boolean) {
                 val isCurrent = synchronized(stateLock) {
                     source === activeProcess && expectedGen == operationGen
                 }
@@ -645,11 +821,11 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                     if (shouldRetry && method != null) {
                         when (method) {
                             FeatherLaunch.LaunchMethod.DIRECT -> {
-                                prefs.edit().putString(KEY_DIRECT_FAILED_VERSION, manifest.runtimeVersion).apply()
+                                failureStore.putStrings(mapOf(KEY_DIRECT_FAILED_VERSION to manifest.runtimeVersion))
                                 appendLog("[feather] direct launch exited before ready (code $exitCode); falling back")
                             }
                             FeatherLaunch.LaunchMethod.TAWCROOT -> {
-                                prefs.edit().putString(KEY_TAWC_FAILED_VERSION, manifest.runtimeVersion).apply()
+                                failureStore.putStrings(mapOf(KEY_TAWC_FAILED_VERSION to manifest.runtimeVersion))
                                 appendLog("[feather] tawcroot launch exited before ready (code $exitCode); falling back to proot")
                             }
                             FeatherLaunch.LaunchMethod.PROOT -> Unit
@@ -701,22 +877,21 @@ class FeatherRuntimeController private constructor(private val app: Context) {
         // (e.g. execve EACCES / W^X / writeDevView IOException or IllegalStateException).
         var attempts = 0
         while (attempts++ < 3) {
-            val plannedMethod = FeatherLaunch.selectMethod(
-                rootfs = rootfs,
-                abi = manifest.abi,
-                nativeLibraryDir = app.applicationInfo.nativeLibraryDir,
-                apiLevel = Build.VERSION.SDK_INT,
-                directFailed = currentDirectFailed,
-                tawcFailed = currentTawcFailed,
+            val plannedMethod = methodSelector(
+                rootfs,
+                manifest.abi,
+                nativeLibraryDir,
+                apiLevel,
+                currentDirectFailed,
+                currentTawcFailed,
             )
 
-            val proc = FeatherDshProcess(
-                context = app,
-                manifest = manifest,
-                rootfs = rootfs,
-                totalMemoryBytes = totalMemoryBytes,
-                lowRamDevice = lowRamDevice,
-                listener = listener,
+            val proc = processFactory(
+                manifest,
+                rootfs,
+                totalMemoryBytes,
+                lowRamDevice,
+                listener,
             )
 
             val published = synchronized(stateLock) {
@@ -763,25 +938,27 @@ class FeatherRuntimeController private constructor(private val app: Context) {
                     FeatherLaunch.LaunchMethod.PROOT -> false
                 }
                 if (canFallback) {
-                    val editor = prefs.edit()
+                    val updates = LinkedHashMap<String, String>(2)
                     when (failedMethod) {
                         FeatherLaunch.LaunchMethod.DIRECT -> {
                             currentDirectFailed = true
-                            editor.putString(KEY_DIRECT_FAILED_VERSION, manifest.runtimeVersion)
+                            updates[KEY_DIRECT_FAILED_VERSION] = manifest.runtimeVersion
                             appendLog("[feather] direct launch failed ($msg); falling back")
                         }
                         FeatherLaunch.LaunchMethod.TAWCROOT -> {
                             if (plannedMethod == FeatherLaunch.LaunchMethod.DIRECT && !currentDirectFailed) {
                                 currentDirectFailed = true
-                                editor.putString(KEY_DIRECT_FAILED_VERSION, manifest.runtimeVersion)
+                                updates[KEY_DIRECT_FAILED_VERSION] = manifest.runtimeVersion
                             }
                             currentTawcFailed = true
-                            editor.putString(KEY_TAWC_FAILED_VERSION, manifest.runtimeVersion)
+                            updates[KEY_TAWC_FAILED_VERSION] = manifest.runtimeVersion
                             appendLog("[feather] tawcroot launch failed ($msg); falling back to proot")
                         }
                         FeatherLaunch.LaunchMethod.PROOT -> Unit
                     }
-                    editor.apply()
+                    if (updates.isNotEmpty()) {
+                        failureStore.putStrings(updates)
+                    }
 
                     val shouldRetry = synchronized(stateLock) {
                         if (expectedGen != operationGen) return@synchronized false
@@ -818,7 +995,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
     }
 
     private fun isInstalledLocked(): Boolean {
-        val ver = FeatherRuntimeDownloader.installedVersion(app)
+        val ver = FeatherRuntimeDownloader.installedVersionInDir(runtimeDir)
         if (ver == null) {
             installedVersion = null
             cachedManifest = null
@@ -827,7 +1004,7 @@ class FeatherRuntimeController private constructor(private val app: Context) {
         }
         val versionChanged = installedVersion != ver
         val manifest = if (versionChanged || cachedManifest == null || cachedManifest?.runtimeVersion != ver) {
-            FeatherRuntimeDownloader.loadInstalledManifest(app)
+            FeatherRuntimeDownloader.loadInstalledManifestInDir(runtimeDir)
         } else {
             cachedManifest
         }
@@ -861,24 +1038,20 @@ class FeatherRuntimeController private constructor(private val app: Context) {
 
     private fun startForegroundIfCurrent(gen: Int, statusText: String): Boolean = synchronized(stateLock) {
         if (gen != operationGen) return@synchronized false
-        FeatherDshService.startForegroundEngine(app, statusText)
+        foregroundController.startForegroundEngine(statusText)
         true
     }
 
     private fun stopForegroundIfCurrent(gen: Int) {
         synchronized(stateLock) {
             if (gen == operationGen) {
-                FeatherDshService.stopForegroundEngine(app)
+                foregroundController.stopForegroundEngine()
             }
         }
     }
 
     private fun postMain(action: () -> Unit) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            action()
-        } else {
-            mainHandler.post(action)
-        }
+        mainPoster(action)
     }
 
     private fun broadcastStatus() {
@@ -904,11 +1077,29 @@ class FeatherRuntimeController private constructor(private val app: Context) {
 
     companion object {
         private const val PREFS_NAME = "dsh_feather_runtime_prefs"
-        private const val KEY_DIRECT_FAILED_VERSION = "direct_failed_version"
-        private const val KEY_TAWC_FAILED_VERSION = "tawc_failed_version"
+        internal const val KEY_DIRECT_FAILED_VERSION = "direct_failed_version"
+        internal const val KEY_TAWC_FAILED_VERSION = "tawc_failed_version"
         private const val NOTIF_PROGRESS_STEP_PCT = 5
         private const val NOTIF_PROGRESS_INTERVAL_MS = 2_000L
         private val COMPILE_CACHE_SEGMENTS = listOf("root", ".cache", "node-compile-cache")
+
+        private fun readDeviceMemoryInfo(app: Context): Pair<Long?, Boolean> = runCatching {
+            val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val info = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(info)
+            info.totalMem.takeIf { it > 0L } to am.isLowRamDevice
+        }.getOrDefault(null to false)
+
+        private fun createMainPoster(): (() -> Unit) -> Unit {
+            val mainHandler = Handler(Looper.getMainLooper())
+            return { action ->
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    action()
+                } else {
+                    mainHandler.post(action)
+                }
+            }
+        }
 
         internal data class DirectoryStats(val bytes: Long, val files: Int) {
             companion object {

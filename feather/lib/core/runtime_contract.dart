@@ -28,19 +28,25 @@ const String kFeatherEventTypeNetworkChanged = 'networkChanged';
 class FeatherRuntimeRelease {
   const FeatherRuntimeRelease._();
 
-  static const String releaseTag = 'runtime-arm64-v8a-r16';
-  static const String runtimeVersion = 'r16-dsh0.2.2-rc.1-node24.22.1-ubuntu24.04.5-dcf4b109449b';
+  static const String releaseTag = 'runtime-arm64-v8a-r17';
+  static const String runtimeVersion = 'r17-dsh0.2.2-rc.1-node24.22.1-ubuntu24.04.5-8ae721a2da9f';
   static const String dshVersion = '0.2.2-rc.1';
   static const String nodeVersion = '24.22.1';
 
   static const String manifestUrl =
-      'https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r16/manifest.json';
-  static const String manifestSha256 = 'a2b3438f54c85d72915ed0d055fd1451f331fd5286949eebc821f163d9aaa669';
+      'https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r17/manifest.json';
+  static const String manifestSha256 = 'd0b5e7cc94063018afb4dd34621d5d1b234c187948b5b06e1356504f359c22a5';
 
   static const String rootfsUrl =
-      'https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r16/rootfs-arm64-v8a.tar.zst';
-  static const String rootfsSha256 = 'dcf4b109449b1caa3261fc958cc04359bc6ac42fb679b33155a68463eb18fe9e';
-  static const int rootfsSizeBytes = 172733699;
+      'https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r17/base-arm64-v8a.tar.zst';
+  static const String rootfsSha256 = '40890f0d1318a5fc2c7a9cb0d09ff12c945ff74f71fdfe14afe3944205776c8d';
+  static const int rootfsSizeBytes = 170806360;
+
+  static const int baseSizeBytes = 93982537;
+  static const String engineUrl =
+      'https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r17/engine-arm64-v8a.tar.zst';
+  static const String engineSha256 = '4d737e3001c3b846dd4c7ca85cd6fb4fb3070cf79c14ff89c6ce2e76e417082c';
+  static const int engineSizeBytes = 76823823;
 }
 
 /// Lifecycle phase of the on-device local DSH runtime.

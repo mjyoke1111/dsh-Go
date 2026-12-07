@@ -7,6 +7,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/chat_state.dart';
 import '../../state/connection_state.dart';
+import '../../state/hosts_state.dart';
+import '../../state/recent_models_state.dart';
 import '../../theme/feather_theme.dart';
 
 /// Opens the clean model and reasoning effort picker sheet.
@@ -115,6 +117,10 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
       ),
     );
     final isConnected = ref.watch(connectionProvider.select((c) => c.isConnected));
+    final activeHostId = ref.watch(hostsProvider.select((h) => h.activeHostId));
+    final recentEntries = ref.watch(
+      recentModelsProvider.select((map) => map[activeHostId] ?? const <RecentModelEntry>[]),
+    );
     final activeProvider = currentProvider ?? catalog?.defaultSelection?.provider;
     final activeModelId = currentModel ?? catalog?.defaultSelection?.model;
     final activeEffort = currentReasoningEffort ?? catalog?.defaultSelection?.reasoningEffort;
@@ -123,6 +129,18 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
 
     final query = _searchQuery.trim().toLowerCase();
+    final recentItems = <({RecentModelEntry entry, ModelInfo info})>[];
+    if (catalog != null && query.isEmpty && recentEntries.isNotEmpty) {
+      final modelByKey = <String, ModelInfo>{
+        for (final m in catalog.models) '${m.provider}\u0000${m.id}': m,
+      };
+      for (final entry in recentEntries) {
+        final info = modelByKey['${entry.provider}\u0000${entry.model}'];
+        if (info != null) {
+          recentItems.add((entry: entry, info: info));
+        }
+      }
+    }
     final filteredGroups = catalog == null
         ? const <({String name, List<ModelInfo> models})>[]
         : [
@@ -360,6 +378,57 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
                   shrinkWrap: true,
                   padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
                   children: [
+                    if (recentItems.isNotEmpty) ...[
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2, bottom: 8, left: 2),
+                        child: Text(
+                          'Recent',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: c.inkMuted,
+                            letterSpacing: 0.2,
+                          ),
+                        ),
+                      ),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          for (final item in recentItems)
+                            _RecentModelChip(
+                              key: ValueKey<String>('recent_model_${item.info.provider}::${item.info.id}'),
+                              label: item.info.name,
+                              selected: item.info.provider == activeProvider &&
+                                  item.info.id == activeModelId,
+                              switching: _selectingModelKey ==
+                                  '${item.info.provider}::${item.info.id}',
+                              onTap: _selecting
+                                  ? null
+                                  : () async {
+                                      final target = item.info;
+                                      final preferredEffort = item.entry.reasoningEffort;
+                                      final resolvedEffort =
+                                          (preferredEffort != null &&
+                                              target.efforts.any((e) => e.id == preferredEffort))
+                                          ? preferredEffort
+                                          : (target.efforts.any((e) => e.id == activeEffort)
+                                              ? activeEffort
+                                              : target.defaultEffort);
+                                      final ok = await _select(
+                                        provider: target.provider,
+                                        model: target.id,
+                                        reasoningEffort: resolvedEffort,
+                                      );
+                                      if (ok && context.mounted && target.efforts.isEmpty) {
+                                        unawaited(Navigator.of(context).maybePop());
+                                      }
+                                    },
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                    ],
                     for (final group in filteredGroups) ...[
                       Padding(
                         padding: const EdgeInsets.only(top: 4, bottom: 8, left: 2),
@@ -519,6 +588,76 @@ class _ModelRow extends StatelessWidget {
                 color: selected ? c.accent : c.inkMuted,
               ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _RecentModelChip extends StatelessWidget {
+  const _RecentModelChip({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+    this.switching = false,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback? onTap;
+  final bool switching;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: 'Recent model $label',
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(999),
+        child: AnimatedContainer(
+          duration: FeatherStyle.animFast,
+          curve: FeatherStyle.animCurve,
+          constraints: const BoxConstraints(maxWidth: 240),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
+          decoration: BoxDecoration(
+            color: selected ? c.accentSoft : c.surface,
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: selected ? c.accent : c.border, width: 1),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (switching)
+                SizedBox.square(
+                  dimension: 12,
+                  child: CircularProgressIndicator(strokeWidth: 1.6, color: c.accent),
+                )
+              else
+                Icon(
+                  selected ? Icons.check_rounded : Icons.history_rounded,
+                  size: 13.5,
+                  color: selected ? c.accent : c.inkMuted,
+                ),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.2,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                    color: selected ? c.accent : c.ink,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

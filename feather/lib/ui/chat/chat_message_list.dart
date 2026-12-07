@@ -31,6 +31,10 @@ class ChatMessageList extends ConsumerStatefulWidget {
     this.activeSearchItemIndex = -1,
     this.searchTotalItems = 0,
     this.searchScrollNonce = 0,
+    this.jumpTargetKey,
+    this.jumpTargetIndex = -1,
+    this.jumpTotalItems = 0,
+    this.jumpScrollNonce = 0,
   });
 
   final Future<void> Function() onViewLogs;
@@ -44,6 +48,10 @@ class ChatMessageList extends ConsumerStatefulWidget {
   final int activeSearchItemIndex;
   final int searchTotalItems;
   final int searchScrollNonce;
+  final String? jumpTargetKey;
+  final int jumpTargetIndex;
+  final int jumpTotalItems;
+  final int jumpScrollNonce;
 
   @override
   ConsumerState<ChatMessageList> createState() => _ChatMessageListState();
@@ -118,6 +126,13 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
         widget.activeSearchItemIndex,
         widget.searchTotalItems,
       );
+    } else if (widget.jumpTargetKey != null &&
+        widget.jumpScrollNonce != oldWidget.jumpScrollNonce) {
+      _scrollToMatch(
+        widget.jumpTargetKey!,
+        widget.jumpTargetIndex,
+        widget.jumpTotalItems,
+      );
     }
   }
 
@@ -130,15 +145,21 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
   }
 
   void _syncSearchAnchorKeys() {
-    if (widget.searchMatchKeys.isEmpty) {
+    final jumpKey = widget.jumpTargetKey;
+    if (widget.searchMatchKeys.isEmpty && jumpKey == null) {
       if (_searchAnchorKeys.isNotEmpty) {
         _searchAnchorKeys.clear();
       }
       return;
     }
-    _searchAnchorKeys.removeWhere((k, _) => !widget.searchMatchKeys.contains(k));
+    _searchAnchorKeys.removeWhere(
+      (k, _) => !widget.searchMatchKeys.contains(k) && k != jumpKey,
+    );
     for (final key in widget.searchMatchKeys) {
       _searchAnchorKeys.putIfAbsent(key, GlobalKey.new);
+    }
+    if (jumpKey != null) {
+      _searchAnchorKeys.putIfAbsent(jumpKey, GlobalKey.new);
     }
   }
 
@@ -249,13 +270,13 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
       } else if (_visibleIndexTracker.hasRange && itemIndex > _visibleIndexTracker.maxIndex!) {
         final gap = itemIndex - _visibleIndexTracker.maxIndex!;
         final avgHeight = totalItems > 0 ? (span + pos.viewportDimension) / totalItems : 120.0;
-        final lower = math.min(pos.viewportDimension * 0.75, span);
+        final lower = math.max(0.0, math.min(pos.viewportDimension * 0.75, span));
         final step = (gap * avgHeight).clamp(lower, span);
         target = (pos.pixels + step).clamp(minExtent, maxExtent);
       } else if (_visibleIndexTracker.hasRange && itemIndex < _visibleIndexTracker.minIndex!) {
         final gap = _visibleIndexTracker.minIndex! - itemIndex;
         final avgHeight = totalItems > 0 ? (span + pos.viewportDimension) / totalItems : 120.0;
-        final lower = math.min(pos.viewportDimension * 0.75, span);
+        final lower = math.max(0.0, math.min(pos.viewportDimension * 0.75, span));
         final step = (gap * avgHeight).clamp(lower, span);
         target = (pos.pixels - step).clamp(minExtent, maxExtent);
       } else if ((projected - lastEstimate).abs() >= 24) {
@@ -544,7 +565,7 @@ class _SettledItemsSliverState extends ConsumerState<_SettledItemsSliver> {
           final keyStr = item.key;
           final isMatch = widget.searchMatchKeys.contains(keyStr);
           final isActiveMatch = widget.activeSearchMatchKey == keyStr;
-          final anchorKey = isMatch ? widget.searchAnchorKeys[keyStr] : null;
+          final anchorKey = widget.searchAnchorKeys[keyStr];
           final itemView = ChatItemView(
             item: item,
             isLastAssistant: !hasLiveStreaming && keyStr == lastAssistantKey,
@@ -628,7 +649,7 @@ class _LiveTailSliver extends ConsumerWidget {
     final keyStr = liveItem.key;
     final isMatch = searchMatchKeys.contains(keyStr);
     final isActiveMatch = activeSearchMatchKey == keyStr;
-    final anchorKey = isMatch ? searchAnchorKeys[keyStr] : null;
+    final anchorKey = searchAnchorKeys[keyStr];
     final view = ChatItemView(
       item: liveItem,
       isLastAssistant: true,

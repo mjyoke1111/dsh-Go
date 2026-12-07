@@ -108,11 +108,11 @@ void main() {
       expect(find.byType(ChatPage), findsOneWidget);
       expect(find.text("Hi, I'm DSH Feather."), findsOneWidget);
       expect(find.text('Inspired by DeepSeek Harness'), findsOneWidget);
-      expect(find.text('Install Local Engine (~165 MB)'), findsOneWidget);
+      expect(find.text('Install Local Engine (~163 MB)'), findsOneWidget);
       expect(find.text('Connect Remote / SSH Host'), findsOneWidget);
       expect(find.text('Local · Not installed'), findsOneWidget);
 
-      await tester.tap(find.text('Install Local Engine (~165 MB)'));
+      await tester.tap(find.text('Install Local Engine (~163 MB)'));
       await tester.pump();
       expect(env.bridge.installAndStartCalls, 1);
     });
@@ -126,7 +126,7 @@ void main() {
         const RuntimeStatus(
           phase: RuntimePhase.downloading,
           progress: 0.42,
-          detail: 'Downloading 62 / 165 MB',
+          detail: 'Downloading 62 / 163 MB',
         ),
       );
       await tester.pump();
@@ -137,7 +137,7 @@ void main() {
       final indicator = tester.widget<LinearProgressIndicator>(progressFinder);
       expect(indicator.value, closeTo(0.42, 0.0001));
 
-      expect(find.text('Downloading 62 / 165 MB'), findsOneWidget);
+      expect(find.text('Downloading 62 / 163 MB'), findsOneWidget);
       expect(find.text('Installing...'), findsOneWidget);
       expect(find.text('Local · Downloading...'), findsOneWidget);
 
@@ -221,7 +221,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('About'), findsOneWidget);
-      expect(find.text('DSH Feather v2.5.0'), findsOneWidget);
+      expect(find.text('DSH Feather v2.6.0'), findsOneWidget);
       expect(find.text('Check for Updates'), findsOneWidget);
       expect(find.text('AGPL-3.0'), findsOneWidget);
       expect(find.text('github.com/mjyoke1111/dsh-Go'), findsOneWidget);

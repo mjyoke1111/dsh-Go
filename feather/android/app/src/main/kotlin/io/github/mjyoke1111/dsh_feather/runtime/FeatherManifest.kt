@@ -9,6 +9,7 @@ data class RuntimeArchive(
     val bytes: Long,
     val sha256: String?,
     val uncompressedBytes: Long,
+    val role: String? = null,
 ) {
     val isZstd: Boolean get() = asset.endsWith(".tar.zst", ignoreCase = true)
     val isXz: Boolean get() = asset.endsWith(".tar.xz", ignoreCase = true)
@@ -17,7 +18,8 @@ data class RuntimeArchive(
 
 /**
  * Parsed representation of a standalone DSH runtime `manifest.json`
- * (e.g. `runtime-arm64-v8a-r16/manifest.json`). Pure JVM and unit-testable.
+ * (Schema 1 single-archive or Schema 2 layered `base` + `engine`).
+ * Pure JVM and unit-testable.
  */
 data class FeatherManifest(
     val schema: Int,
@@ -33,12 +35,21 @@ data class FeatherManifest(
     val primaryArchive: RuntimeArchive get() = archives.first()
     val rootfsAsset: String get() = primaryArchive.asset
     val isZstd: Boolean get() = primaryArchive.isZstd
-    val rootfsBytes: Long get() = archives.sumOf { it.bytes.coerceAtLeast(0L) }
+    val totalBytes: Long get() = archives.sumOf { it.bytes.coerceAtLeast(0L) }
+    val rootfsBytes: Long get() = totalBytes
     val rootfsSha256: String? get() = if (archives.size == 1) archives[0].sha256 else null
     val uncompressedBytes: Long get() = archives.sumOf { it.uncompressedBytes.coerceAtLeast(0L) }
+    val isLayered: Boolean get() = schema >= 2 && archives.size >= 2
+    val baseArchive: RuntimeArchive?
+        get() = archives.firstOrNull { it.role.equals("base", ignoreCase = true) }
+            ?: if (isLayered) archives.firstOrNull() else null
+    val engineArchive: RuntimeArchive?
+        get() = archives.firstOrNull { it.role.equals("engine", ignoreCase = true) }
+            ?: if (isLayered && archives.size >= 2) archives[1] else null
 
     companion object {
         private val SHA256_REGEX = Regex("[0-9a-fA-F]{64}")
+        private val ROLE_REGEX = Regex("[a-z0-9][a-z0-9_-]{0,31}")
         private val SUPPORTED_ABIS = setOf("arm64-v8a", "x86_64")
         private val SUPPORTED_FORMATS = setOf("tar.zst", "tar.xz", "tar.gz")
 
@@ -73,10 +84,12 @@ data class FeatherManifest(
             val abi = json.str("abi")
             val archives = when (schema) {
                 1 -> {
-                    require(!json.has("layers")) { "Schema 1 manifest must not declare layers" }
+                    require(!json.has("layers") && !json.has("archives")) {
+                        "Schema 1 manifest must not declare layers or archives"
+                    }
                     val rootfs = json.str("rootfs")
                     require(rootfs.isNotEmpty()) { "Schema 1 manifest missing rootfs asset name" }
-                    require(!rootfs.contains('/') && !rootfs.contains('\\')) {
+                    require(!rootfs.contains('/') && !rootfs.contains('\\') && !rootfs.contains("..")) {
                         "Invalid Schema 1 rootfs asset path: $rootfs"
                     }
                     require(hasSupportedArchiveExtension(rootfs)) {
@@ -102,43 +115,155 @@ data class FeatherManifest(
                             bytes = json.optLong("rootfsBytes", -1L),
                             sha256 = sha?.lowercase(),
                             uncompressedBytes = json.optLong("uncompressedBytes", -1L),
+                            role = null,
                         ),
                     )
                 }
                 2 -> {
-                    require(!json.has("rootfs") && !json.has("rootfsSha256") && !json.has("rootfsFormat")) {
+                    require(!json.has("rootfs") && !json.has("rootfsSha256")) {
                         "Schema 2 manifest must not mix legacy rootfs fields"
                     }
                     require(abi in SUPPORTED_ABIS) { "Unsupported manifest ABI: $abi" }
-                    val layers = json.optJSONObject("layers")
-                        ?: throw IllegalArgumentException("Schema 2 manifest missing layers")
-                    listOf("base", "engine").map { name ->
-                        val layer = layers.optJSONObject(name)
-                            ?: throw IllegalArgumentException("Schema 2 manifest missing layer: $name")
-                        val asset = layer.str("asset")
-                        val bytes = layer.optLong("bytes", -1L)
-                        val tarBytes = layer.optLong("tarBytes", -1L)
-                        val uncompressed = layer.optLong("uncompressedBytes", -1L)
-                        val digest = layer.str("sha256")
-                        val tarDigest = layer.str("tarSha256")
-                        require(bytes > 0L && uncompressed >= 0L && tarBytes >= 0L) {
-                            "Invalid layer byte counts for $name"
+                    val rootfsFormat = json.str("rootfsFormat")
+                    val normalizedFormat = if (rootfsFormat.isNotEmpty()) {
+                        val lower = rootfsFormat.lowercase()
+                        require(lower in SUPPORTED_FORMATS) {
+                            "Unsupported Schema 2 rootfsFormat: $rootfsFormat"
                         }
-                        require(
-                            asset in setOf("$name-$abi.tar.zst", "$name-$abi.tar.xz", "$name-$abi.tar.gz"),
-                        ) {
-                            "Unexpected layer asset name: $asset"
-                        }
-                        require(SHA256_REGEX.matches(digest) && SHA256_REGEX.matches(tarDigest)) {
-                            "Invalid SHA-256 digest for layer $name"
-                        }
-                        RuntimeArchive(
-                            asset = asset,
-                            bytes = bytes,
-                            sha256 = digest.lowercase(),
-                            uncompressedBytes = uncompressed,
-                        )
+                        lower
+                    } else {
+                        null
                     }
+                    val hasLayers = json.has("layers") && !json.isNull("layers")
+                    val hasArchives = json.has("archives") && !json.isNull("archives")
+                    require(!(hasLayers && hasArchives)) {
+                        "Schema 2 manifest must not declare both layers and archives"
+                    }
+                    require(hasLayers || hasArchives) {
+                        "Schema 2 manifest missing layers or archives"
+                    }
+
+                    val parsedArchives = if (hasLayers) {
+                        val layers = json.optJSONObject("layers")
+                            ?: throw IllegalArgumentException("Schema 2 manifest missing layers")
+                        listOf("base", "engine").map { name ->
+                            val layer = layers.optJSONObject(name)
+                                ?: throw IllegalArgumentException("Schema 2 manifest missing layer: $name")
+                            val asset = layer.str("asset")
+                            val bytes = layer.optLong("bytes", -1L)
+                            val uncompressed = layer.optLong("uncompressedBytes", -1L)
+                            val digest = layer.str("sha256")
+                            require(bytes > 0L && uncompressed >= 0L) {
+                                "Invalid layer byte counts for $name"
+                            }
+                            if (layer.has("tarBytes") && !layer.isNull("tarBytes")) {
+                                require(layer.optLong("tarBytes", -1L) >= 0L) {
+                                    "Invalid tarBytes for layer $name"
+                                }
+                            }
+                            require(
+                                asset in setOf("$name-$abi.tar.zst", "$name-$abi.tar.xz", "$name-$abi.tar.gz"),
+                            ) {
+                                "Unexpected layer asset name: $asset"
+                            }
+                            require(SHA256_REGEX.matches(digest)) {
+                                "Invalid SHA-256 digest for layer $name"
+                            }
+                            if (layer.has("tarSha256") && !layer.isNull("tarSha256")) {
+                                val tarDigest = layer.str("tarSha256")
+                                require(SHA256_REGEX.matches(tarDigest)) {
+                                    "Invalid tarSha256 digest for layer $name"
+                                }
+                            }
+                            RuntimeArchive(
+                                asset = asset,
+                                bytes = bytes,
+                                sha256 = digest.lowercase(),
+                                uncompressedBytes = uncompressed,
+                                role = name,
+                            )
+                        }
+                    } else {
+                        val archivesArr = json.optJSONArray("archives")
+                            ?: throw IllegalArgumentException(
+                                "Schema 2 manifest invalid archives: expected JSON array",
+                            )
+                        require(archivesArr.length() >= 2) {
+                            "Schema 2 manifest archives must contain at least 2 layers"
+                        }
+                        val seenRoles = HashSet<String>()
+                        val seenAssets = HashSet<String>()
+                        val list = List(archivesArr.length()) { index ->
+                            val item = archivesArr.optJSONObject(index)
+                                ?: throw IllegalArgumentException(
+                                    "Invalid manifest archives[$index]: expected JSON object",
+                                )
+                            val role = item.str("role").lowercase().ifEmpty { null }
+                            if (role != null) {
+                                require(ROLE_REGEX.matches(role)) {
+                                    "Invalid archive role at index $index: $role"
+                                }
+                                require(seenRoles.add(role)) {
+                                    "Duplicate archive role in manifest: $role"
+                                }
+                            }
+                            val asset = item.str("asset")
+                            require(asset.isNotEmpty()) { "Manifest archives[$index] missing asset name" }
+                            require(!asset.contains('/') && !asset.contains('\\') && !asset.contains("..")) {
+                                "Invalid Schema 2 archive asset path: $asset"
+                            }
+                            require(hasSupportedArchiveExtension(asset)) {
+                                "Unsupported Schema 2 archive extension: $asset"
+                            }
+                            require(seenAssets.add(asset)) {
+                                "Duplicate archive asset in manifest: $asset"
+                            }
+                            val bytes = item.optLong("bytes", -1L)
+                            val uncompressed = item.optLong("uncompressedBytes", -1L)
+                            require(bytes > 0L && uncompressed >= 0L) {
+                                "Invalid archive byte counts for $asset"
+                            }
+                            if (item.has("tarBytes") && !item.isNull("tarBytes")) {
+                                require(item.optLong("tarBytes", -1L) >= 0L) {
+                                    "Invalid tarBytes for archive $asset"
+                                }
+                            }
+                            val digest = item.str("sha256")
+                            require(SHA256_REGEX.matches(digest)) {
+                                "Invalid SHA-256 digest for archive $asset"
+                            }
+                            if (item.has("tarSha256") && !item.isNull("tarSha256")) {
+                                val tarDigest = item.str("tarSha256")
+                                require(SHA256_REGEX.matches(tarDigest)) {
+                                    "Invalid tarSha256 digest for archive $asset"
+                                }
+                            }
+                            RuntimeArchive(
+                                asset = asset,
+                                bytes = bytes,
+                                sha256 = digest.lowercase(),
+                                uncompressedBytes = uncompressed,
+                                role = role,
+                            )
+                        }
+                        val baseIdx = list.indexOfFirst { it.role == "base" }
+                        val engineIdx = list.indexOfFirst { it.role == "engine" }
+                        if (baseIdx >= 0 && engineIdx >= 0) {
+                            require(baseIdx < engineIdx) {
+                                "Schema 2 manifest base layer must precede engine layer"
+                            }
+                        }
+                        list
+                    }
+
+                    if (normalizedFormat != null) {
+                        for (archive in parsedArchives) {
+                            require(archive.asset.endsWith(".$normalizedFormat", ignoreCase = true)) {
+                                "Manifest rootfsFormat ($rootfsFormat) does not match archive extension (${archive.asset})"
+                            }
+                        }
+                    }
+                    parsedArchives
                 }
                 else -> throw IllegalArgumentException("Unsupported manifest schema: $schema")
             }

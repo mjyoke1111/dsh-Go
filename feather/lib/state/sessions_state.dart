@@ -12,10 +12,45 @@ import 'hosts_state.dart';
 import 'shared_prefs_provider.dart';
 
 const String _kSessionsCacheKeyPrefix = 'feather.cache.sessions.v1.';
+const String _kPinnedSessionsKeyPrefix = 'feather.pinned_sessions.v1.';
 const int _kMaxCachedSessions = 40;
 const Duration _kCacheSaveDebounce = Duration(milliseconds: 450);
 
+/// Filter applied to the sessions drawer list.
+enum SessionFilter { all, pinned, running }
+
 String _sessionsCacheKey(String hostId) => '$_kSessionsCacheKeyPrefix$hostId';
+String _pinnedSessionsKey(String hostId) => '$_kPinnedSessionsKeyPrefix$hostId';
+
+Set<String> _readPinnedSessions(SharedPreferences? prefs, String hostId) {
+  if (prefs == null || hostId.isEmpty) return const <String>{};
+  final raw = prefs.get(_pinnedSessionsKey(hostId));
+  if (raw == null) return const <String>{};
+  final result = <String>{};
+  if (raw is String) {
+    if (raw.isEmpty) return const <String>{};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        for (final entry in decoded) {
+          if (entry is String && entry.trim().isNotEmpty) {
+            result.add(entry.trim());
+          }
+        }
+      }
+    } on Object {
+      return const <String>{};
+    }
+  } else if (raw is List) {
+    for (final entry in raw) {
+      if (entry is String && entry.trim().isNotEmpty) {
+        result.add(entry.trim());
+      }
+    }
+  }
+  if (result.isEmpty) return const <String>{};
+  return Set<String>.unmodifiable(result);
+}
 
 SharedPreferences? _tryReadSharedPrefs(Ref ref) {
   try {
@@ -150,6 +185,8 @@ class SessionsState {
     this.error,
     this.searchQuery = '',
     this.previewSnippets = const {},
+    this.pinnedIds = const <String>{},
+    this.filter = SessionFilter.all,
   });
 
   final List<SessionSummary> sessions;
@@ -157,26 +194,75 @@ class SessionsState {
   final String? error;
   final String searchQuery;
   final Map<String, String> previewSnippets;
+  final Set<String> pinnedIds;
+  final SessionFilter filter;
 
   List<SessionSummary>? _cachedFiltered;
   Map<String, List<SessionSummary>>? _cachedGrouped;
   int? _cachedGroupedDayKey;
+
+  bool isPinned(String sessionId) => pinnedIds.contains(sessionId);
 
   List<SessionSummary> get filteredSessions {
     final existing = _cachedFiltered;
     if (existing != null) return existing;
 
     final query = searchQuery.trim().toLowerCase();
-    if (query.isEmpty) {
+    final hasQuery = query.isNotEmpty;
+    final hasPinned = pinnedIds.isNotEmpty;
+
+    if (!hasQuery && filter == SessionFilter.all && !hasPinned) {
       return _cachedFiltered = sessions;
     }
-    return _cachedFiltered = List<SessionSummary>.unmodifiable([
-      for (final session in sessions)
-        if ((session.title?.toLowerCase().contains(query) ?? false) ||
-            (session.cwd?.toLowerCase().contains(query) ?? false) ||
-            session.sessionId.toLowerCase().contains(query) ||
-            (previewSnippets[session.sessionId]?.toLowerCase().contains(query) ?? false))
-          session,
+
+    final pinned = <SessionSummary>[];
+    final unpinned = <SessionSummary>[];
+    var pinnedNeedsSort = false;
+    var unpinnedNeedsSort = false;
+
+    for (final session in sessions) {
+      final sessionPinned = hasPinned && pinnedIds.contains(session.sessionId);
+      switch (filter) {
+        case SessionFilter.all:
+          break;
+        case SessionFilter.pinned:
+          if (!sessionPinned) continue;
+        case SessionFilter.running:
+          if (!session.running) continue;
+      }
+      if (hasQuery &&
+          !(session.title?.toLowerCase().contains(query) ?? false) &&
+          !(session.cwd?.toLowerCase().contains(query) ?? false) &&
+          !session.sessionId.toLowerCase().contains(query) &&
+          !(previewSnippets[session.sessionId]?.toLowerCase().contains(query) ?? false)) {
+        continue;
+      }
+      if (sessionPinned) {
+        if (pinned.isNotEmpty && session.updatedAt.isAfter(pinned.last.updatedAt)) {
+          pinnedNeedsSort = true;
+        }
+        pinned.add(session);
+      } else {
+        if (unpinned.isNotEmpty && session.updatedAt.isAfter(unpinned.last.updatedAt)) {
+          unpinnedNeedsSort = true;
+        }
+        unpinned.add(session);
+      }
+    }
+
+    if (pinnedNeedsSort) {
+      pinned.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    }
+    if (unpinnedNeedsSort) {
+      unpinned.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    }
+
+    if (pinned.isEmpty && unpinned.isEmpty) {
+      return _cachedFiltered = const <SessionSummary>[];
+    }
+    return _cachedFiltered = List<SessionSummary>.unmodifiable(<SessionSummary>[
+      ...pinned,
+      ...unpinned,
     ]);
   }
 
@@ -235,7 +321,8 @@ class SessionsState {
     return '$prefix${snippet.substring(start, end).trim()}$suffix';
   }
 
-  /// Sessions grouped into `Today`, `Yesterday`, `Previous 7 days`, and `Older`.
+  /// Sessions grouped into `Pinned` (when pinned sessions exist), `Today`,
+  /// `Yesterday`, `Previous 7 days`, and `Older`.
   Map<String, List<SessionSummary>> get groupedSessions {
     final now = DateTime.now();
     final dayKey = now.year * 10000 + now.month * 100 + now.day;
@@ -248,12 +335,17 @@ class SessionsState {
     final yesterdayStart = DateTime(now.year, now.month, now.day - 1);
     final weekStart = DateTime(now.year, now.month, now.day - 7);
 
+    final pinned = <SessionSummary>[];
     final today = <SessionSummary>[];
     final yesterday = <SessionSummary>[];
     final previous7Days = <SessionSummary>[];
     final older = <SessionSummary>[];
 
     for (final session in filteredSessions) {
+      if (pinnedIds.contains(session.sessionId)) {
+        pinned.add(session);
+        continue;
+      }
       final localTime = session.updatedAt.toLocal();
       if (!localTime.isBefore(todayStart)) {
         today.add(session);
@@ -268,6 +360,7 @@ class SessionsState {
 
     _cachedGroupedDayKey = dayKey;
     return _cachedGrouped = Map<String, List<SessionSummary>>.unmodifiable({
+      if (pinned.isNotEmpty) 'Pinned': List<SessionSummary>.unmodifiable(pinned),
       if (today.isNotEmpty) 'Today': List<SessionSummary>.unmodifiable(today),
       if (yesterday.isNotEmpty) 'Yesterday': List<SessionSummary>.unmodifiable(yesterday),
       if (previous7Days.isNotEmpty) 'Previous 7 days': List<SessionSummary>.unmodifiable(previous7Days),
@@ -282,6 +375,8 @@ class SessionsState {
     bool clearError = false,
     String? searchQuery,
     Map<String, String>? previewSnippets,
+    Set<String>? pinnedIds,
+    SessionFilter? filter,
   }) {
     return SessionsState(
       sessions: sessions ?? this.sessions,
@@ -289,6 +384,8 @@ class SessionsState {
       error: clearError ? null : (error ?? this.error),
       searchQuery: searchQuery ?? this.searchQuery,
       previewSnippets: previewSnippets ?? this.previewSnippets,
+      pinnedIds: pinnedIds ?? this.pinnedIds,
+      filter: filter ?? this.filter,
     );
   }
 }
@@ -361,6 +458,9 @@ class SessionsController extends Notifier<SessionsState> {
   StreamSubscription<HostEvent>? _hostEventsSub;
   StreamSubscription<WorkspaceUpdate>? _workspacesSub;
   final Set<String> _archivedIds = {};
+  final Map<String, Set<String>> _pendingPinnedByHost = <String, Set<String>>{};
+  final Map<String, int> _pinnedWriteGenByHost = <String, int>{};
+  Future<void> _pinnedWriteChain = Future<void>.value();
   Timer? _cacheSaveTimer;
   bool _cacheDirty = false;
 
@@ -421,6 +521,7 @@ class SessionsController extends Notifier<SessionsState> {
         ? null
         : initialConnection.client;
     final cachedSnippets = loadCachedPreviewSnippets(_prefs, _boundHostId);
+    final initialPinned = _loadPinnedIdsForHost(_prefs, _boundHostId);
     if (initialClient != null) {
       _boundClient = initialClient;
       _subscribe(initialClient, _generation);
@@ -432,12 +533,14 @@ class SessionsController extends Notifier<SessionsState> {
         sessions: cached.sessions,
         loading: cached.sessions.isEmpty,
         previewSnippets: cachedSnippets,
+        pinnedIds: initialPinned,
       );
     }
 
     return SessionsState(
       sessions: cached.sessions,
       previewSnippets: cachedSnippets,
+      pinnedIds: initialPinned,
     );
   }
 
@@ -455,6 +558,7 @@ class SessionsController extends Notifier<SessionsState> {
     _archivedIds.clear();
 
     final searchQuery = resetSearch ? '' : state.searchQuery;
+    final nextFilter = resetSearch ? SessionFilter.all : state.filter;
     final prefs = _tryReadSharedPrefs(ref);
     final hydratedSessions = hostChanged
         ? _readSessionsCache(prefs, hostId).sessions
@@ -462,6 +566,9 @@ class SessionsController extends Notifier<SessionsState> {
     final hydratedSnippets = hostChanged
         ? loadCachedPreviewSnippets(prefs, hostId)
         : (clearForUnauthorized ? const <String, String>{} : state.previewSnippets);
+    final hydratedPinned = hostChanged
+        ? _loadPinnedIdsForHost(prefs, hostId)
+        : state.pinnedIds;
 
     if (client == null) {
       state = SessionsState(
@@ -469,6 +576,8 @@ class SessionsController extends Notifier<SessionsState> {
         loading: false,
         searchQuery: searchQuery,
         previewSnippets: hydratedSnippets,
+        pinnedIds: hydratedPinned,
+        filter: nextFilter,
       );
       return;
     }
@@ -478,6 +587,8 @@ class SessionsController extends Notifier<SessionsState> {
       loading: hydratedSessions.isEmpty,
       searchQuery: searchQuery,
       previewSnippets: hydratedSnippets,
+      pinnedIds: hydratedPinned,
+      filter: nextFilter,
     );
     _subscribe(client, gen);
     unawaited(refresh());
@@ -551,12 +662,26 @@ class SessionsController extends Notifier<SessionsState> {
             })
           : state.previewSnippets;
 
-      if (removedIds.isNotEmpty || hasArchivedSnippet) {
+      final hasArchivedPin = state.pinnedIds.any(_archivedIds.contains);
+      final nextPinned = hasArchivedPin
+          ? Set<String>.unmodifiable(<String>{
+              for (final id in state.pinnedIds)
+                if (!_archivedIds.contains(id)) id,
+            })
+          : state.pinnedIds;
+
+      if (removedIds.isNotEmpty || hasArchivedSnippet || hasArchivedPin) {
         state = state.copyWith(
           sessions: List<SessionSummary>.unmodifiable(filtered),
           previewSnippets: nextSnippets,
+          pinnedIds: nextPinned,
         );
-        _scheduleCacheSave();
+        if (removedIds.isNotEmpty || hasArchivedSnippet) {
+          _scheduleCacheSave();
+        }
+        if (hasArchivedPin) {
+          unawaited(_persistPinnedIds(_boundHostId, nextPinned));
+        }
       }
 
       final toClean = <String>{
@@ -615,13 +740,25 @@ class SessionsController extends Notifier<SessionsState> {
               ...diskSnippets,
               ...state.previewSnippets,
             });
+      final visibleIds = <String>{for (final session in visible) session.sessionId};
+      final hasStalePins = state.pinnedIds.any((id) => !visibleIds.contains(id));
+      final nextPinned = hasStalePins
+          ? Set<String>.unmodifiable(<String>{
+              for (final id in state.pinnedIds)
+                if (visibleIds.contains(id)) id,
+            })
+          : state.pinnedIds;
       state = state.copyWith(
         sessions: List<SessionSummary>.unmodifiable(visible),
         loading: false,
         clearError: true,
         previewSnippets: mergedSnippets,
+        pinnedIds: nextPinned,
       );
       _scheduleCacheSave();
+      if (hasStalePins) {
+        unawaited(_persistPinnedIds(_boundHostId, nextPinned));
+      }
     } on Object catch (error) {
       if (!ref.mounted || gen != _generation) return;
       state = state.copyWith(
@@ -642,6 +779,61 @@ class SessionsController extends Notifier<SessionsState> {
   void setSearchQuery(String query) {
     if (state.searchQuery == query) return;
     state = state.copyWith(searchQuery: query);
+  }
+
+  /// Sets the active drawer session filter (`all`, `pinned`, or `running`).
+  void setFilter(SessionFilter filter) {
+    if (state.filter == filter) return;
+    state = state.copyWith(filter: filter);
+  }
+
+  /// Toggles the pinned status of [sessionId] for the active host and persists
+  /// the updated set under `'feather.pinned_sessions.v1.<hostId>'`.
+  Future<void> togglePin(String sessionId) {
+    final trimmed = sessionId.trim();
+    if (trimmed.isEmpty) return Future<void>.value();
+    final hostId = _boundHostId;
+    final next = Set<String>.of(state.pinnedIds);
+    if (!next.add(trimmed)) {
+      next.remove(trimmed);
+    }
+    final frozen = next.isEmpty ? const <String>{} : Set<String>.unmodifiable(next);
+    state = state.copyWith(pinnedIds: frozen);
+    return _persistPinnedIds(hostId, frozen);
+  }
+
+  Set<String> _loadPinnedIdsForHost(SharedPreferences? prefs, String hostId) {
+    final pending = _pendingPinnedByHost[hostId];
+    if (pending != null) return pending;
+    return _readPinnedSessions(prefs, hostId);
+  }
+
+  Future<void> _persistPinnedIds(String hostId, Set<String> pinnedIds) {
+    if (hostId.isEmpty) return Future<void>.value();
+    final prefs = _prefs ?? _tryReadSharedPrefs(ref);
+    if (prefs == null) return Future<void>.value();
+    final writeGen = (_pinnedWriteGenByHost[hostId] ?? 0) + 1;
+    _pinnedWriteGenByHost[hostId] = writeGen;
+    _pendingPinnedByHost[hostId] = pinnedIds;
+    final snapshot = List<String>.unmodifiable(pinnedIds);
+
+    final write = _pinnedWriteChain.then((_) async {
+      try {
+        if (snapshot.isEmpty) {
+          await prefs.remove(_pinnedSessionsKey(hostId));
+        } else {
+          await prefs.setString(_pinnedSessionsKey(hostId), jsonEncode(snapshot));
+        }
+      } on Object {
+        // Pin persistence is best-effort.
+      } finally {
+        if (_pinnedWriteGenByHost[hostId] == writeGen) {
+          _pendingPinnedByHost.remove(hostId);
+        }
+      }
+    });
+    _pinnedWriteChain = write.catchError((Object _) {});
+    return write;
   }
 
   /// Updates the in-memory searchable preview snippet for [sessionId].
@@ -852,12 +1044,25 @@ class SessionsController extends Notifier<SessionsState> {
               if (entry.key != sessionId) entry.key: entry.value,
           })
         : state.previewSnippets;
-    if (next.length != state.sessions.length || hadSnippet) {
+    final hadPin = state.pinnedIds.contains(sessionId);
+    final nextPinned = hadPin
+        ? Set<String>.unmodifiable(<String>{
+            for (final id in state.pinnedIds)
+              if (id != sessionId) id,
+          })
+        : state.pinnedIds;
+    if (next.length != state.sessions.length || hadSnippet || hadPin) {
       state = state.copyWith(
         sessions: List<SessionSummary>.unmodifiable(next),
         previewSnippets: nextSnippets,
+        pinnedIds: nextPinned,
       );
-      _scheduleCacheSave();
+      if (next.length != state.sessions.length || hadSnippet) {
+        _scheduleCacheSave();
+      }
+      if (hadPin) {
+        unawaited(_persistPinnedIds(_boundHostId, nextPinned));
+      }
     }
     unawaited(removeCachedPreviewSnippet(_prefs, _boundHostId, sessionId));
     if (ref.read(activeSessionIdProvider) == sessionId) {

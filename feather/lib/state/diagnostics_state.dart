@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../runtime/runtime_bridge.dart';
 import '../ui/chat/markdown_view.dart' show FeatherSyntaxCache;
 import 'chat_state.dart';
+import 'connection_state.dart';
 import 'drafts_state.dart';
 import 'shared_prefs_provider.dart';
 import 'ssh_tunnel.dart';
@@ -32,13 +33,20 @@ class RuntimeDiagnostics {
     this.rootfsBytes = 0,
     this.compileCacheBytes = 0,
     this.compileCacheFiles = 0,
+    this.runtimeSchemaVersion = 1,
+    this.baseLayerCached = false,
+    this.lastExtractMs = 0,
+    this.lastExtractBytes = 0,
+    this.lastExtractEntries = 0,
+    this.nativeLoadError,
   });
 
   factory RuntimeDiagnostics.fromMap(Map<Object?, Object?> map) {
-    int toInt(Object? v) => v is num ? v.toInt() : 0;
+    int toInt(Object? v, [int fallback = 0]) => v is num ? v.toInt() : fallback;
     int? toNullableInt(Object? v) => v is num ? v.toInt() : null;
     String? toStr(Object? v) => v is String && v.isNotEmpty ? v : null;
 
+    final rawSchema = toInt(map['runtimeSchemaVersion'], 1);
     return RuntimeDiagnostics(
       nativeExtractorAvailable: map['nativeExtractorAvailable'] == true,
       launchMethod: toStr(map['launchMethod']),
@@ -47,6 +55,12 @@ class RuntimeDiagnostics {
       rootfsBytes: toInt(map['rootfsBytes']),
       compileCacheBytes: toInt(map['compileCacheBytes']),
       compileCacheFiles: toInt(map['compileCacheFiles']),
+      runtimeSchemaVersion: rawSchema > 0 ? rawSchema : 1,
+      baseLayerCached: map['baseLayerCached'] == true,
+      lastExtractMs: toInt(map['lastExtractMs']),
+      lastExtractBytes: toInt(map['lastExtractBytes']),
+      lastExtractEntries: toInt(map['lastExtractEntries']),
+      nativeLoadError: toStr(map['nativeLoadError']),
     );
   }
 
@@ -57,6 +71,16 @@ class RuntimeDiagnostics {
   final int rootfsBytes;
   final int compileCacheBytes;
   final int compileCacheFiles;
+  final int runtimeSchemaVersion;
+  final bool baseLayerCached;
+  final int lastExtractMs;
+  final int lastExtractBytes;
+  final int lastExtractEntries;
+  final String? nativeLoadError;
+
+  double? get lastExtractMiBPerSec => (lastExtractMs > 0 && lastExtractBytes > 0)
+      ? (lastExtractBytes / (1024 * 1024)) / (lastExtractMs / 1000.0)
+      : null;
 
   RuntimeDiagnostics copyWith({
     bool? nativeExtractorAvailable,
@@ -66,6 +90,12 @@ class RuntimeDiagnostics {
     int? rootfsBytes,
     int? compileCacheBytes,
     int? compileCacheFiles,
+    int? runtimeSchemaVersion,
+    bool? baseLayerCached,
+    int? lastExtractMs,
+    int? lastExtractBytes,
+    int? lastExtractEntries,
+    String? nativeLoadError,
   }) {
     return RuntimeDiagnostics(
       nativeExtractorAvailable: nativeExtractorAvailable ?? this.nativeExtractorAvailable,
@@ -75,6 +105,12 @@ class RuntimeDiagnostics {
       rootfsBytes: rootfsBytes ?? this.rootfsBytes,
       compileCacheBytes: compileCacheBytes ?? this.compileCacheBytes,
       compileCacheFiles: compileCacheFiles ?? this.compileCacheFiles,
+      runtimeSchemaVersion: runtimeSchemaVersion ?? this.runtimeSchemaVersion,
+      baseLayerCached: baseLayerCached ?? this.baseLayerCached,
+      lastExtractMs: lastExtractMs ?? this.lastExtractMs,
+      lastExtractBytes: lastExtractBytes ?? this.lastExtractBytes,
+      lastExtractEntries: lastExtractEntries ?? this.lastExtractEntries,
+      nativeLoadError: nativeLoadError ?? this.nativeLoadError,
     );
   }
 
@@ -87,7 +123,13 @@ class RuntimeDiagnostics {
       other.v8HeapCapMb == v8HeapCapMb &&
       other.rootfsBytes == rootfsBytes &&
       other.compileCacheBytes == compileCacheBytes &&
-      other.compileCacheFiles == compileCacheFiles;
+      other.compileCacheFiles == compileCacheFiles &&
+      other.runtimeSchemaVersion == runtimeSchemaVersion &&
+      other.baseLayerCached == baseLayerCached &&
+      other.lastExtractMs == lastExtractMs &&
+      other.lastExtractBytes == lastExtractBytes &&
+      other.lastExtractEntries == lastExtractEntries &&
+      other.nativeLoadError == nativeLoadError;
 
   @override
   int get hashCode => Object.hash(
@@ -98,6 +140,12 @@ class RuntimeDiagnostics {
     rootfsBytes,
     compileCacheBytes,
     compileCacheFiles,
+    runtimeSchemaVersion,
+    baseLayerCached,
+    lastExtractMs,
+    lastExtractBytes,
+    lastExtractEntries,
+    nativeLoadError,
   );
 }
 
@@ -114,6 +162,7 @@ class FeatherDiagnosticsState {
     this.draftCount = 0,
     this.knownSshHostCount = 0,
     this.knownSshHosts = const [],
+    this.connectionLatencyMs,
     this.lastActionMessage,
   });
 
@@ -126,6 +175,7 @@ class FeatherDiagnosticsState {
   final int draftCount;
   final int knownSshHostCount;
   final List<KnownSshHost> knownSshHosts;
+  final int? connectionLatencyMs;
   final String? lastActionMessage;
 
   /// Syntax highlighting cache hit rate in `0.0..1.0` (`0.0` with zero lookups).
@@ -146,6 +196,8 @@ class FeatherDiagnosticsState {
     int? draftCount,
     int? knownSshHostCount,
     List<KnownSshHost>? knownSshHosts,
+    int? connectionLatencyMs,
+    bool clearConnectionLatencyMs = false,
     String? lastActionMessage,
     bool clearLastActionMessage = false,
   }) {
@@ -159,6 +211,9 @@ class FeatherDiagnosticsState {
       draftCount: draftCount ?? this.draftCount,
       knownSshHostCount: knownSshHostCount ?? this.knownSshHostCount,
       knownSshHosts: knownSshHosts ?? this.knownSshHosts,
+      connectionLatencyMs: clearConnectionLatencyMs
+          ? null
+          : (connectionLatencyMs ?? this.connectionLatencyMs),
       lastActionMessage: clearLastActionMessage
           ? null
           : (lastActionMessage ?? this.lastActionMessage),
@@ -344,6 +399,7 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
       draftCount: _readDraftCount(),
       knownSshHostCount: knownHosts.length,
       knownSshHosts: knownHosts,
+      connectionLatencyMs: _readConnectionLatencyMs(),
       lastActionMessage: lastActionMessage,
     );
   }
@@ -351,6 +407,17 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
   SharedPreferences? _tryReadPrefs() {
     try {
       return ref.read(sharedPreferencesProvider);
+    } on Object {
+      return null;
+    }
+  }
+
+  int? _readConnectionLatencyMs() {
+    try {
+      if (!ref.read(connectionProvider.exists)) {
+        return null;
+      }
+      return ref.read(connectionProvider).lastLatencyMs;
     } on Object {
       return null;
     }

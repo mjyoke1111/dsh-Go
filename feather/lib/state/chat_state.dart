@@ -14,11 +14,18 @@ import 'chat_model_pairing.dart';
 import 'chat_telemetry.dart';
 import 'connection_state.dart';
 import 'hosts_state.dart';
+import 'recent_models_state.dart';
 import 'sessions_state.dart';
 import 'shared_prefs_provider.dart';
 import 'transcript_export.dart';
 
-export 'transcript_export.dart' show formatTranscriptMarkdown;
+export 'transcript_export.dart'
+    show
+        SessionTranscriptStats,
+        computeSessionStats,
+        formatTranscriptCodeBlocks,
+        formatTranscriptJson,
+        formatTranscriptMarkdown;
 
 const String _kChatPreviewKeyPrefix = 'feather.cache.chat_preview.v1.';
 const String _kChatPreviewSnippetsKeyPrefix = 'feather.cache.chat_snippets.v1.';
@@ -2133,9 +2140,23 @@ class ChatController extends Notifier<ChatViewState> {
       clearError: true,
     );
 
-    final client = ref.read(connectionProvider).client;
+    final conn = ref.read(connectionProvider);
+    final client = conn.client;
+    final hostId = conn.host.id.isNotEmpty ? conn.host.id : _boundHostId;
     final sid = state.sessionId ?? ref.read(activeSessionIdProvider);
-    if (client == null || sid == null) return;
+    if (client == null || sid == null) {
+      if (client != null) {
+        unawaited(
+          ref.read(recentModelsProvider.notifier).record(
+            hostId: hostId,
+            provider: provider,
+            model: model,
+            reasoningEffort: reasoningEffort,
+          ),
+        );
+      }
+      return;
+    }
 
     try {
       final selected = await client.setModel(
@@ -2151,6 +2172,14 @@ class ChatController extends Notifier<ChatViewState> {
         currentReasoningEffort: selected.reasoningEffort,
         clearReasoningEffort: selected.reasoningEffort == null,
         clearError: true,
+      );
+      unawaited(
+        ref.read(recentModelsProvider.notifier).record(
+          hostId: hostId,
+          provider: selected.provider,
+          model: selected.model,
+          reasoningEffort: selected.reasoningEffort,
+        ),
       );
     } on Object catch (error) {
       if (ref.mounted && connGen == _connectionGen && watchGen == _watchGen) {
@@ -2223,6 +2252,16 @@ class ChatController extends Notifier<ChatViewState> {
     title: state.title,
     items: state.items,
   );
+
+  SessionTranscriptStats computeStats() => computeSessionStats(state.items);
+
+  String exportJson() => formatTranscriptJson(
+    state.items,
+    title: state.title,
+    sessionId: state.sessionId,
+  );
+
+  String exportCodeBlocks() => formatTranscriptCodeBlocks(state.items);
 
   Future<void> retryLastFailedPrompt() async {
     PendingUserMessage? latestFailed;

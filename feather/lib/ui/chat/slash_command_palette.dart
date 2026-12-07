@@ -61,6 +61,12 @@ const List<SlashCommandEntry> kBuiltInSlashCommands = [
     icon: Icons.search_rounded,
   ),
   SlashCommandEntry(
+    command: '/outline',
+    description: 'Jump to any turn in this chat',
+    kind: SlashCommandKind.local,
+    icon: Icons.format_list_numbered_rounded,
+  ),
+  SlashCommandEntry(
     command: '/compact',
     description: 'Compact conversation context on host',
     kind: SlashCommandKind.host,
@@ -80,7 +86,7 @@ const List<SlashCommandEntry> kBuiltInSlashCommands = [
   ),
   SlashCommandEntry(
     command: '/export',
-    description: 'Export conversation as Markdown',
+    description: 'Inspect stats & export (.md / .json)',
     kind: SlashCommandKind.local,
     icon: Icons.ios_share_rounded,
   ),

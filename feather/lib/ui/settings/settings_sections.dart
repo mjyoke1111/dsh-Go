@@ -340,7 +340,7 @@ class LocalEngineSection extends ConsumerWidget {
       builder: (dialogContext) => AlertDialog(
         title: const Text('Uninstall local engine'),
         content: const Text(
-          'This removes the ~165 MB Linux, Node.js, and DSH runtime from app storage. '
+          'This removes the ~163 MB Linux, Node.js, and DSH runtime from app storage. '
           'You can download it again anytime.',
         ),
         actions: [
@@ -439,7 +439,7 @@ class LocalEngineSection extends ConsumerWidget {
                         if (!(runtime.phase.isInstalled || runtime.runtimeVersion != null) && !runtime.phase.isBusy)
                           FilledButton(
                             onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).installAndStart()),
-                            child: const Text('Install Local Engine (~165 MB)'),
+                            child: const Text('Install Local Engine (~163 MB)'),
                           ),
                         if (runtime.phase == RuntimePhase.installed ||
                             (runtime.phase == RuntimePhase.error && runtime.runtimeVersion != null))
@@ -466,7 +466,7 @@ class LocalEngineSection extends ConsumerWidget {
                           OutlinedButton(
                             onPressed: runtime.phase.isBusy ? null : () => unawaited(_confirmUninstall(context, ref)),
                             style: OutlinedButton.styleFrom(foregroundColor: c.danger),
-                            child: const Text('Uninstall (~165 MB)'),
+                            child: const Text('Uninstall (~163 MB)'),
                           ),
                       ],
                     ),

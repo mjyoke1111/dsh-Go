@@ -7,7 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'shared_prefs_provider.dart';
 
-const String kFeatherAppVersion = '2.5.0';
+const String kFeatherAppVersion = '2.6.0';
 const String kFeatherReleasesApiUrl =
     'https://api.github.com/repos/mjyoke1111/dsh-Go/releases?per_page=30';
 const String kFeatherReleasesWebUrl =

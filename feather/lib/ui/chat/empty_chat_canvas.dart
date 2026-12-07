@@ -134,8 +134,9 @@ class EmptyChatCanvas extends ConsumerWidget {
                           ),
                           const SizedBox(height: 6),
                           Text(
-                            'Download the ~165 MB Linux + Node + DSH runtime once to run agents '
-                            'directly on this phone, or connect a remote/SSH host.',
+                            'Download the ~163 MB Linux + Node + DSH runtime once (~73 MB future '
+                            'engine updates) to run agents directly on this phone, or connect a '
+                            'remote/SSH host.',
                             style: TextStyle(fontSize: 13, height: 1.5, color: c.inkSecondary),
                           ),
                           if (runtime.phase == RuntimePhase.downloading ||
@@ -171,7 +172,7 @@ class EmptyChatCanvas extends ConsumerWidget {
                           FilledButton(
                             onPressed: runtime.phase.isBusy ? null : onInstallLocal,
                             child: Text(
-                              runtime.phase.isBusy ? 'Installing...' : 'Install Local Engine (~165 MB)',
+                              runtime.phase.isBusy ? 'Installing...' : 'Install Local Engine (~163 MB)',
                             ),
                           ),
                           const SizedBox(height: 4),

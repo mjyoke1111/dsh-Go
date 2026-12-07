@@ -20,8 +20,10 @@ import '../../state/settings_state.dart';
 import '../../theme/feather_theme.dart';
 import '../settings/diagnostics_page.dart';
 import '../widgets/engine_logs_sheet.dart';
+import 'conversation_outline_sheet.dart';
 import 'empty_chat_canvas.dart';
 import 'model_picker_sheet.dart';
+import 'session_export_sheet.dart';
 import 'slash_command_palette.dart';
 
 export 'empty_chat_canvas.dart'
@@ -57,6 +59,8 @@ class ComposerBar extends ConsumerStatefulWidget {
     this.editingMessage,
     this.onCancelEdit,
     this.onOpenSearch,
+    this.onOpenOutline,
+    this.onOpenExport,
     this.onCopyMarkdown,
     this.onNewChat,
     this.onOpenDiagnostics,
@@ -68,6 +72,8 @@ class ComposerBar extends ConsumerStatefulWidget {
   final UserChatItem? editingMessage;
   final VoidCallback? onCancelEdit;
   final VoidCallback? onOpenSearch;
+  final VoidCallback? onOpenOutline;
+  final VoidCallback? onOpenExport;
   final VoidCallback? onCopyMarkdown;
   final VoidCallback? onNewChat;
   final VoidCallback? onOpenDiagnostics;
@@ -466,9 +472,39 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
         }
         return true;
       case '/copy':
-      case '/export':
         _clearComposerAndDraft();
         widget.onCopyMarkdown?.call();
+        return true;
+      case '/export':
+        _clearComposerAndDraft();
+        if (widget.onOpenExport != null) {
+          widget.onOpenExport!();
+        } else {
+          final chat = ref.read(chatProvider);
+          unawaited(
+            showSessionExportSheet(
+              context,
+              items: chat.items,
+              title: chat.title,
+              sessionId: chat.sessionId,
+            ),
+          );
+        }
+        return true;
+      case '/outline':
+        _clearComposerAndDraft();
+        if (widget.onOpenOutline != null) {
+          widget.onOpenOutline!();
+        } else {
+          final chat = ref.read(chatProvider);
+          unawaited(
+            showConversationOutlineSheet(
+              context,
+              items: chat.items,
+              onJumpToItem: (_, _) {},
+            ),
+          );
+        }
         return true;
       case '/search':
         _clearComposerAndDraft();

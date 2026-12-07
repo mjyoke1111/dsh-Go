@@ -29,6 +29,7 @@ class FeatherConnectionState {
     this.client,
     this.errorMessage,
     this.muxState,
+    this.lastLatencyMs,
   });
 
   final ConnectionPhase phase;
@@ -36,6 +37,7 @@ class FeatherConnectionState {
   final DshClient? client;
   final String? errorMessage;
   final DshConnectionState? muxState;
+  final int? lastLatencyMs;
 
   bool get isConnected => phase == ConnectionPhase.connected && client != null;
 }
@@ -45,6 +47,7 @@ class FeatherConnectionState {
 class ConnectionController extends Notifier<FeatherConnectionState> {
   static const MuxOptions _muxOptions = MuxOptions(pingInterval: Duration(seconds: 5));
   static const Duration _muxReadyTimeout = Duration(seconds: 20);
+  static const Duration _latencyProbeTimeout = Duration(seconds: 3);
   static const List<Duration> _tunnelReconnectDelays = [
     Duration(seconds: 1),
     Duration(seconds: 2),
@@ -54,6 +57,9 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
   ];
 
   int _generation = 0;
+  int _latencyProbeGen = 0;
+  int? _inFlightLatencyConnGen;
+  Future<int?>? _inFlightLatencyProbe;
   int _tunnelReconnectAttempt = 0;
   bool _manuallyDisconnected = false;
   DshClient? _client;
@@ -87,6 +93,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
             client: state.client,
             errorMessage: state.errorMessage,
             muxState: state.muxState,
+            lastLatencyMs: state.lastLatencyMs,
           );
         }
         return;
@@ -176,7 +183,75 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
       host: state.host,
       client: state.client,
       muxState: state.muxState,
+      lastLatencyMs: state.phase == ConnectionPhase.error ? null : state.lastLatencyMs,
     );
+  }
+
+  /// Sends a lightweight probe to the active host (3s timeout), updates
+  /// [FeatherConnectionState.lastLatencyMs], and returns the measured RTT in
+  /// milliseconds (`null` when disconnected, unreachable, or superseded).
+  /// Never throws.
+  Future<int?> measureLatency() {
+    if (!ref.mounted) return Future<int?>.value();
+    final client = _client ?? state.client;
+    if (client == null || !state.isConnected) return Future<int?>.value();
+    final gen = _generation;
+    final existing = _inFlightLatencyProbe;
+    if (existing != null && _inFlightLatencyConnGen == gen) {
+      return existing;
+    }
+
+    final probeGen = ++_latencyProbeGen;
+    _inFlightLatencyConnGen = gen;
+    final future = _runLatencyProbe(client, gen: gen, probeGen: probeGen);
+    _inFlightLatencyProbe = future;
+    return future.whenComplete(() {
+      if (identical(_inFlightLatencyProbe, future)) {
+        _inFlightLatencyProbe = null;
+        _inFlightLatencyConnGen = null;
+      }
+    });
+  }
+
+  Future<int?> _runLatencyProbe(
+    DshClient client, {
+    required int gen,
+    required int probeGen,
+  }) async {
+    final stopwatch = Stopwatch()..start();
+    try {
+      final bool ok;
+      if (client.carrier is DshHttpCarrier) {
+        final health = await client.connection
+            .checkHealth(timeout: _latencyProbeTimeout)
+            .timeout(_latencyProbeTimeout);
+        ok = health == DshHealth.ok;
+      } else {
+        await client.listSessions().timeout(_latencyProbeTimeout);
+        ok = true;
+      }
+      stopwatch.stop();
+      if (!ok ||
+          !ref.mounted ||
+          gen != _generation ||
+          probeGen != _latencyProbeGen ||
+          !state.isConnected) {
+        return null;
+      }
+      final rttMs = stopwatch.elapsedMilliseconds;
+      state = FeatherConnectionState(
+        phase: state.phase,
+        host: state.host,
+        client: state.client,
+        errorMessage: state.errorMessage,
+        muxState: state.muxState,
+        lastLatencyMs: rttMs,
+      );
+      return rttMs;
+    } on Object {
+      stopwatch.stop();
+      return null;
+    }
   }
 
   /// Probes active tunnel/mux health when returning to foreground and
@@ -394,10 +469,14 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
         return;
       }
 
-      // Start mux explicitly and wait for the initial ready generation cleanly.
+      // Start mux explicitly and wait for the initial ready generation cleanly,
+      // timing the handshake RTT without adding an extra round-trip request.
+      final connectStopwatch = Stopwatch()..start();
       final startFuture = newClient.mux.start(timeout: _muxReadyTimeout);
       unawaited(startFuture.then((_) {}, onError: (Object _) {}));
       await newClient.mux.ready(timeout: _muxReadyTimeout);
+      connectStopwatch.stop();
+      final initialLatencyMs = connectStopwatch.elapsedMilliseconds;
 
       if (!ref.mounted || gen != _generation) {
         unawaited(_safeCloseClient(newClient));
@@ -430,6 +509,10 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
             client: activeClient,
             muxState: muxState,
             errorMessage: nextError,
+            lastLatencyMs:
+                nextPhase == ConnectionPhase.connected || nextPhase == ConnectionPhase.connecting
+                ? state.lastLatencyMs
+                : null,
           );
         },
         onError: (Object error, StackTrace _) {
@@ -458,6 +541,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
         host: _latestHostMetadata(host),
         client: activeClient,
         muxState: activeClient.mux.state,
+        lastLatencyMs: initialLatencyMs,
       );
 
       // Eagerly hydrate sessionsProvider so the drawer and live session events
@@ -547,6 +631,9 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
 
   void _detachAndCloseActiveResources() {
     _cancelReconnectTimer();
+    _inFlightLatencyProbe = null;
+    _inFlightLatencyConnGen = null;
+    _latencyProbeGen++;
     final cancelOpen = _cancelPendingTunnelOpen;
     final sub = _muxStateSub;
     final client = _client;

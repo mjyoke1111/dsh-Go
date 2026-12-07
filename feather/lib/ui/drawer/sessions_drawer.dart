@@ -83,10 +83,11 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
   Future<void> _showSessionActions(SessionSummary session) async {
     final c = context.featherColors;
     final isConnected = ref.read(connectionProvider).isConnected;
+    final isPinned = ref.read(sessionsProvider).isPinned(session.sessionId);
     final action = await showModalBottomSheet<String>(
       context: context,
       useSafeArea: true,
-      builder: (sheetContext) => Padding(
+      builder: (sheetContext) => SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(8, 10, 8, 14),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -100,6 +101,19 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
                   style: TextStyle(fontSize: 12, color: c.inkMuted),
                 ),
               ),
+            ListTile(
+              leading: Icon(
+                isPinned ? Icons.push_pin_outlined : Icons.push_pin_rounded,
+                size: 20,
+                color: isPinned ? c.inkSecondary : c.accent,
+              ),
+              title: Text(
+                isPinned ? 'Unpin' : 'Pin',
+                style: TextStyle(fontSize: 14.5, color: c.ink),
+              ),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              onTap: () => Navigator.of(sheetContext).pop('pin'),
+            ),
             ListTile(
               enabled: isConnected,
               leading: Icon(
@@ -133,7 +147,9 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
       ),
     );
     if (!mounted || action == null) return;
-    if (action == 'rename') {
+    if (action == 'pin') {
+      await ref.read(sessionsProvider.notifier).togglePin(session.sessionId);
+    } else if (action == 'rename') {
       await _renameSession(session);
     } else if (action == 'delete') {
       await _deleteSession(session);
@@ -156,8 +172,8 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
     });
 
     final c = context.featherColors;
-    final (loading, sessionsError) = ref.watch(
-      sessionsProvider.select((s) => (s.loading, s.error)),
+    final (loading, sessionsError, activeFilter) = ref.watch(
+      sessionsProvider.select((s) => (s.loading, s.error, s.filter)),
     );
     final isConnected = ref.watch(connectionProvider.select((conn) => conn.isConnected));
 
@@ -255,6 +271,35 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
                             icon: Icon(Icons.close_rounded, size: 16, color: c.inkMuted),
                           ),
                   ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    _SessionFilterChip(
+                      key: const ValueKey<String>('sessions_filter_all'),
+                      label: 'All',
+                      selected: activeFilter == SessionFilter.all,
+                      onTap: () => ref.read(sessionsProvider.notifier).setFilter(SessionFilter.all),
+                    ),
+                    _SessionFilterChip(
+                      key: const ValueKey<String>('sessions_filter_pinned'),
+                      label: 'Pinned',
+                      icon: Icons.push_pin_outlined,
+                      selected: activeFilter == SessionFilter.pinned,
+                      onTap: () => ref.read(sessionsProvider.notifier).setFilter(SessionFilter.pinned),
+                    ),
+                    _SessionFilterChip(
+                      key: const ValueKey<String>('sessions_filter_running'),
+                      label: 'Running',
+                      selected: activeFilter == SessionFilter.running,
+                      onTap: () => ref.read(sessionsProvider.notifier).setFilter(SessionFilter.running),
+                    ),
+                  ],
                 ),
               ),
               const SizedBox(height: 10),
@@ -384,11 +429,18 @@ class _DrawerSessionsListState extends ConsumerState<_DrawerSessionsList> {
     }
 
     if (groups.isEmpty) {
+      final emptyMessage = sessionsState.searchQuery.trim().isNotEmpty
+          ? 'No matching chats.'
+          : switch (sessionsState.filter) {
+              SessionFilter.all => 'No chats yet.',
+              SessionFilter.pinned => 'No pinned chats yet.',
+              SessionFilter.running => 'No running chats.',
+            };
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(20),
           child: Text(
-            sessionsState.searchQuery.trim().isNotEmpty ? 'No matching chats.' : 'No chats yet.',
+            emptyMessage,
             textAlign: TextAlign.center,
             style: TextStyle(fontSize: 13, color: c.inkMuted),
           ),
@@ -420,6 +472,7 @@ class _DrawerSessionsListState extends ConsumerState<_DrawerSessionsList> {
           key: ValueKey<String>(item.sessionId),
           session: item,
           active: item.sessionId == activeId,
+          pinned: sessionsState.isPinned(item.sessionId),
           hasDraft: draftsNotifier.hasDraft(item.sessionId, hostId: activeHostId),
           searchSnippet: snippet,
           onTap: () {
@@ -586,11 +639,69 @@ class _DrawerHostSwitcherState extends ConsumerState<_DrawerHostSwitcher> {
   }
 }
 
+class _SessionFilterChip extends StatelessWidget {
+  const _SessionFilterChip({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+    this.icon,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+  final IconData? icon;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: label,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(999),
+        child: AnimatedContainer(
+          duration: FeatherStyle.animFast,
+          curve: FeatherStyle.animCurve,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+          decoration: BoxDecoration(
+            color: selected ? c.accentSoft : c.bg,
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: selected ? c.accent : c.border, width: 1),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (icon != null) ...[
+                Icon(icon, size: 12, color: selected ? c.accent : c.inkMuted),
+                const SizedBox(width: 4),
+              ],
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  height: 1.2,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  color: selected ? c.accent : c.inkSecondary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _SessionRow extends StatelessWidget {
   const _SessionRow({
     super.key,
     required this.session,
     required this.active,
+    required this.pinned,
     required this.hasDraft,
     this.searchSnippet,
     required this.onTap,
@@ -599,6 +710,7 @@ class _SessionRow extends StatelessWidget {
 
   final SessionSummary session;
   final bool active;
+  final bool pinned;
   final bool hasDraft;
   final String? searchSnippet;
   final VoidCallback onTap;
@@ -632,6 +744,13 @@ class _SessionRow extends StatelessWidget {
                     decoration: BoxDecoration(color: c.accent, shape: BoxShape.circle),
                   ),
                   const SizedBox(width: 7),
+                ],
+                if (pinned) ...[
+                  Tooltip(
+                    message: 'Pinned',
+                    child: Icon(Icons.push_pin_rounded, size: 13, color: c.accent),
+                  ),
+                  const SizedBox(width: 6),
                 ],
                 Expanded(
                   child: showSnippet

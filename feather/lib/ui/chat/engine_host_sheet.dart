@@ -29,7 +29,7 @@ Future<void> showEngineHostSheet(
   );
 }
 
-class EngineHostControlSheet extends ConsumerWidget {
+class EngineHostControlSheet extends ConsumerStatefulWidget {
   const EngineHostControlSheet({
     super.key,
     required this.onOpenSettings,
@@ -40,12 +40,31 @@ class EngineHostControlSheet extends ConsumerWidget {
   final Future<void> Function() onAddHost;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<EngineHostControlSheet> createState() => _EngineHostControlSheetState();
+}
+
+class _EngineHostControlSheetState extends ConsumerState<EngineHostControlSheet> {
+  bool _pinging = false;
+
+  Future<void> _measureLatency() async {
+    if (_pinging) return;
+    setState(() => _pinging = true);
+    try {
+      await ref.read(connectionProvider.notifier).measureLatency();
+    } finally {
+      if (mounted) setState(() => _pinging = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final c = context.featherColors;
     final hostsState = ref.watch(hostsProvider);
     final runtime = ref.watch(runtimeStatusProvider);
-    final (connPhase, isConnected, connError) = ref.watch(
-      connectionProvider.select((conn) => (conn.phase, conn.isConnected, conn.errorMessage)),
+    final (connPhase, isConnected, connError, lastLatencyMs) = ref.watch(
+      connectionProvider.select(
+        (conn) => (conn.phase, conn.isConnected, conn.errorMessage, conn.lastLatencyMs),
+      ),
     );
     final isConnecting = connPhase == ConnectionPhase.connecting;
     final hibernated = ref.watch(engineHibernatedProvider);
@@ -111,9 +130,35 @@ class EngineHostControlSheet extends ConsumerWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Text(host.name, style: Theme.of(context).textTheme.titleSmall),
+                        Text(
+                          host.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.titleSmall,
+                        ),
                         const SizedBox(height: 2),
-                        Text(host.subtitle, style: FeatherStyle.mono(fontSize: 11.5, color: c.inkMuted)),
+                        Text(
+                          host.subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: FeatherStyle.mono(fontSize: 11.5, color: c.inkMuted),
+                        ),
+                        if (lastLatencyMs != null || isConnected) ...[
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              if (lastLatencyMs != null) _LatencyPill(latencyMs: lastLatencyMs),
+                              if (isConnected)
+                                _PingActionChip(
+                                  pinging: _pinging,
+                                  onTap: () => unawaited(_measureLatency()),
+                                ),
+                            ],
+                          ),
+                        ],
                         if (host.isLocal &&
                             (runtime.phase == RuntimePhase.downloading ||
                                 runtime.phase == RuntimePhase.extracting)) ...[
@@ -189,7 +234,7 @@ class EngineHostControlSheet extends ConsumerWidget {
                                   !runtime.phase.isBusy)
                                 FilledButton(
                                   onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).installAndStart()),
-                                  child: const Text('Install (~165 MB)'),
+                                  child: const Text('Install (~163 MB)'),
                                 ),
                               if (runtime.phase == RuntimePhase.installed ||
                                   (runtime.phase == RuntimePhase.error && runtime.runtimeVersion != null))
@@ -303,7 +348,7 @@ class EngineHostControlSheet extends ConsumerWidget {
                       TextButton.icon(
                         onPressed: () {
                           Navigator.of(context).pop();
-                          unawaited(onAddHost());
+                          unawaited(widget.onAddHost());
                         },
                         icon: const Icon(Icons.add_rounded, size: 17),
                         label: const Text('Add Host'),
@@ -311,7 +356,7 @@ class EngineHostControlSheet extends ConsumerWidget {
                       TextButton(
                         onPressed: () {
                           Navigator.of(context).pop();
-                          onOpenSettings();
+                          widget.onOpenSettings();
                         },
                         child: const Text('Settings'),
                       ),
@@ -325,6 +370,108 @@ class EngineHostControlSheet extends ConsumerWidget {
       ),
         );
       },
+    );
+  }
+}
+
+class _LatencyPill extends StatelessWidget {
+  const _LatencyPill({required this.latencyMs});
+
+  final int latencyMs;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    final color = latencyMs <= 100
+        ? c.success
+        : latencyMs <= 300
+            ? c.warning
+            : c.danger;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: color.withValues(alpha: 0.35), width: 1),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 5),
+          Text(
+            '$latencyMs ms',
+            style: FeatherStyle.mono(
+              fontSize: 11.5,
+              height: 1.2,
+              fontWeight: FontWeight.w600,
+              color: color,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PingActionChip extends StatelessWidget {
+  const _PingActionChip({
+    required this.pinging,
+    required this.onTap,
+  });
+
+  final bool pinging;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    return Tooltip(
+      message: 'Ping',
+      child: Semantics(
+        button: true,
+        enabled: !pinging,
+        label: 'Ping',
+        child: InkWell(
+          onTap: pinging ? null : onTap,
+          borderRadius: BorderRadius.circular(999),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              color: c.bg,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: c.border, width: 1),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (pinging)
+                  SizedBox.square(
+                    dimension: 11,
+                    child: CircularProgressIndicator(strokeWidth: 1.5, color: c.accent),
+                  )
+                else
+                  Icon(Icons.refresh_rounded, size: 13, color: c.inkSecondary),
+                const SizedBox(width: 4),
+                Text(
+                  'Ping',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    height: 1.2,
+                    fontWeight: FontWeight.w500,
+                    color: c.inkSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

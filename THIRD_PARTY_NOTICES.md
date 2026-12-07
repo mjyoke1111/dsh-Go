@@ -353,7 +353,7 @@ Libraries.dev metal-fx, translated to Flutter GLSL.
 | 版本 | `v1.5.7`（单文件纯解码器，由官方 `build/single_file_libs/create_single_file_decoder.sh` 生成，不含编码器代码） |
 | 版权人 | Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. |
 | 许可 | BSD-3-Clause 与 GPL-2.0 双许可；本项目按 **BSD-3-Clause** 许可选用（全文见文末「BSD-3-Clause License（Zstandard）」） |
-| 用途 | 与 `feather/android/app/src/main/cpp/feather_extract.c` / `feather_extract_jni.c` 一并编译为 `libfeather_extract.so`，用于在 Android 设备上流式高速解压按需下载的 `.tar.zst` 运行时包 |
+| 用途 | 与 `feather/android/app/src/main/cpp/feather_extract.c` / `feather_extract_jni.c`（含原创零依赖 FIPS 180-4 SHA-256 单遍校验）一并编译为 `libfeather_extract.so`，用于在 Android 设备上流式高速解压并校验按需下载的 Schema-1/Schema-2 `.tar.zst` 运行时包 |
 | 文件 | `feather/android/app/src/main/cpp/zstddeclib.c` |
 
 ### WebRTC 150.7871.04 核对记录（2026-10-30）

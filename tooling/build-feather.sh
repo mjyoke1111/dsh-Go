@@ -131,7 +131,12 @@ pairs = [
     ("rootfsUrl", "ROOTFS_URL", "str"),
     ("rootfsSha256", "ROOTFS_SHA256", "str"),
     ("rootfsSizeBytes", "ROOTFS_SIZE_BYTES", "int"),
+    ("baseSizeBytes", "BASE_SIZE_BYTES", "int"),
+    ("engineUrl", "ENGINE_URL", "str"),
+    ("engineSha256", "ENGINE_SHA256", "str"),
+    ("engineSizeBytes", "ENGINE_SIZE_BYTES", "int"),
 ]
+values = {}
 for dart_name, kt_name, kind in pairs:
     if kind == "str":
         md = re.search(rf"static\s+const\s+String\s+{dart_name}\s*=\s*'([^']+)'", dart_contract)
@@ -147,8 +152,15 @@ for dart_name, kt_name, kind in pairs:
     kv = mk.group(1).replace("_", "")
     if dv != kv:
         sys.exit(f"Runtime contract mismatch for {dart_name}/{kt_name}: Dart={dv!r} != Kotlin={kv!r}")
+    values[dart_name] = dv
 
-print(f"CONTRACT_AUDIT=PASS (v{pub_ver}, {len(pairs)} runtime constants in sync)")
+if int(values["rootfsSizeBytes"]) != int(values["baseSizeBytes"]) + int(values["engineSizeBytes"]):
+    sys.exit(
+        f"Schema-2 size invariant failed: rootfsSizeBytes={values['rootfsSizeBytes']} != "
+        f"baseSizeBytes ({values['baseSizeBytes']}) + engineSizeBytes ({values['engineSizeBytes']})"
+    )
+
+print(f"CONTRACT_AUDIT=PASS (v{pub_ver}, {len(pairs)} Schema-2 runtime constants in sync)")
 PY
 
 # Verify the 5 tiny arm64 native helpers (~0.25 MB compressed) exist before building.
