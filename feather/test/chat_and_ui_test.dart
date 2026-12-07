@@ -6,6 +6,7 @@ import 'package:dsh_feather/runtime/runtime_bridge.dart';
 import 'package:dsh_feather/state/chat_state.dart';
 import 'package:dsh_feather/state/settings_state.dart';
 import 'package:dsh_feather/state/shared_prefs_provider.dart';
+import 'package:dsh_feather/state/update_checker.dart' show kFeatherAppVersion;
 import 'package:dsh_feather/ui/chat/chat_page.dart';
 import 'package:dsh_feather/ui/settings/settings_page.dart';
 import 'package:flutter/material.dart';
@@ -221,7 +222,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('About'), findsOneWidget);
-      expect(find.text('DSH Feather v3.0.0'), findsOneWidget);
+      expect(find.text('DSH Feather v$kFeatherAppVersion'), findsOneWidget);
       expect(find.text('Check for Updates'), findsOneWidget);
       expect(find.text('AGPL-3.0'), findsOneWidget);
       expect(find.text('github.com/mjyoke1111/dsh-Go'), findsOneWidget);

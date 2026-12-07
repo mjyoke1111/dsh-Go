@@ -224,6 +224,7 @@ if [[ "$ZOPFLI" -eq 1 ]]; then
   python3 "$ROOT/tooling/recompress_apk_zopfli.py" \
     "$APK_PATH" \
     --key-properties "$FEATHER/android/key.properties" \
+    --iterations 40 \
     --if-available
 else
   echo "==> [4.5/5] Skipping Zopfli APK recompression (--no-zopfli)"

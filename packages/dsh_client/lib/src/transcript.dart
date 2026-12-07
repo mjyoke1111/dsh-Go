@@ -206,7 +206,7 @@ class ChatTranscript {
   /// Show injected context (`runtime-context`, `skill-catalog`, ...) too.
   final bool showSyntheticUserMessages;
 
-  final SplayTreeMap<int, SessionLogEvent> _log = SplayTreeMap();
+  final _EventLog _log = _EventLog();
   final Map<String, _Draft> _drafts = {};
   final Map<String, ApprovalRequest> _approvals = {};
   final Map<String, UserQuestionRequest> _questions = {};
@@ -225,6 +225,7 @@ class ChatTranscript {
   ({List<TodoItem>? todos})? _todos;
   ({GoalProjection? goal})? _goal;
   bool? _runningOverride;
+  bool _lastApplyChangedView = false;
 
   SessionProjections projections = SessionProjections.empty;
   SessionHeader? header;
@@ -237,8 +238,15 @@ class ChatTranscript {
   DshConnectionState? connectionState;
 
   String? get title => _title ?? projections.title;
-  int? get oldestSeq => _log.isEmpty ? null : _log.firstKey();
-  int? get newestSeq => _log.isEmpty ? null : _log.lastKey();
+  int? get oldestSeq => _log.oldestSeq;
+  int? get newestSeq => _log.newestSeq;
+
+  /// Whether the most recent [apply] call mutated any visible chat/view state
+  /// (items, drafts, running flag, title, todos, goal, inbox, approvals, or
+  /// questions). Callers that render only visible UI state can skip rebuilds
+  /// when `false` (e.g. `StepStartedEvent`, `StepEndedEvent`, `UsageChunk`, or
+  /// non-visual `UnknownEvent`s).
+  bool get lastApplyChangedView => _lastApplyChangedView;
 
   /// Pending approvals for this session, keyed by eventId.
   Map<String, ApprovalRequest> get pendingApprovals => Map.unmodifiable(_approvals);
@@ -266,19 +274,14 @@ class ChatTranscript {
   bool get running {
     if (_runningOverride != null) return _runningOverride!;
     if (_derivedRunning case final cached?) return cached;
-    int? lastStart;
-    int? lastEnd;
-    for (final event in _log.values) {
-      if (event is TurnStartedEvent) lastStart = event.seq;
-      if (event is TurnEndedEvent) lastEnd = event.seq;
-    }
-    return _derivedRunning = lastStart != null && (lastEnd == null || lastEnd < lastStart);
+    final latest = _log.lastMatching((e) => e is TurnStartedEvent || e is TurnEndedEvent);
+    return _derivedRunning = latest is TurnStartedEvent;
   }
 
   Iterable<SessionLogEvent> get events => _log.values;
 
   /// Loaded events at or after [seq], in sequence order.
-  Iterable<SessionLogEvent> eventsFrom(int seq) => _traceEventsAfter(seq - 1);
+  Iterable<SessionLogEvent> eventsFrom(int seq) => _log.eventsAfter(seq - 1);
 
   /// Where each loaded turn's time went ([traceTurns] over the merged log).
   /// Finished turns keep their [TurnTrace] instance across later events.
@@ -346,13 +349,7 @@ class ChatTranscript {
     ];
   }
 
-  Iterable<SessionLogEvent> _traceEventsAfter(int boundary) sync* {
-    var seq = _log.firstKeyAfter(boundary);
-    while (seq != null) {
-      yield _log[seq]!;
-      seq = _log.firstKeyAfter(seq);
-    }
-  }
+  Iterable<SessionLogEvent> _traceEventsAfter(int boundary) => _log.eventsAfter(boundary);
 
   /// The session's current todo list, as the Host's `todos` projection has
   /// it ([foldTodos]): the latest `todo/write`, cleared when the next turn
@@ -470,6 +467,10 @@ class ChatTranscript {
   static SessionLogEvent _compactEvent(SessionLogEvent event) => switch (event) {
     final AssistantMessageEvent e => e.compactForTranscript(),
     final AssistantAttemptEvent e => e.compactForTranscript(),
+    final ToolResultEvent e => e.compactForTranscript(),
+    final UserMessageEvent e => e.compactForTranscript(),
+    final ToolCallEvent e => e.compactForTranscript(),
+    final UnknownEvent e => e.compactForTranscript(),
     _ => event,
   };
 
@@ -477,7 +478,7 @@ class ChatTranscript {
   bool apply(DshEvent event) {
     switch (event) {
       case SessionSnapshotEvent():
-        final previousLast = event.isResync ? _log.lastKey() : null;
+        final previousLast = event.isResync ? _log.newestSeq : null;
         if (!event.isResync) _log.clear();
         header = event.header;
         projections = event.projections;
@@ -535,28 +536,33 @@ class ChatTranscript {
           _traces = null;
           _todos = null;
           _goal = null;
+          _lastApplyChangedView = true;
           return true;
         }
 
-        for (final raw in event.events) {
-          final e = _compactEvent(raw);
-          _log[e.seq] = e;
-        }
+        final compactedEvents = <SessionLogEvent>[
+          for (final raw in event.events) _compactEvent(raw),
+        ];
+        _log.mergeBatch(compactedEvents);
         _recomputeTitle();
         _logChanged();
+        _lastApplyChangedView = true;
         return true;
       case SessionLogEvent():
         // The follow cursor may exceed (or trail) the loaded log after snapshots.
         final compacted = _compactEvent(event);
-        final previousLast = _log.lastKey();
+        final previousLast = _log.newestSeq;
         final appended = previousLast == null || compacted.seq > previousLast;
         final fresh = compacted.seq > cursor;
         _log[compacted.seq] = compacted;
         if (fresh) cursor = compacted.seq;
+        var visual = !appended || _DurableFold.folds(compacted, showSyntheticUserMessages);
         switch (compacted) {
           case InboxSplicedEvent() when fresh:
             _spliceInbox(compacted);
+            visual = true;
           case TitleChangedEvent():
+            visual = true;
             if (_titleSeq == null || compacted.seq >= _titleSeq!) {
               _title = compacted.title;
               _titleSeq = compacted.seq;
@@ -565,33 +571,55 @@ class ChatTranscript {
             }
           case TurnStartedEvent():
             _runningOverride = true;
+            visual = true;
           case TurnEndedEvent():
             _runningOverride = false;
+            visual = true;
+          case TodoWriteEvent() || ModelSelectedEvent():
+            visual = true;
           case AssistantMessageEvent(:final turn, :final step) || AssistantAttemptEvent(:final turn, :final step):
+            final beforeDrafts = _drafts.length;
             _drafts.removeWhere((_, d) => d.turn == turn && d.step == step && d.startedAfterSeq < compacted.seq);
-            _liveDraftItems = null;
-            _items = null;
+            if (_drafts.length != beforeDrafts || compacted is AssistantMessageEvent) {
+              _liveDraftItems = null;
+              _items = null;
+              visual = true;
+            }
           default:
-            break;
+            if (compacted.type == 'goal/change' ||
+                (compacted is UserMessageEvent && asMap(compacted.data['source'])?['kind'] == 'goal')) {
+              visual = true;
+            }
         }
         _logChanged(appended: appended ? compacted : null);
+        _lastApplyChangedView = visual;
         return true;
       case AssistantStreamStarted():
         _drafts[event.attemptId] = _Draft(event.attemptId, event.turn, event.step, event.startedAfterSeq);
         _liveDraftItems = null;
         _items = null;
+        _lastApplyChangedView = true;
         return true;
       case AssistantChunkEvent():
         final draft = _drafts[event.attemptId];
-        if (draft == null || event.index < draft.nextIndex) return false;
-        draft.apply(event.chunk);
+        if (draft == null || event.index < draft.nextIndex) {
+          _lastApplyChangedView = false;
+          return false;
+        }
+        final visual = draft.apply(event.chunk);
         draft.nextIndex = event.index + 1;
-        _liveDraftItems = null;
-        _items = null;
+        if (visual) {
+          _liveDraftItems = null;
+          _items = null;
+        }
+        _lastApplyChangedView = visual;
         return true;
       case AssistantStreamEnded():
         final draft = _drafts[event.attemptId];
-        if (draft == null) return false;
+        if (draft == null) {
+          _lastApplyChangedView = false;
+          return false;
+        }
         final seq = event.committedSeq;
         if (!event.committed || (seq != null && _log.containsKey(seq))) {
           _drafts.remove(event.attemptId);
@@ -600,14 +628,17 @@ class ChatTranscript {
         }
         _liveDraftItems = null;
         _items = null;
+        _lastApplyChangedView = true;
         return true;
       case ApprovalRequestedEvent(:final request):
         _approvals[request.eventId] = request;
         _durable = null;
         _items = null;
+        _lastApplyChangedView = true;
         return true;
       case UserQuestionRequestedEvent(:final request):
         _questions[request.eventId] = request;
+        _lastApplyChangedView = true;
         return true;
       case HostRequestCancelledEvent(:final eventId):
         final removed = _approvals.remove(eventId) != null || _questions.remove(eventId) != null;
@@ -615,14 +646,20 @@ class ChatTranscript {
           _durable = null;
           _items = null;
         }
+        _lastApplyChangedView = removed;
         return removed;
       case SessionStatusEvent(:final running):
+        final changedRunning = this.running != running;
         _runningOverride = running;
+        _lastApplyChangedView = changedRunning;
         return true;
       case ConnectionStateEvent(:final state):
+        final changedConn = connectionState != state;
         connectionState = state;
+        _lastApplyChangedView = changedConn;
         return true;
       default:
+        _lastApplyChangedView = false;
         return false;
     }
   }
@@ -639,27 +676,23 @@ class ChatTranscript {
   void prependHistory(HistoryPage page) {
     hasMoreHistory = page.hasMore;
     if (page.events.isEmpty) return;
-    for (final raw in page.events) {
-      final e = _compactEvent(raw);
-      _log[e.seq] = e;
-    }
+    final compacted = <SessionLogEvent>[
+      for (final raw in page.events) _compactEvent(raw),
+    ];
+    _log.mergeBatch(compacted);
     _recomputeTitle();
     _logChanged();
   }
 
   /// Latest `session/title` in the merged log wins; else the projection.
   void _recomputeTitle() {
-    _title = null;
-    _titleSeq = null;
-    var seq = _log.lastKey();
-    while (seq != null) {
-      final e = _log[seq];
-      if (e is TitleChangedEvent) {
-        _title = e.title;
-        _titleSeq = e.seq;
-        return;
-      }
-      seq = _log.lastKeyBefore(seq);
+    final latest = _log.lastMatching((e) => e is TitleChangedEvent);
+    if (latest is TitleChangedEvent) {
+      _title = latest.title;
+      _titleSeq = latest.seq;
+    } else {
+      _title = null;
+      _titleSeq = null;
     }
   }
 
@@ -1069,6 +1102,195 @@ final class _ConcatListView extends ListBase<ChatItem> {
   void operator []=(int index, ChatItem value) => throw UnsupportedError('Cannot modify an unmodifiable list');
 }
 
+/// Contiguous `List<SessionLogEvent>` log storage with automatic sparse
+/// [SplayTreeMap] fallback when sequence gaps or non-contiguous writes occur,
+/// plus O(1) [oldestSeq] and [newestSeq] tracking.
+final class _EventLog {
+  List<SessionLogEvent>? _contiguous = <SessionLogEvent>[];
+  SplayTreeMap<int, SessionLogEvent>? _sparse;
+  int _baseSeq = 0;
+  int? _oldestSeq;
+  int? _newestSeq;
+
+  int? get oldestSeq => _oldestSeq;
+  int? get newestSeq => _newestSeq;
+
+  void clear() {
+    _contiguous = <SessionLogEvent>[];
+    _sparse = null;
+    _baseSeq = 0;
+    _oldestSeq = null;
+    _newestSeq = null;
+  }
+
+  SessionLogEvent? operator [](int seq) {
+    final list = _contiguous;
+    if (list != null) {
+      if (list.isEmpty) return null;
+      final index = seq - _baseSeq;
+      return (index >= 0 && index < list.length) ? list[index] : null;
+    }
+    return _sparse![seq];
+  }
+
+  bool containsKey(int seq) => this[seq] != null;
+
+  void operator []=(int seq, SessionLogEvent event) {
+    final list = _contiguous;
+    if (list != null) {
+      if (list.isEmpty) {
+        _baseSeq = seq;
+        list.add(event);
+        _oldestSeq = seq;
+        _newestSeq = seq;
+        return;
+      }
+      final index = seq - _baseSeq;
+      if (index == list.length) {
+        list.add(event);
+        _newestSeq = seq;
+        return;
+      }
+      if (index >= 0 && index < list.length) {
+        list[index] = event;
+        return;
+      }
+      _promoteToSparse();
+    }
+    final sparse = _sparse!;
+    sparse[seq] = event;
+    if (_oldestSeq == null || seq < _oldestSeq!) _oldestSeq = seq;
+    if (_newestSeq == null || seq > _newestSeq!) _newestSeq = seq;
+  }
+
+  /// Merges a batch of events while staying in contiguous [List] mode whenever
+  /// the incoming events are contiguous and meet or overlap the existing range.
+  void mergeBatch(List<SessionLogEvent> incoming) {
+    if (incoming.isEmpty) return;
+    final list = _contiguous;
+    if (list != null && list.isNotEmpty) {
+      final firstSeq = incoming.first.seq;
+      var contiguousIncoming = true;
+      for (var i = 1; i < incoming.length; i++) {
+        if (incoming[i].seq != firstSeq + i) {
+          contiguousIncoming = false;
+          break;
+        }
+      }
+      if (contiguousIncoming) {
+        final lastIncomingSeq = firstSeq + incoming.length - 1;
+        final existingEnd = _baseSeq + list.length - 1;
+        if (firstSeq <= _baseSeq && lastIncomingSeq >= _baseSeq - 1) {
+          final merged = <SessionLogEvent>[...incoming];
+          final tailStart = lastIncomingSeq + 1 - _baseSeq;
+          if (tailStart < list.length) {
+            merged.addAll(list.getRange(tailStart, list.length));
+          }
+          _contiguous = merged;
+          _baseSeq = firstSeq;
+          _oldestSeq = firstSeq;
+          _newestSeq = lastIncomingSeq > existingEnd ? lastIncomingSeq : existingEnd;
+          return;
+        }
+        if (firstSeq >= _baseSeq && firstSeq <= existingEnd + 1) {
+          for (final event in incoming) {
+            this[event.seq] = event;
+          }
+          return;
+        }
+      }
+    }
+    for (final event in incoming) {
+      this[event.seq] = event;
+    }
+  }
+
+  void _promoteToSparse() {
+    final list = _contiguous!;
+    final sparse = SplayTreeMap<int, SessionLogEvent>();
+    for (final event in list) {
+      sparse[event.seq] = event;
+    }
+    _contiguous = null;
+    _sparse = sparse;
+  }
+
+  Iterable<SessionLogEvent> get values {
+    final list = _contiguous;
+    if (list != null) {
+      return UnmodifiableListView<SessionLogEvent>(list);
+    }
+    return _sparse!.values;
+  }
+
+  Iterable<SessionLogEvent> eventsAfter(int boundary) {
+    final list = _contiguous;
+    if (list != null) {
+      if (list.isEmpty || boundary >= _newestSeq!) {
+        return const <SessionLogEvent>[];
+      }
+      final start = boundary < _baseSeq ? 0 : (boundary - _baseSeq + 1);
+      if (start >= list.length) return const <SessionLogEvent>[];
+      return _ListSliceView(list, start, list.length - start);
+    }
+    return _sparseEventsAfter(boundary);
+  }
+
+  Iterable<SessionLogEvent> _sparseEventsAfter(int boundary) sync* {
+    final sparse = _sparse!;
+    var seq = sparse.firstKeyAfter(boundary);
+    while (seq != null) {
+      yield sparse[seq]!;
+      seq = sparse.firstKeyAfter(seq);
+    }
+  }
+
+  SessionLogEvent? lastMatching(bool Function(SessionLogEvent event) test) {
+    final list = _contiguous;
+    if (list != null) {
+      for (var i = list.length - 1; i >= 0; i--) {
+        final event = list[i];
+        if (test(event)) return event;
+      }
+      return null;
+    }
+    final sparse = _sparse!;
+    var seq = sparse.lastKey();
+    while (seq != null) {
+      final event = sparse[seq]!;
+      if (test(event)) return event;
+      seq = sparse.lastKeyBefore(seq);
+    }
+    return null;
+  }
+}
+
+final class _ListSliceView extends ListBase<SessionLogEvent> {
+  _ListSliceView(this._source, this._start, this._length);
+
+  final List<SessionLogEvent> _source;
+  final int _start;
+  final int _length;
+
+  @override
+  int get length => _length;
+
+  @override
+  set length(int newLength) => throw UnsupportedError('Cannot change the length of an unmodifiable list');
+
+  @override
+  SessionLogEvent operator [](int index) {
+    if (index < 0 || index >= _length) {
+      throw RangeError.index(index, this);
+    }
+    return _source[_start + index];
+  }
+
+  @override
+  void operator []=(int index, SessionLogEvent value) =>
+      throw UnsupportedError('Cannot modify an unmodifiable list');
+}
+
 class _DraftBlock {
   _DraftBlock(this.type);
   String type;
@@ -1095,7 +1317,7 @@ class _Draft {
   bool _textDirty = false;
   bool _reasoningDirty = false;
 
-  void apply(StreamChunk chunk) {
+  bool apply(StreamChunk chunk) {
     switch (chunk) {
       case BlockStartChunk(:final blockIndex, :final blockType):
         final previous = blocks[blockIndex];
@@ -1103,31 +1325,33 @@ class _Draft {
         if (previous != null) {
           _textDirty = true;
           _reasoningDirty = true;
+          return true;
         }
+        return blockType == 'tool-call';
       case TextDeltaChunk(:final blockIndex, :final text):
         final block = blocks[blockIndex] ??= _DraftBlock('text');
+        if (text.isEmpty) return false;
         block.text.write(text);
-        if (text.isNotEmpty) {
-          if (block.type == 'reasoning') {
-            _reasoningDirty = true;
-          } else if (block.type == 'tool-call') {
-            block.cachedTool = null;
-          } else {
-            _textDirty = true;
-          }
+        if (block.type == 'reasoning') {
+          _reasoningDirty = true;
+        } else if (block.type == 'tool-call') {
+          block.cachedTool = null;
+        } else {
+          _textDirty = true;
         }
+        return true;
       case ReasoningDeltaChunk(:final blockIndex, :final text):
         final block = blocks[blockIndex] ??= _DraftBlock('reasoning');
+        if (text.isEmpty) return false;
         block.text.write(text);
-        if (text.isNotEmpty) {
-          if (block.type == 'text') {
-            _textDirty = true;
-          } else if (block.type == 'tool-call') {
-            block.cachedTool = null;
-          } else {
-            _reasoningDirty = true;
-          }
+        if (block.type == 'text') {
+          _textDirty = true;
+        } else if (block.type == 'tool-call') {
+          block.cachedTool = null;
+        } else {
+          _reasoningDirty = true;
         }
+        return true;
       case ToolCallDeltaChunk(:final blockIndex, :final id, :final name, :final argumentsDelta):
         final block = blocks[blockIndex] ??= _DraftBlock('tool-call');
         block
@@ -1137,6 +1361,7 @@ class _Draft {
           ..cachedTool = null;
         if (block.type == 'text') _textDirty = true;
         if (block.type == 'reasoning') _reasoningDirty = true;
+        return true;
       case BlockEndChunk(:final blockIndex, :final block):
         final entry = blocks[blockIndex] ??= _DraftBlock('unknown');
         final previousFinished = entry.finished;
@@ -1147,10 +1372,13 @@ class _Draft {
         if (block is ReasoningPart || entry.type == 'reasoning' || previousFinished is ReasoningPart) {
           _reasoningDirty = true;
         }
+        return true;
       case FinishChunk():
+        final changed = streaming;
         streaming = false;
+        return changed;
       default:
-        break;
+        return false;
     }
   }
 

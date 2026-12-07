@@ -12,6 +12,8 @@
 #  define FEATHER_CRYPTO_API
 #endif
 
+#define FEATHER_CRYPTO_EXPORT FEATHER_CRYPTO_API
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -20,6 +22,7 @@ extern "C" {
 #define FEATHER_CRYPTO_OK               0
 #define FEATHER_CRYPTO_ERR_INVALID_ARG (-1)
 #define FEATHER_CRYPTO_ERR_AUTH_FAILED (-2)
+#define FEATHER_CRYPTO_ERR_LOW_ORDER   (-3)
 
 /* Hardware capability bitmask returned by feather_crypto_caps(). */
 #define FEATHER_CAP_ARM_AES     (1u << 0)
@@ -31,9 +34,14 @@ extern "C" {
 #define FEATHER_CAP_X86_SSSE3   (1u << 6)
 #define FEATHER_CAP_X86_AVX2    (1u << 7)
 #define FEATHER_CAP_X86_SHA     (1u << 8)
+#define FEATHER_CAP_X86_SSE2    (1u << 9)
 
-/* Required byte size for an opaque pre-keyed AES-GCM context buffer. */
-#define FEATHER_AES_GCM_CTX_SIZE 320u
+/* Required byte sizes for opaque pre-keyed context buffers. */
+#define FEATHER_AES_GCM_CTX_SIZE     320u
+#define FEATHER_AES_GCM_CTX_V2_SIZE  640u
+#define FEATHER_AES_CTR_CTX_SIZE     304u
+#define FEATHER_HMAC_SHA256_CTX_SIZE  80u
+#define FEATHER_HMAC_SHA512_CTX_SIZE 144u
 
 /**
  * Returns the cached runtime CPU crypto capability bitmask (FEATHER_CAP_*).
@@ -58,8 +66,28 @@ FEATHER_CRYPTO_API void feather_buf_free(void *ptr);
 FEATHER_CRYPTO_API void feather_buf_wipe_free(void *ptr, size_t size);
 
 /**
+ * Allocates a 16-byte aligned buffer of `size` bytes prefixed by an aligned
+ * 16-byte header recording its length so feather_buf_wipe_free_auto() can
+ * unconditionally wipe the full allocation on GC finalization.
+ * Must be freed ONLY with feather_buf_wipe_free_auto().
+ */
+FEATHER_CRYPTO_EXPORT void *feather_buf_alloc_wipeable(size_t size);
+
+/**
+ * Securely wipes and frees a buffer allocated by feather_buf_alloc_wipeable().
+ * Safe to call with NULL. Suitable as a Dart NativeFinalizer callback.
+ */
+FEATHER_CRYPTO_EXPORT void feather_buf_wipe_free_auto(void *ptr);
+
+/**
+ * Returns the exact byte size required for a legacy v1 pre-keyed AES-GCM context buffer (320 bytes).
+ */
+FEATHER_CRYPTO_EXPORT size_t feather_aes_gcm_ctx_size(void);
+
+/**
  * Expands an AES-128/192/256 key (`key_len` in {16, 24, 32}) and precomputes
- * GHASH powers H..H^4 into `ctx_buf` (at least FEATHER_AES_GCM_CTX_SIZE bytes).
+ * GHASH powers H..H^4 into the legacy 320-byte v1 `ctx_buf`
+ * (at least feather_aes_gcm_ctx_size() bytes).
  */
 FEATHER_CRYPTO_API int32_t feather_aes_gcm_key_init(
     void *ctx_buf,
@@ -69,7 +97,7 @@ FEATHER_CRYPTO_API int32_t feather_aes_gcm_key_init(
 
 /**
  * Encrypts `pt` into `ct_out` and writes the 16-byte authentication tag to
- * `tag_out` using a pre-initialized context from feather_aes_gcm_key_init().
+ * `tag_out` using a pre-initialized v1 context from feather_aes_gcm_key_init().
  * Supports safe in-place operation (`pt == ct_out`).
  */
 FEATHER_CRYPTO_API int32_t feather_aes_gcm_encrypt_ctx(
@@ -86,10 +114,63 @@ FEATHER_CRYPTO_API int32_t feather_aes_gcm_encrypt_ctx(
 
 /**
  * Authenticates `aad` and `ct` against `tag_in` in constant time BEFORE
- * decrypting into `pt_out`. On tag mismatch returns FEATHER_CRYPTO_ERR_AUTH_FAILED
- * without modifying `pt_out`. Supports safe in-place operation (`ct == pt_out`).
+ * decrypting into `pt_out` using a pre-initialized v1 context.
+ * On tag mismatch returns FEATHER_CRYPTO_ERR_AUTH_FAILED without modifying `pt_out`.
+ * Supports safe in-place operation (`ct == pt_out`).
  */
 FEATHER_CRYPTO_API int32_t feather_aes_gcm_decrypt_ctx(
+    const void *ctx_buf,
+    const uint8_t *nonce,
+    size_t nonce_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    const uint8_t *ct,
+    size_t ct_len,
+    const uint8_t *tag_in,
+    uint8_t *pt_out
+);
+
+/**
+ * Returns the exact byte size required for an 8-way pipelined v2 pre-keyed
+ * AES-GCM context buffer (640 bytes).
+ */
+FEATHER_CRYPTO_EXPORT size_t feather_aes_gcm_ctx_size_v2(void);
+
+/**
+ * Expands an AES-128/192/256 key (`key_len` in {16, 24, 32}) and precomputes
+ * GHASH powers H..H^8 + reflected/Karatsuba tables into the 640-byte v2 `ctx_buf`
+ * (at least feather_aes_gcm_ctx_size_v2() bytes).
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_gcm_key_init_v2(
+    void *ctx_buf,
+    const uint8_t *key,
+    size_t key_len
+);
+
+/**
+ * Encrypts `pt` into `ct_out` and writes the 16-byte authentication tag to
+ * `tag_out` using a pre-initialized v2 context from feather_aes_gcm_key_init_v2().
+ * Supports safe in-place operation (`pt == ct_out`).
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_gcm_encrypt_ctx_v2(
+    const void *ctx_buf,
+    const uint8_t *nonce,
+    size_t nonce_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    const uint8_t *pt,
+    size_t pt_len,
+    uint8_t *ct_out,
+    uint8_t *tag_out
+);
+
+/**
+ * Authenticates `aad` and `ct` against `tag_in` in constant time BEFORE
+ * decrypting into `pt_out` using a pre-initialized v2 context.
+ * On tag mismatch returns FEATHER_CRYPTO_ERR_AUTH_FAILED without modifying `pt_out`.
+ * Supports safe in-place operation (`ct == pt_out`).
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_gcm_decrypt_ctx_v2(
     const void *ctx_buf,
     const uint8_t *nonce,
     size_t nonce_len,
@@ -187,6 +268,66 @@ FEATHER_CRYPTO_API int32_t feather_aes_ctr_crypt(
 );
 
 /**
+ * Returns the exact byte size required for a pre-keyed AES-CTR context buffer.
+ */
+FEATHER_CRYPTO_EXPORT size_t feather_aes_ctr_ctx_size(void);
+
+/**
+ * Initializes a pre-keyed AES-128/192/256-CTR context in `ctx_buf`
+ * (at least feather_aes_ctr_ctx_size() bytes) with expanded round keys and `iv`.
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_ctr_ctx_init(
+    void *ctx_buf,
+    const uint8_t *key,
+    size_t key_len,
+    const uint8_t iv[16]
+);
+
+/**
+ * Resets the 128-bit big-endian counter and clears buffered partial-block
+ * keystream on an already-initialized AES-CTR context without re-expanding keys.
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_ctr_ctx_set_iv(
+    void *ctx_buf,
+    const uint8_t iv[16]
+);
+
+/**
+ * Encrypts or decrypts `len` bytes using a pre-keyed AES-CTR context,
+ * preserving partial-block keystream across arbitrary chunk sizes.
+ * Supports safe in-place operation (`in == out`).
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_ctr_ctx_crypt(
+    void *ctx_buf,
+    const uint8_t *in,
+    size_t len,
+    uint8_t *out
+);
+
+/**
+ * Securely wipes an AES-CTR context buffer. Safe to call with NULL.
+ */
+FEATHER_CRYPTO_EXPORT void feather_aes_ctr_ctx_wipe(void *ctx_buf);
+
+/**
+ * Computes one-shot FIPS 180-4 SHA-256 digest of `data[0..len)` into `digest_out`.
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_sha256(
+    const uint8_t *data,
+    size_t len,
+    uint8_t digest_out[32]
+);
+
+/**
+ * Computes one-shot FIPS 180-4 SHA-512 digest of `data[0..len)` into `digest_out`.
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_sha512(
+    const uint8_t *data,
+    size_t len,
+    uint8_t digest_out[64]
+);
+
+/**
  * Computes RFC 2104 / RFC 4231 HMAC-SHA256 over `prefix || data` into `mac_out`.
  */
 FEATHER_CRYPTO_API int32_t feather_hmac_sha256(
@@ -197,6 +338,161 @@ FEATHER_CRYPTO_API int32_t feather_hmac_sha256(
     const uint8_t *data,
     size_t data_len,
     uint8_t mac_out[32]
+);
+
+/**
+ * Returns the exact byte size required for a pre-keyed HMAC-SHA256 context.
+ */
+FEATHER_CRYPTO_EXPORT size_t feather_hmac_sha256_ctx_size(void);
+
+/**
+ * Precomputes SHA-256 ipad/opad midstates for `key[0..key_len)` into `ctx_buf`.
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_hmac_sha256_ctx_init(
+    void *ctx_buf,
+    const uint8_t *key,
+    size_t key_len
+);
+
+/**
+ * Computes HMAC-SHA256 over `prefix || data` using precomputed midstates.
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_hmac_sha256_ctx_compute(
+    const void *ctx_buf,
+    const uint8_t *prefix,
+    size_t prefix_len,
+    const uint8_t *data,
+    size_t data_len,
+    uint8_t mac_out[32]
+);
+
+/**
+ * Securely wipes a pre-keyed HMAC-SHA256 context. Safe to call with NULL.
+ */
+FEATHER_CRYPTO_EXPORT void feather_hmac_sha256_ctx_wipe(void *ctx_buf);
+
+/**
+ * Computes RFC 2104 / RFC 4231 HMAC-SHA512 over `prefix || data` into `mac_out`.
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_hmac_sha512(
+    const uint8_t *key,
+    size_t key_len,
+    const uint8_t *prefix,
+    size_t prefix_len,
+    const uint8_t *data,
+    size_t data_len,
+    uint8_t mac_out[64]
+);
+
+/**
+ * Returns the exact byte size required for a pre-keyed HMAC-SHA512 context.
+ */
+FEATHER_CRYPTO_EXPORT size_t feather_hmac_sha512_ctx_size(void);
+
+/**
+ * Precomputes SHA-512 ipad/opad midstates for `key[0..key_len)` into `ctx_buf`.
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_hmac_sha512_ctx_init(
+    void *ctx_buf,
+    const uint8_t *key,
+    size_t key_len
+);
+
+/**
+ * Computes HMAC-SHA512 over `prefix || data` using precomputed midstates.
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_hmac_sha512_ctx_compute(
+    const void *ctx_buf,
+    const uint8_t *prefix,
+    size_t prefix_len,
+    const uint8_t *data,
+    size_t data_len,
+    uint8_t mac_out[64]
+);
+
+/**
+ * Securely wipes a pre-keyed HMAC-SHA512 context. Safe to call with NULL.
+ */
+FEATHER_CRYPTO_EXPORT void feather_hmac_sha512_ctx_wipe(void *ctx_buf);
+
+/**
+ * Fused OpenSSH AES-CTR + HMAC-SHA256-ETM encrypt in a single native call:
+ * encrypts `pt[0..len)` into `ct_out[0..len)` (safe in-place), then computes
+ * HMAC-SHA256 over `be32(seq) || pkt_len4[0..4) || ct_out[0..len)` into `mac_out`.
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_ctr_hmac_etm_encrypt(
+    void *ctr_ctx_buf,
+    const void *hmac_ctx_buf,
+    uint32_t seq,
+    const uint8_t pkt_len4[4],
+    const uint8_t *pt,
+    size_t len,
+    uint8_t *ct_out,
+    uint8_t mac_out[32]
+);
+
+/**
+ * Fused OpenSSH AES-CTR + HMAC-SHA256-ETM decrypt in a single native call:
+ * verifies HMAC-SHA256 over `be32(seq) || pkt_len4[0..4) || ct[0..len)` in
+ * constant time BEFORE decrypting. On mismatch returns FEATHER_CRYPTO_ERR_AUTH_FAILED
+ * without modifying `pt_out` or advancing `ctr_ctx_buf`. Safe in-place (`ct == pt_out`).
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_ctr_hmac_etm_decrypt(
+    void *ctr_ctx_buf,
+    const void *hmac_ctx_buf,
+    uint32_t seq,
+    const uint8_t pkt_len4[4],
+    const uint8_t *ct,
+    size_t len,
+    const uint8_t mac_in[32],
+    uint8_t *pt_out
+);
+
+/**
+ * Fused OpenSSH AES-CTR + HMAC-SHA512-ETM encrypt in a single native call.
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_ctr_hmac512_etm_encrypt(
+    void *ctr_ctx_buf,
+    const void *hmac512_ctx_buf,
+    uint32_t seq,
+    const uint8_t pkt_len4[4],
+    const uint8_t *pt,
+    size_t len,
+    uint8_t *ct_out,
+    uint8_t mac_out[64]
+);
+
+/**
+ * Fused OpenSSH AES-CTR + HMAC-SHA512-ETM decrypt in a single native call.
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_ctr_hmac512_etm_decrypt(
+    void *ctr_ctx_buf,
+    const void *hmac512_ctx_buf,
+    uint32_t seq,
+    const uint8_t pkt_len4[4],
+    const uint8_t *ct,
+    size_t len,
+    const uint8_t mac_in[64],
+    uint8_t *pt_out
+);
+
+/**
+ * Computes RFC 7748 X25519 public key `X25519(priv32, 9)` into `out32`.
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_x25519_public_key(
+    uint8_t out32[32],
+    const uint8_t priv32[32]
+);
+
+/**
+ * Computes RFC 7748 X25519 shared secret `X25519(priv32, peer32)` into `out32`.
+ * Explicitly rejects all-zero shared secrets (small-order peer points) by
+ * clearing `out32` and returning FEATHER_CRYPTO_ERR_LOW_ORDER.
+ */
+FEATHER_CRYPTO_EXPORT int32_t feather_x25519_shared_secret(
+    uint8_t out32[32],
+    const uint8_t priv32[32],
+    const uint8_t peer32[32]
 );
 
 #ifdef __cplusplus

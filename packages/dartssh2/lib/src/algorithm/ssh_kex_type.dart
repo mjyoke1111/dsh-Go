@@ -1,6 +1,8 @@
 import 'package:dartssh2/src/ssh_algorithm.dart';
 import 'package:pointycastle/export.dart';
 
+import '../utils/native_crypto.dart';
+
 class SSHKexType extends SSHAlgorithm {
   static const x25519 = SSHKexType._(
     name: 'curve25519-sha256@libssh.org',
@@ -76,6 +78,6 @@ class SSHKexType extends SSHAlgorithm {
 }
 
 Digest digestSha1() => SHA1Digest();
-Digest digestSha256() => SHA256Digest();
+Digest digestSha256() => NativeSshCrypto.createSha256Digest() ?? SHA256Digest();
 Digest digestSha384() => SHA384Digest();
-Digest digestSha512() => SHA512Digest();
+Digest digestSha512() => NativeSshCrypto.createSha512Digest() ?? SHA512Digest();

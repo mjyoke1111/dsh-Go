@@ -1,0 +1,226 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="DSH Feather multi-platform and SIMD crypto architecture diagram">
+  <defs>
+    <linearGradient id="ar-bg" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="1280" y2="640">
+      <stop offset="0%" stop-color="#0C0F16"/>
+      <stop offset="100%" stop-color="#131620"/>
+    </linearGradient>
+    <pattern id="ar-dots" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#2A3142" fill-opacity="0.55"/>
+    </pattern>
+    <linearGradient id="ar-cobalt-stroke" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#415FF2"/>
+      <stop offset="100%" stop-color="#7B96FF"/>
+    </linearGradient>
+    <marker id="ar-arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#6B85FF"/>
+    </marker>
+    <marker id="ar-arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#4ADE80"/>
+    </marker>
+    <marker id="ar-arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#94A3B8"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1280" height="640" fill="url(#ar-bg)"/>
+  <rect x="0" y="0" width="1280" height="640" fill="url(#ar-dots)"/>
+
+  <!-- Header -->
+  <text x="48" y="54" fill="#F8FAFC" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="28" font-weight="700" letter-spacing="-0.6">
+    DSH Feather System Architecture
+  </text>
+  <text x="48" y="82" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="15.5">
+    Multi-platform Flutter UI, Riverpod SWR state, C11/SIMD SSH FFI, desktop bridge, and Android Schema-2 runtime
+  </text>
+  <line x1="48" y1="102" x2="1232" y2="102" stroke="#252B3B" stroke-width="1.5"/>
+
+  <!-- COLUMN 1: Presentation + State + Protocol Core -->
+  <!-- Node 1: Flutter UI -->
+  <rect x="48" y="138" width="308" height="122" rx="12" fill="#181C26" stroke="#415FF2" stroke-width="1.8"/>
+  <rect x="52" y="152" width="4.5" height="94" rx="2.25" fill="#415FF2"/>
+  <text x="72" y="168" fill="#F8FAFC" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18" font-weight="700">
+    Flutter UI Layer
+  </text>
+  <text x="72" y="194" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13.5">
+    Adaptive Split-Pane (&gt;=900px)
+  </text>
+  <text x="72" y="216" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13.5">
+    Ctrl/Cmd+K · 2-Tier Markdown
+  </text>
+  <text x="72" y="238" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13.5">
+    Virtualized Diffs · WCAG AA
+  </text>
+
+  <!-- Arrow UI -> Riverpod -->
+  <line x1="202" y1="260" x2="202" y2="294" stroke="#6B85FF" stroke-width="2" marker-end="url(#ar-arrow-blue)"/>
+
+  <!-- Node 2: Riverpod State & Secrets -->
+  <rect x="48" y="302" width="308" height="122" rx="12" fill="#181C26" stroke="#2F374C" stroke-width="1.5"/>
+  <rect x="52" y="316" width="4.5" height="94" rx="2.25" fill="#6B85FF"/>
+  <text x="72" y="332" fill="#F8FAFC" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18" font-weight="700">
+    Riverpod &amp; SWR Cache
+  </text>
+  <text x="72" y="358" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13.5">
+    Byte-bounded LRU + O(1) drafts
+  </text>
+  <text x="72" y="380" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13.5">
+    Keystore / CryptoKit / 0600 AES
+  </text>
+  <text x="72" y="402" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13.5">
+    Fail-closed credential hydration
+  </text>
+
+  <!-- Arrow Riverpod -> dsh_client -->
+  <line x1="202" y1="424" x2="202" y2="458" stroke="#6B85FF" stroke-width="2" marker-end="url(#ar-arrow-blue)"/>
+
+  <!-- Node 3: dsh_client -->
+  <rect x="48" y="466" width="308" height="126" rx="12" fill="#181C26" stroke="#415FF2" stroke-width="1.8"/>
+  <rect x="52" y="480" width="4.5" height="98" rx="2.25" fill="#415FF2"/>
+  <text x="72" y="496" fill="#F8FAFC" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18" font-weight="700">
+    packages/dsh_client
+  </text>
+  <text x="72" y="522" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    Persistent DshDecoderWorker
+  </text>
+  <text x="72" y="544" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    64-Chunk CoW · Zero-Copy NDJSON
+  </text>
+  <text x="72" y="566" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    HTTP/WS Mux · Loopback Identity
+  </text>
+
+  <!-- Fan-out Bus from dsh_client to 3 Transport/Runtime Lanes -->
+  <path d="M 356 529 L 404 529 L 404 204 L 444 204" fill="none" stroke="#6B85FF" stroke-width="2" marker-end="url(#ar-arrow-blue)"/>
+  <path d="M 404 362 L 444 362" fill="none" stroke="#94A3B8" stroke-width="2" marker-end="url(#ar-arrow-slate)"/>
+  <path d="M 404 529 L 444 529" fill="none" stroke="#4ADE80" stroke-width="2" marker-end="url(#ar-arrow-green)"/>
+
+  <!-- LANE 1 (TOP): Native C11/SIMD SSH FFI -> Remote Host -->
+  <rect x="452" y="138" width="380" height="132" rx="12" fill="#181D2B" stroke="#415FF2" stroke-width="1.8"/>
+  <text x="474" y="168" fill="#7B96FF" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="17" font-weight="700">
+    packages/dartssh2 · C11/SIMD FFI
+  </text>
+  <text x="474" y="194" fill="#E2E8F0" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    AES-NI / AVX2 / SHA-NI / ARMv8 · isLeaf FFI
+  </text>
+  <text x="474" y="216" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    2,592.4 MB/s Dart FFI · 2,435.1 MB/s ARM64
+  </text>
+  <text x="474" y="240" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    X25519 47 us · TOFU · 41x Pure-Dart Fallback
+  </text>
+
+  <!-- Arrow SSH -> Remote Host (wide 110px clearance for label) -->
+  <line x1="832" y1="204" x2="934" y2="204" stroke="#6B85FF" stroke-width="2" marker-end="url(#ar-arrow-blue)"/>
+  <text x="883" y="190" text-anchor="middle" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="12.5" font-weight="500">
+    SSH / HTTP
+  </text>
+
+  <!-- Remote dsh web Host -->
+  <rect x="942" y="138" width="290" height="132" rx="12" fill="#171B24" stroke="#2F374C" stroke-width="1.5"/>
+  <text x="964" y="170" fill="#F8FAFC" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="17" font-weight="700">
+    Remote dsh web Host
+  </text>
+  <text x="964" y="198" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    Loopback port forward or Direct
+  </text>
+  <text x="964" y="220" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    HTTPS / WSS + launch token
+  </text>
+  <text x="964" y="242" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    Shared across all 5 platforms
+  </text>
+
+  <!-- LANE 2 (MIDDLE): Desktop Native Bridge -->
+  <rect x="452" y="300" width="380" height="124" rx="12" fill="#181C26" stroke="#364057" stroke-width="1.5"/>
+  <text x="474" y="330" fill="#F8FAFC" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="17" font-weight="700">
+    Desktop Host Runtime Bridge
+  </text>
+  <text x="474" y="356" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    Linux GTK3 · macOS · Windows Win32
+  </text>
+  <text x="474" y="378" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    Supervises host dsh web + safe cleanup
+  </text>
+  <text x="474" y="400" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    Standalone 94 KB libfeather_crypto.&#123;so,dll&#125;
+  </text>
+
+  <!-- Arrow Desktop Bridge -> Host CLI -->
+  <line x1="832" y1="362" x2="934" y2="362" stroke="#94A3B8" stroke-width="2" marker-end="url(#ar-arrow-slate)"/>
+
+  <rect x="942" y="300" width="290" height="124" rx="12" fill="#171B24" stroke="#2F374C" stroke-width="1.5"/>
+  <text x="964" y="332" fill="#F8FAFC" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="17" font-weight="700">
+    Host dsh CLI Engine
+  </text>
+  <text x="964" y="358" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    Native OS filesystem &amp; toolchain
+  </text>
+  <text x="964" y="380" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    0600 AES-256-GCM keyfile store
+  </text>
+  <text x="964" y="402" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    Zero rootfs download needed
+  </text>
+
+  <!-- LANE 3 (BOTTOM): Android 6-Perm Runtime -> libfeather_extract.so -> Schema-2 r17 -->
+  <rect x="452" y="458" width="234" height="134" rx="12" fill="#16211D" stroke="#22864B" stroke-width="1.6"/>
+  <text x="472" y="488" fill="#4ADE80" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="16.5" font-weight="700">
+    Android 6-Perm Shell
+  </text>
+  <text x="472" y="514" fill="#E2E8F0" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    12.10 MB Signed APK
+  </text>
+  <text x="472" y="536" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    FGS SpecialUse + WakeLock
+  </text>
+  <text x="472" y="558" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    Direct / Tawcroot / PRoot
+  </text>
+  <text x="472" y="578" fill="#4ADE80" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="12.5">
+    aapt2 strict 6-perm gate
+  </text>
+
+  <line x1="686" y1="525" x2="722" y2="525" stroke="#4ADE80" stroke-width="2" marker-end="url(#ar-arrow-green)"/>
+
+  <rect x="730" y="458" width="222" height="134" rx="12" fill="#181D2B" stroke="#415FF2" stroke-width="1.6"/>
+  <text x="748" y="488" fill="#7B96FF" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="14.5" font-weight="700">
+    libfeather_extract.so
+  </text>
+  <text x="748" y="514" fill="#E2E8F0" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    81.2 KB · 16 KB ELF aligned
+  </text>
+  <text x="748" y="536" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    Fused HW SHA-256 + Zstd
+  </text>
+  <text x="748" y="558" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    DirFD LRU + O_NOFOLLOW
+  </text>
+  <text x="748" y="578" fill="#9BB0FF" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="12.5">
+    + 43 SIMD Crypto FFI APIs
+  </text>
+
+  <line x1="952" y1="525" x2="988" y2="525" stroke="#4ADE80" stroke-width="2" marker-end="url(#ar-arrow-green)"/>
+
+  <rect x="996" y="458" width="236" height="134" rx="12" fill="#171B24" stroke="#2F374C" stroke-width="1.5"/>
+  <text x="1014" y="488" fill="#F8FAFC" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="16.5" font-weight="700">
+    Schema-2 r17 Rootfs
+  </text>
+  <text x="1014" y="514" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    Base: 89.6 MiB (Ubuntu+Node)
+  </text>
+  <text x="1014" y="536" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    Engine: 73.3 MiB (/opt/dsh)
+  </text>
+  <text x="1014" y="558" fill="#4ADE80" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    -55.5% delta updates
+  </text>
+  <text x="1014" y="578" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="12.5">
+    Atomic .old swap rollback
+  </text>
+
+  <!-- Subtle legend / footnote -->
+  <text x="48" y="622" fill="#64748B" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+    DSH Feather Architecture · GNU AGPL-3.0 · Inspired by DeepSeek Harness
+  </text>
+</svg>

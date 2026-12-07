@@ -348,15 +348,21 @@ FutureOr<Object?> _decodeMuxFrame(Object? data) {
 const _largeJson = 48 * 1024;
 
 /// Decodes an HTTP JSON body directly from UTF-8 bytes without an intermediate
-/// UI-thread String; large payloads run on the persistent decoder worker.
+/// UI-thread String; large payloads run on the persistent bulk decoder worker
+/// with graceful inline fallback on worker restart, spawn failure, or decode error.
 FutureOr<Object?> _decodeJsonBody(Uint8List bytes) {
   if (bytes.length < _largeJson) return tryDecodeUtf8Json(bytes);
-  return DshDecoderWorker.shared.decodeJsonBytes(bytes);
+  return DshDecoderWorker.shared.decodeJsonBytes(bytes).catchError(
+    (Object _) => tryDecodeUtf8Json(bytes),
+  );
 }
 
-/// Large JSON (follow snapshots, HTTP results with images) must not block
-/// input while decoding; small texts stay synchronous.
+/// Large WebSocket JSON frames run on the dedicated low-latency WS decoder lane
+/// so bulk HTTP/base64 decodes never head-of-line block live traffic, falling
+/// back to inline decode on worker restart, spawn failure, or decode error.
 FutureOr<Object?> _decodeJsonText(String text) {
   if (text.length < _largeJson) return tryDecodeJson(text);
-  return DshDecoderWorker.shared.decodeJsonText(text);
+  return DshDecoderWorker.wsShared.decodeJsonText(text).catchError(
+    (Object _) => tryDecodeJson(text),
+  );
 }

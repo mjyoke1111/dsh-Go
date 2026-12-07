@@ -2,10 +2,11 @@
 
 本文件集中列出 dsh-go 复制或改写进源码的第三方代码与素材，以及随 App 一起分发的字体、原生库和 Linux 运行时组件。源文件头用 `SPDX-FileCopyrightText` / `SPDX-License-Identifier` 标记版权与许可，并指向本文件；各项目的派生关系见各条目。
 
-- App 内「设置 › 开源许可」页随 APK 分发同样的声明（传统 v1 见 `app/lib/ui/common/third_party_licenses.dart` 与 `app/lib/ui/settings/font_licenses.dart`；DSH Feather v2 主工程 `feather/` 由 Flutter `LicenseRegistry` 收集 `feather/pubspec.yaml` 直接/传递依赖与 `feather/assets/fonts/OFL.txt`）。
-- Dart / Flutter 依赖应分别按 `feather/pubspec.yaml`（DSH Feather v2 主工程）及 `app/pubspec.lock`（传统 v1 参考工程与本地包的 lock）核对直接与传递依赖；Flutter 从包根 `LICENSE` 收集许可并显示在许可证页。这里不逐包重复，发行前仍须核验实际 APK 的许可资产，不能仅凭依赖声明认定已收录。
+- App 内「设置 › 开源许可」页随发行产物分发同样的声明（传统 v1 见 `app/lib/ui/common/third_party_licenses.dart` 与 `app/lib/ui/settings/font_licenses.dart`；DSH Feather v3 主工程 `feather/` 由 Flutter `LicenseRegistry` 收集 `feather/pubspec.yaml` 直接/传递依赖，并显式注册 `feather/assets/fonts/OFL.txt` 字体许可及随包原生组件声明）。
+- Dart / Flutter 依赖应分别按 `feather/pubspec.yaml`（DSH Feather v3 多平台主工程）及 `app/pubspec.lock`（传统 v1 参考工程与本地包的 lock）核对直接与传递依赖；Flutter 从包根 `LICENSE` 收集许可并显示在许可证页。这里不逐包重复，发行前仍须核验实际产物的许可资产，不能仅凭依赖声明认定已收录。
 - 许可证全文见文末「许可证全文」。
-- 本项目自己的许可见 `LICENSE`（AGPL-3.0）；所有非 AGPL 的上游品牌标识与吉祥物美术均已从 DSH Feather 中移除，替换为原创 **AGPL-3.0** 的 DSH Feather 矢量图标与自适应桌面图标，见 `ASSETS.md` 与 `README.md`。
+- 本项目自己的许可见 `LICENSE`（AGPL-3.0）；所有非 AGPL 的上游品牌标识与吉祥物美术均已从 DSH Feather 中移除，替换为原创 **AGPL-3.0** 的 DSH Feather 品牌套件（`feather/assets/brand/dsh_feather.svg`、`docs/brand/`）、跨平台应用图标及原创静态官网（`site/feather/`，发布至 [https://mjyoke1111.github.io/dsh-Go/](https://mjyoke1111.github.io/dsh-Go/)），见 `ASSETS.md` 与 `README.md`。
+- 原创零依赖 C11 硬件加速 SSH 加密引擎 `feather/android/app/src/main/cpp/feather_crypto.{h,c}`（AES-GCM、ChaCha20-Poly1305、AES-CTR、HMAC-SHA256、X25519）完全按本项目 **AGPL-3.0** 许可原创编写，不含第三方加密库代码（Android 端并入 `libfeather_extract.so`，桌面端独立编译为 `libfeather_crypto.{so,dll}` 或原生框架）。
 
 ## 一、复制或改写进源码的代码
 
@@ -52,7 +53,7 @@ used under the MIT License with the author's permission.
 | 许可 | 作者交付给本项目用于 go.dshtui.com；交付包未附许可证声明，不在本仓库的 AGPL-3.0 授权范围内 |
 | 用途 | `https://go.dshtui.com/` 首页 |
 
-本仓库位置：`site/home/`。在交付版本上的改动：产品名统一写作「DSH Go」，填写作者、下载、仓库、贡献者和分享元信息（`dist/site-config.js`），加入页面 CSP、下载二维码、第二个下载链接和 Star 数（`dist/index.html`、`dist/author-ui.js`、`dist/refinements.css` 末尾），统一换行符；没有发布的工作文件（作者说明、备份脚本、未用到的图片）未收入。功能展示图依据 DSH Go 的界面截图制作，含 DSH Go 的品牌图形和鲸娘形象（见 `ASSETS.md`）。页底保留作者的「网页开发」署名。
+本仓库位置：`site/home/`。在交付版本上的改动：产品名统一写作「DSH Go」，填写作者、下载、仓库、贡献者和分享元信息（`dist/site-config.js`），加入页面 CSP、下载二维码、第二个下载链接和 Star 数（`dist/index.html`、`dist/author-ui.js`、`dist/refinements.css` 末尾），统一换行符；没有发布的工作文件（作者说明、备份脚本、未用到的图片）未收入。功能展示图依据 DSH Go 的界面截图制作，含 DSH Go 的品牌图形和鲸娘形象（见 `ASSETS.md`）。页底保留作者的「网页开发」署名。**DSH Feather 边界说明**：本 Fork 完整保留 `site/home/` 原始历史且**严禁修改、打包或部署**；DSH Feather 的官方 **AGPL-3.0** 站点独立位于 `site/feather/` 并部署至 `https://mjyoke1111.github.io/dsh-Go/`。
 
 ### PiPilot（MIT）
 
@@ -77,7 +78,7 @@ used under the MIT License with the author's permission.
 
 - 来源：dartssh2 4.1.0（https://pub.dev/packages/dartssh2/versions/4.1.0），上游 https://github.com/vicajilau/dartssh2。
 - 本仓库位置：`packages/dartssh2/`；保留包内原始 `LICENSE`，Flutter 按本地依赖收集许可。
-- 本地改动：增加认证后启用的 `zlib@openssh.com` 压缩、关闭选项、重协商时的压缩流切换及对应测试；新增纯 Dart 快速 AES-GCM 实现（`FastAesGcmCipher`）及可选的 C/FFI 硬件加速 AEAD 优化路径（与标准算法及 RFC 向量保持完全兼容）。来源归档校验与维护说明见包内说明。
+- 本地改动：增加认证后启用的 `zlib@openssh.com` 压缩、关闭选项、重协商时的压缩流切换及对应测试；新增纯 Dart 快速 AES-GCM 实现（`FastAesGcmCipher`）并通过 `packages/dartssh2/lib/src/utils/native_crypto*.dart` 接入本项目原创 AGPL-3.0 零依赖 C11/FFI 硬件加速引擎 `feather/android/app/src/main/cpp/feather_crypto.{h,c}`（AES-GCM、ChaCha20-Poly1305、AES-CTR、HMAC-SHA256、X25519，与标准算法及 RFC 向量保持逐位兼容）。来源归档校验与维护说明见包内说明。
 
 ### DeepSeek Harness（MIT）
 
@@ -313,9 +314,9 @@ Libraries.dev metal-fx, translated to Flutter GLSL.
 |---|---|
 | 项目 | JetBrains Mono，https://github.com/JetBrains/JetBrainsMono |
 | 版权人 | Copyright 2020 The JetBrains Mono Project Authors |
-| 许可 | SIL Open Font License 1.1，全文见 `feather/assets/fonts/OFL.txt` 与 `app/assets/fonts/OFL.txt` |
+| 许可 | SIL Open Font License 1.1，全文见 `feather/assets/fonts/OFL.txt`（已由 `feather/` 注册至 Flutter `LicenseRegistry`）与 `app/assets/fonts/OFL.txt` |
 | 用途 | 代码字体，随 App 分发，也注入网页版 |
-| 文件 | `feather/` 复用 `gpt_markdown` 随包分发的 `lib/fonts/JetBrainsMono-Regular.ttf`（许可正文保留于 `feather/assets/fonts/OFL.txt`）；传统 v1 见 `app/assets/fonts/JetBrainsMono-*.ttf` |
+| 文件 | `feather/` 复用 `gpt_markdown` 随包分发的 `lib/fonts/JetBrainsMono-Regular.ttf`（许可正文保留于 `feather/assets/fonts/OFL.txt` 并经 `LicenseRegistry` 呈现）；传统 v1 见 `app/assets/fonts/JetBrainsMono-*.ttf` |
 
 ## 三、随 App 分发的原生库
 
@@ -353,7 +354,7 @@ Libraries.dev metal-fx, translated to Flutter GLSL.
 | 版本 | `v1.5.7`（单文件纯解码器，由官方 `build/single_file_libs/create_single_file_decoder.sh` 生成，不含编码器代码） |
 | 版权人 | Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. |
 | 许可 | BSD-3-Clause 与 GPL-2.0 双许可；本项目按 **BSD-3-Clause** 许可选用（全文见文末「BSD-3-Clause License（Zstandard）」） |
-| 用途 | 与 `feather/android/app/src/main/cpp/feather_extract.c` / `feather_extract_jni.c`（含原创零依赖 FIPS 180-4 SHA-256 单遍校验）一并编译为 `libfeather_extract.so`，用于在 Android 设备上流式高速解压并校验按需下载的 Schema-1/Schema-2 `.tar.zst` 运行时包 |
+| 用途 | 与本项目原创 AGPL-3.0 的 `feather/android/app/src/main/cpp/feather_extract.{h,c}`、`feather_extract_jni.c`（含零依赖 FIPS 180-4 SHA-256 单遍校验）及 `feather_crypto.{h,c}`（硬件 SSH 密码核心）一并编译为 Android 端 `libfeather_extract.so`，用于在 Android 设备上流式高速解压并校验按需下载的 Schema-1/Schema-2 `.tar.zst` 运行时包（桌面端仅独立编译 `feather_crypto.c`，不链接 Zstandard） |
 | 文件 | `feather/android/app/src/main/cpp/zstddeclib.c` |
 
 ### WebRTC 150.7871.04 核对记录（2026-10-30）

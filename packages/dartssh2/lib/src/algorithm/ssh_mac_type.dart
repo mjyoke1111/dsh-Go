@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/src/ssh_algorithm.dart';
 import 'package:pointycastle/export.dart';
 
+import '../utils/native_crypto.dart';
 import '../utils/truncated_hmac.dart';
 
 class SSHMacType extends SSHAlgorithm {
@@ -92,17 +93,25 @@ Mac _hmacSha1Factory() {
 }
 
 Mac _hmacSha256Factory() {
-  return HMac(SHA256Digest(), 64);
+  return HMac(NativeSshCrypto.createSha256Digest() ?? SHA256Digest(), 64);
 }
 
 Mac _hmacSha512Factory() {
-  return HMac(SHA512Digest(), 128);
+  return HMac(NativeSshCrypto.createSha512Digest() ?? SHA512Digest(), 128);
 }
 
 Mac _hmacSha256_96Factory() {
-  return TruncatedHMac(SHA256Digest(), 64, 12);
+  return TruncatedHMac(
+    NativeSshCrypto.createSha256Digest() ?? SHA256Digest(),
+    64,
+    12,
+  );
 }
 
 Mac _hmacSha512_96Factory() {
-  return TruncatedHMac(SHA512Digest(), 128, 12);
+  return TruncatedHMac(
+    NativeSshCrypto.createSha512Digest() ?? SHA512Digest(),
+    128,
+    12,
+  );
 }

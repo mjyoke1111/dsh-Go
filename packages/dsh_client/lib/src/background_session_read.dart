@@ -423,6 +423,10 @@ Future<void> _sessionReadWorker(_WorkerInput input) async {
     }
     if (request.cookieHeader case final cookie?) req.headers.set(HttpHeaders.cookieHeader, cookie);
     req.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+    if (request.hostHeader == null &&
+        (request.uri.host == '127.0.0.1' || request.uri.host == 'localhost' || request.uri.host == '::1')) {
+      req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+    }
     final body = JsonUtf8Encoder().convert({
       'type': 'client-request',
       'rpcId': request.rpcId,

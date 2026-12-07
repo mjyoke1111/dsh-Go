@@ -260,6 +260,7 @@ class DshMux {
     }
     _streams.clear();
     _pendingOpens.clear();
+    _pendingRequests.clear();
     for (final waiter in _readyWaiters) {
       if (!waiter.isCompleted) waiter.completeError(error);
     }
@@ -267,14 +268,21 @@ class DshMux {
     final link = _link;
     _link = null;
     _generation = null;
-    if (link != null) await link.close(1000, 'client closed');
-    _setState(DshConnectionState.closed);
-    // Closing broadcasts stops new events immediately. Their done delivery is
-    // owned by listeners, and a paused listener must not hold transport teardown.
-    unawaited(_states.close());
-    unawaited(_hostEvents.close());
-    unawaited(_hostReceipts.close());
-    unawaited(_generations.close());
+    try {
+      if (link != null) {
+        await link.close(1000, 'client closed');
+      }
+    } on Object {
+      // Best-effort link teardown; mux must always finalize closed state.
+    } finally {
+      _setState(DshConnectionState.closed);
+      // Closing broadcasts stops new events immediately. Their done delivery is
+      // owned by listeners, and a paused listener must not hold transport teardown.
+      unawaited(_states.close());
+      unawaited(_hostEvents.close());
+      unawaited(_hostReceipts.close());
+      unawaited(_generations.close());
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -320,9 +328,12 @@ class DshMux {
       _lastError = error;
       _scheduleRetry();
       return;
-    } catch (_) {
+    } on Object catch (error) {
       if (_activeConnectToken == token) _activeConnectToken = null;
-      rethrow;
+      if (_closed || token != _connectToken) return;
+      _lastError = DshTransportException('openLink failed: $error', error);
+      _scheduleRetry();
+      return;
     }
     if (_activeConnectToken == token) _activeConnectToken = null;
     if (_closed) {
@@ -334,14 +345,22 @@ class DshMux {
       return;
     }
     _link = link;
-    link.start(
-      onFrame: (frame) => _onFrame(link, frame),
-      onLost: (failure, cause) {
-        if (link != _link) return;
-        if (cause != null) _lastError = cause;
-        _handleLoss(link, failure);
-      },
-    );
+    try {
+      link.start(
+        onFrame: (frame) => _onFrame(link, frame),
+        onLost: (failure, cause) {
+          if (link != _link) return;
+          if (cause != null) _lastError = cause;
+          _handleLoss(link, failure);
+        },
+      );
+    } on Object catch (error) {
+      final failure = DshCarrierLostException('mux start failed: $error');
+      _lastError = failure;
+      _handleLoss(link, failure);
+      _closeLink(link, 4000, 'start failed');
+      return;
+    }
     if (_link != link || token != _connectToken) return; // lost or superseded while starting
     final eventsId = uuidV4();
     _eventsStreamId = eventsId;

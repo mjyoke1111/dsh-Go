@@ -232,7 +232,23 @@ class _ToolCardState extends State<ToolCard> {
   static final RegExp _wsRegex = RegExp(r'\s+');
   static const JsonEncoder _prettyJson = JsonEncoder.withIndent('  ');
   static const List<String> _diffArgKeys = ['patch', 'diff', 'unified_diff', 'changes', 'input'];
+  static const List<String> _preferredPreviewKeys = [
+    'command',
+    'cmd',
+    'path',
+    'file_path',
+    'filePath',
+    'pattern',
+    'query',
+    'url',
+    'description',
+  ];
+  static final RegExp _prefixStringFieldPattern = RegExp(
+    r'"(command|cmd|path|file_path|filePath|pattern|query|url|description)"\s*:\s*"((?:[^"\\]|\\.){1,256})',
+  );
   static const int _kPreviewSliceChars = 256;
+  static const int _kMaxPreviewDecodeChars = 8192;
+  static const int _kLargePreviewPrefixScanChars = 2048;
   static const int _kLargePlainTextThreshold = 32 * 1024;
 
   bool _expanded = false;
@@ -257,6 +273,8 @@ class _ToolCardState extends State<ToolCard> {
 
   String? _cachedResultSource;
   String _cachedResultTrimmed = '';
+  bool _hasResult = false;
+  bool _resultTrimmedComputed = false;
   String? _cachedResultToolName;
   ParsedUnifiedDiff? _cachedResultDiff;
   bool _resultDiffComputed = false;
@@ -412,6 +430,12 @@ class _ToolCardState extends State<ToolCard> {
     _cachedPreview = _computeArgumentPreview();
   }
 
+  String _trimmedResult() {
+    if (_resultTrimmedComputed) return _cachedResultTrimmed;
+    _resultTrimmedComputed = true;
+    return _cachedResultTrimmed = _hasResult ? widget.item.resultText.trim() : '';
+  }
+
   void _syncResultCache() {
     final result = widget.item.resultText;
     final name = widget.item.name;
@@ -421,7 +445,9 @@ class _ToolCardState extends State<ToolCard> {
     }
     if (!sameResult) {
       _cachedResultSource = result;
-      _cachedResultTrimmed = result.trim();
+      _cachedResultTrimmed = '';
+      _resultTrimmedComputed = false;
+      _hasResult = _hasNonWhitespace(result);
     }
     _cachedResultToolName = name;
     _cachedResultDiff = null;
@@ -440,10 +466,10 @@ class _ToolCardState extends State<ToolCard> {
       return _cachedArgsDiff = direct;
     }
     final decoded = _decodedArgs();
-    if (decoded.valid && decoded.value is Map) {
-      final map = decoded.value! as Map;
+    final decodedValue = decoded.value;
+    if (decoded.valid && decodedValue is Map<Object?, Object?>) {
       for (final key in _diffArgKeys) {
-        final value = map[key];
+        final value = decodedValue[key];
         if (value is String && value.contains('\n')) {
           final parsed = ParsedUnifiedDiff.tryParse(value, toolName: widget.item.name);
           if (parsed != null) {
@@ -458,7 +484,7 @@ class _ToolCardState extends State<ToolCard> {
   ParsedUnifiedDiff? _resultDiff() {
     if (_resultDiffComputed) return _cachedResultDiff;
     _resultDiffComputed = true;
-    if (_cachedResultTrimmed.isEmpty) {
+    if (!_hasResult) {
       return _cachedResultDiff = null;
     }
     return _cachedResultDiff = ParsedUnifiedDiff.tryParse(
@@ -468,34 +494,46 @@ class _ToolCardState extends State<ToolCard> {
   }
 
   String _computeArgumentPreview() {
+    final raw = widget.item.arguments;
+    if (raw.length > _kMaxPreviewDecodeChars) {
+      // Avoid running full jsonDecode on huge payloads for a 1-line collapsed preview.
+      final prefixEnd = raw.length < _kLargePreviewPrefixScanChars ? raw.length : _kLargePreviewPrefixScanChars;
+      final prefix = raw.substring(0, prefixEnd);
+      String? bestValue;
+      var bestRank = _preferredPreviewKeys.length;
+      for (final match in _prefixStringFieldPattern.allMatches(prefix)) {
+        final key = match.group(1);
+        final val = match.group(2);
+        if (key == null || val == null) continue;
+        final rank = _preferredPreviewKeys.indexOf(key);
+        if (rank >= 0 && rank < bestRank && _hasNonWhitespace(val)) {
+          bestRank = rank;
+          bestValue = val;
+          if (rank == 0) break;
+        }
+      }
+      if (bestValue != null) {
+        return _singleLine(bestValue.replaceAll(r'\"', '"').replaceAll(r'\\', r'\'));
+      }
+      return _singleLine(raw);
+    }
     final decoded = _decodedArgs();
-    if (decoded.valid && decoded.value is Map) {
-      final map = decoded.value! as Map;
-      const preferredKeys = [
-        'command',
-        'cmd',
-        'path',
-        'file_path',
-        'filePath',
-        'pattern',
-        'query',
-        'url',
-        'description',
-      ];
-      for (final key in preferredKeys) {
-        final val = map[key];
+    final decodedValue = decoded.value;
+    if (decoded.valid && decodedValue is Map<Object?, Object?>) {
+      for (final key in _preferredPreviewKeys) {
+        final val = decodedValue[key];
         if (val is String && _hasNonWhitespace(val)) {
           return _singleLine(val);
         }
       }
-      for (final entry in map.entries) {
+      for (final entry in decodedValue.entries) {
         final val = entry.value;
         if (val is String && _hasNonWhitespace(val)) {
           return '${entry.key}: ${_singleLine(val)}';
         }
       }
     }
-    return _singleLine(widget.item.arguments);
+    return _singleLine(raw);
   }
 
   String _singleLine(String value) {
@@ -549,7 +587,7 @@ class _ToolCardState extends State<ToolCard> {
   void _copyContent() {
     final buf = StringBuffer();
     final args = _prettyArgs();
-    final result = _cachedResultTrimmed;
+    final result = _trimmedResult();
     final failure = _formattedFailure();
     if (args.isNotEmpty) {
       buf.writeln('# ${widget.item.name} arguments');
@@ -590,13 +628,13 @@ class _ToolCardState extends State<ToolCard> {
     final c = context.featherColors;
     final item = widget.item;
     final preview = _cachedPreview;
-    final resultText = _cachedResultTrimmed;
     final failureText = _formattedFailure();
     final hasFailure = failureText != null && failureText.isNotEmpty;
-    final hasDetails = _hasArgs || resultText.isNotEmpty || hasFailure;
-    final args = _expanded && _hasArgs ? _prettyArgs() : '';
+    final hasDetails = _hasArgs || _hasResult || hasFailure;
     final argsDiff = _expanded && _hasArgs ? _argsDiff() : null;
-    final resultDiff = _expanded && resultText.isNotEmpty ? _resultDiff() : null;
+    final resultDiff = _expanded && _hasResult ? _resultDiff() : null;
+    final args = _expanded && _hasArgs && (argsDiff == null || _showRawDiff) ? _prettyArgs() : '';
+    final resultText = _expanded && _hasResult ? _trimmedResult() : '';
     final primaryDiff = resultDiff ?? argsDiff;
     final isErrorStatus = item.status == ToolStatus.failed || item.status == ToolStatus.denied;
 
@@ -773,7 +811,7 @@ class _ToolCardState extends State<ToolCard> {
                                 ),
                               ],
                             ),
-                            if (args.isNotEmpty) ...[
+                            if (_hasArgs && ((argsDiff != null && !_showRawDiff) || args.isNotEmpty)) ...[
                               const SizedBox(height: 6),
                               Text(
                                 argsDiff != null && !_showRawDiff ? 'Patch' : 'Arguments',
@@ -916,10 +954,56 @@ class _DiffStatsPill extends StatelessWidget {
   }
 }
 
+class _DiffLineStyles {
+  _DiffLineStyles(FeatherColors c)
+    : addedBg = c.success.withValues(alpha: 0.12),
+      removedBg = c.danger.withValues(alpha: 0.12),
+      hunkBg = c.accent.withValues(alpha: 0.10),
+      metaBg = c.surface,
+      addedPrefix = FeatherStyle.mono(
+        fontSize: 11.5,
+        height: 1.45,
+        fontWeight: FontWeight.w700,
+        color: c.success,
+      ),
+      removedPrefix = FeatherStyle.mono(
+        fontSize: 11.5,
+        height: 1.45,
+        fontWeight: FontWeight.w700,
+        color: c.danger,
+      ),
+      body = FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.ink),
+      hunk = FeatherStyle.mono(
+        fontSize: 11.5,
+        height: 1.45,
+        fontWeight: FontWeight.w600,
+        color: c.accent,
+      ),
+      meta = FeatherStyle.mono(
+        fontSize: 11,
+        height: 1.4,
+        fontWeight: FontWeight.w600,
+        color: c.inkMuted,
+      ),
+      context = FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.inkSecondary);
+
+  final Color addedBg;
+  final Color removedBg;
+  final Color hunkBg;
+  final Color metaBg;
+  final TextStyle addedPrefix;
+  final TextStyle removedPrefix;
+  final TextStyle body;
+  final TextStyle hunk;
+  final TextStyle meta;
+  final TextStyle context;
+}
+
 class _UnifiedDiffView extends StatefulWidget {
   const _UnifiedDiffView({required this.diff});
 
   static const int _kCompactLineThreshold = 12;
+  static const int _kMaxMeasuredLineChars = 512;
 
   final ParsedUnifiedDiff diff;
 
@@ -937,6 +1021,8 @@ class _UnifiedDiffViewState extends State<_UnifiedDiffView> {
   String _longestLine = '';
   double? _cachedWidth;
   double? _cachedScale;
+  FeatherColors? _cachedStyleColors;
+  _DiffLineStyles? _cachedStyles;
 
   @override
   void initState() {
@@ -954,21 +1040,46 @@ class _UnifiedDiffViewState extends State<_UnifiedDiffView> {
     }
   }
 
+  static String _safePrefix(String s, int maxChars) {
+    if (s.length <= maxChars) return s;
+    var end = maxChars;
+    final prev = s.codeUnitAt(end - 1);
+    if (prev >= 0xD800 && prev <= 0xDBFF) end--;
+    return s.substring(0, end);
+  }
+
+  static String _clampDisplayLine(String text, {int maxChars = _UnifiedDiffView._kMaxMeasuredLineChars}) {
+    if (text.length <= maxChars) return text;
+    return '${_safePrefix(text, maxChars - 1)}…';
+  }
+
   void _syncLongestLine() {
     var best = '';
     var bestUnits = 0;
+    const cap = _UnifiedDiffView._kMaxMeasuredLineChars;
     for (final line in widget.diff.lines) {
       final text = line.text;
+      final scanLen = math.min(text.length, cap);
       var units = 0;
-      for (var i = 0; i < text.length; i++) {
+      for (var i = 0; i < scanLen; i++) {
         units += text.codeUnitAt(i) > 0xFF ? 2 : 1;
       }
       if (units > bestUnits) {
         bestUnits = units;
-        best = text;
+        best = text.length > cap ? _clampDisplayLine(text, maxChars: cap) : text;
+        if (bestUnits >= cap * 2) break;
       }
     }
     _longestLine = best;
+  }
+
+  _DiffLineStyles _stylesFor(FeatherColors c) {
+    final existing = _cachedStyles;
+    if (existing != null && identical(_cachedStyleColors, c)) {
+      return existing;
+    }
+    _cachedStyleColors = c;
+    return _cachedStyles = _DiffLineStyles(c);
   }
 
   double _measureContentWidth(TextScaler textScaler) {
@@ -995,10 +1106,12 @@ class _UnifiedDiffViewState extends State<_UnifiedDiffView> {
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
+    final styles = _stylesFor(c);
     final total = widget.diff.lines.length;
     final compact = total <= _UnifiedDiffView._kCompactLineThreshold;
     final textScaler = MediaQuery.textScalerOf(context);
     final measuredWidth = _measureContentWidth(textScaler);
+    final itemExtent = (textScaler.scale(11.5) * 1.45 + 5.0).ceilToDouble();
 
     return Container(
       decoration: BoxDecoration(
@@ -1017,8 +1130,9 @@ class _UnifiedDiffViewState extends State<_UnifiedDiffView> {
                 primary: false,
                 shrinkWrap: compact,
                 padding: EdgeInsets.zero,
+                itemExtent: itemExtent,
                 itemCount: total,
-                itemBuilder: (context, index) => _buildLine(c, widget.diff.lines[index]),
+                itemBuilder: (context, index) => _buildLine(styles, widget.diff.lines[index]),
               ),
             );
             return SingleChildScrollView(
@@ -1044,30 +1158,21 @@ class _UnifiedDiffViewState extends State<_UnifiedDiffView> {
     );
   }
 
-  Widget _buildLine(FeatherColors c, UnifiedDiffLine line) {
+  Widget _buildLine(_DiffLineStyles styles, UnifiedDiffLine line) {
     switch (line.kind) {
       case DiffLineKind.added:
-        final body = line.text.length > 1 ? line.text.substring(1) : '';
+        final rawBody = line.text.length > 1 ? line.text.substring(1) : '';
+        final body = _clampDisplayLine(rawBody, maxChars: _UnifiedDiffView._kMaxMeasuredLineChars - 1);
         return Container(
           width: double.infinity,
-          color: c.success.withValues(alpha: 0.12),
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
+          alignment: Alignment.centerLeft,
+          color: styles.addedBg,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
           child: Text.rich(
             TextSpan(
               children: [
-                TextSpan(
-                  text: '+',
-                  style: FeatherStyle.mono(
-                    fontSize: 11.5,
-                    height: 1.45,
-                    fontWeight: FontWeight.w700,
-                    color: c.success,
-                  ),
-                ),
-                TextSpan(
-                  text: body,
-                  style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.ink),
-                ),
+                TextSpan(text: '+', style: styles.addedPrefix),
+                TextSpan(text: body, style: styles.body),
               ],
             ),
             maxLines: 1,
@@ -1075,27 +1180,18 @@ class _UnifiedDiffViewState extends State<_UnifiedDiffView> {
           ),
         );
       case DiffLineKind.removed:
-        final body = line.text.length > 1 ? line.text.substring(1) : '';
+        final rawBody = line.text.length > 1 ? line.text.substring(1) : '';
+        final body = _clampDisplayLine(rawBody, maxChars: _UnifiedDiffView._kMaxMeasuredLineChars - 1);
         return Container(
           width: double.infinity,
-          color: c.danger.withValues(alpha: 0.12),
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
+          alignment: Alignment.centerLeft,
+          color: styles.removedBg,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
           child: Text.rich(
             TextSpan(
               children: [
-                TextSpan(
-                  text: '-',
-                  style: FeatherStyle.mono(
-                    fontSize: 11.5,
-                    height: 1.45,
-                    fontWeight: FontWeight.w700,
-                    color: c.danger,
-                  ),
-                ),
-                TextSpan(
-                  text: body,
-                  style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.ink),
-                ),
+                TextSpan(text: '-', style: styles.removedPrefix),
+                TextSpan(text: body, style: styles.body),
               ],
             ),
             maxLines: 1,
@@ -1105,45 +1201,41 @@ class _UnifiedDiffViewState extends State<_UnifiedDiffView> {
       case DiffLineKind.hunk:
         return Container(
           width: double.infinity,
-          color: c.accent.withValues(alpha: 0.10),
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+          alignment: Alignment.centerLeft,
+          color: styles.hunkBg,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
           child: Text(
-            line.text,
+            _clampDisplayLine(line.text),
             maxLines: 1,
             softWrap: false,
-            style: FeatherStyle.mono(
-              fontSize: 11.5,
-              height: 1.45,
-              fontWeight: FontWeight.w600,
-              color: c.accent,
-            ),
+            style: styles.hunk,
           ),
         );
       case DiffLineKind.meta:
         return Container(
           width: double.infinity,
-          color: c.surface,
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
+          alignment: Alignment.centerLeft,
+          color: styles.metaBg,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
           child: Text(
-            line.text,
+            _clampDisplayLine(line.text),
             maxLines: 1,
             softWrap: false,
-            style: FeatherStyle.mono(
-              fontSize: 11,
-              height: 1.4,
-              fontWeight: FontWeight.w600,
-              color: c.inkMuted,
-            ),
+            style: styles.meta,
           ),
         );
       case DiffLineKind.context:
-        return Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
-          child: Text(
-            line.text.isEmpty ? ' ' : line.text,
-            maxLines: 1,
-            softWrap: false,
-            style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.inkSecondary),
+        final display = line.text.isEmpty ? ' ' : _clampDisplayLine(line.text);
+        return Align(
+          alignment: Alignment.centerLeft,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: Text(
+              display,
+              maxLines: 1,
+              softWrap: false,
+              style: styles.context,
+            ),
           ),
         );
     }

@@ -10,13 +10,32 @@ on:
       - 'packages/dartssh2/**'
       - 'tooling/build-feather.sh'
       - 'tooling/build_number.py'
+      - 'tooling/check_apk_jni.py'
       - 'tooling/check_feather_contract.py'
+      - 'tooling/check_repo_health.py'
       - 'tooling/ensure-android-ndk.sh'
+      - 'tooling/package-linux.sh'
+      - 'tooling/prune_flutter_assets.py'
       - 'tooling/recompress_apk_zopfli.py'
+      - 'tooling/test_*.py'
       - 'runtime/boot/**'
       - 'runtime/direct/**'
+      - 'runtime/lib/rtbuild.py'
       - 'runtime/patches/**'
       - 'runtime/tests/**'
+      - 'site/feather/**'
+      - 'docs/brand/**'
+      - 'README*.md'
+      - 'SECURITY*.md'
+      - 'CONTRIBUTING*.md'
+      - 'CREDITS.md'
+      - 'ASSETS.md'
+      - 'AGENTS.md'
+      - 'CHANGELOG.fork.md'
+      - 'LICENSE'
+      - '.github/dependabot.yml'
+      - '.github/ISSUE_TEMPLATE/*.yml'
+      - '.github/workflows/pages.yml'
       - '.github/workflows/feather-ci.yml'
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+*'
@@ -27,18 +46,37 @@ on:
       - 'packages/dartssh2/**'
       - 'tooling/build-feather.sh'
       - 'tooling/build_number.py'
+      - 'tooling/check_apk_jni.py'
       - 'tooling/check_feather_contract.py'
+      - 'tooling/check_repo_health.py'
       - 'tooling/ensure-android-ndk.sh'
+      - 'tooling/package-linux.sh'
+      - 'tooling/prune_flutter_assets.py'
       - 'tooling/recompress_apk_zopfli.py'
+      - 'tooling/test_*.py'
       - 'runtime/boot/**'
       - 'runtime/direct/**'
+      - 'runtime/lib/rtbuild.py'
       - 'runtime/patches/**'
       - 'runtime/tests/**'
+      - 'site/feather/**'
+      - 'docs/brand/**'
+      - 'README*.md'
+      - 'SECURITY*.md'
+      - 'CONTRIBUTING*.md'
+      - 'CREDITS.md'
+      - 'ASSETS.md'
+      - 'AGENTS.md'
+      - 'CHANGELOG.fork.md'
+      - 'LICENSE'
+      - '.github/dependabot.yml'
+      - '.github/ISSUE_TEMPLATE/*.yml'
+      - '.github/workflows/pages.yml'
       - '.github/workflows/feather-ci.yml'
   workflow_dispatch:
     inputs:
       publish_release:
-        description: 'Publish signed arm64 APK + SHA256SUMS.txt to GitHub Releases'
+        description: 'Publish multi-platform release artifacts + unified SHA256SUMS.txt to GitHub Releases'
         required: false
         default: false
         type: boolean
@@ -86,6 +124,25 @@ jobs:
       - name: Verify Feather version & Dart/Kotlin runtime contract sync
         run: python3 tooling/check_feather_contract.py
 
+      - name: Compile standalone libfeather_crypto.so for live C11/FFI tests
+        working-directory: feather/android/app/src/main/cpp
+        run: |
+          set -euo pipefail
+          gcc -std=c11 -O3 -shared -fPIC \
+            -DFEATHER_CRYPTO_STANDALONE=1 \
+            -Wall -Wextra -Werror -fvisibility=hidden \
+            feather_crypto.c -o "$RUNNER_TEMP/libfeather_crypto.so"
+          echo "FEATHER_CRYPTO_LIB=$RUNNER_TEMP/libfeather_crypto.so" >> "$GITHUB_ENV"
+          for sym in \
+            feather_aes_gcm_encrypt_ctx \
+            feather_aes_gcm_encrypt_ctx_v2 \
+            feather_x25519_shared_secret \
+            feather_hmac_sha512_ctx_compute \
+            feather_aes_ctr_hmac_etm_encrypt \
+            feather_buf_wipe_free_auto; do
+            nm -D --defined-only "$RUNNER_TEMP/libfeather_crypto.so" | grep -Eq "[[:space:]]${sym}\$"
+          done
+
       - name: Flutter pub get, analyze & unit/widget tests (feather/)
         working-directory: feather
         run: |
@@ -104,6 +161,7 @@ jobs:
           dart analyze
           core_tests=(
             test/client_test.dart
+            test/client_inventory_api_test.dart
             test/carrier_test.dart
             test/connection_abort_test.dart
             test/engine_url_test.dart
@@ -114,11 +172,15 @@ jobs:
             test/background_read_queue_test.dart
             test/background_session_read_test.dart
             test/models_test.dart
+            test/mux_generation_history_test.dart
+            test/mux_pending_order_test.dart
             test/providers_api_test.dart
             test/reasoning_fragments_test.dart
             test/final_answer_test.dart
             test/deliverables_test.dart
             test/session_deletion_api_test.dart
+            test/session_export_test.dart
+            test/session_search_test.dart
             test/session_watch_close_gap_test.dart
             test/transcript_test.dart
             test/transcript_incremental_test.dart
@@ -137,6 +199,7 @@ jobs:
             test/feather_perf_and_resume_test.dart
             test/v25_protocol_hardening_test.dart
             test/v27_warp_client_test.dart
+            test/v31_hyper_client_test.dart
           )
           dart test --reporter expanded "${core_tests[@]}"
 
@@ -146,6 +209,9 @@ jobs:
           set -euo pipefail
           dart pub get
           analyze_files=(
+            lib/src/algorithm/ssh_kex_type.dart
+            lib/src/algorithm/ssh_mac_type.dart
+            lib/src/kex/kex_x25519.dart
             lib/src/ssh_keepalive.dart
             lib/src/ssh_client.dart
             lib/src/ssh_transport.dart
@@ -183,15 +249,17 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Verify runtime patch pins & tooling Python tests
+      - name: Verify runtime patch pins, repo health & tooling Python tests
         run: |
           set -euo pipefail
           python3 -m unittest \
             tooling/test_build_apk_runtime.py \
             tooling/test_check_apk_jni.py \
+            tooling/test_check_repo_health.py \
             tooling/test_recompress_apk_zopfli.py \
             tooling/test_prune_flutter_assets.py \
             runtime/tests/test_direct_inventory.py
+          python3 tooling/check_repo_health.py
           python3 - <<'PY'
           import importlib.util, json
           from pathlib import Path
@@ -227,24 +295,37 @@ jobs:
             runtime/tests/direct/modules.test.mjs \
             runtime/tests/direct/process-environment.test.mjs
 
-      - name: Run native C crypto tests (ASan + UBSan + LSan)
+      - name: Verify DSH Feather website (site/feather)
+        run: |
+          set -euo pipefail
+          node site/feather/scripts/check-site.mjs
+          node --test site/feather/tests/site.test.mjs
+
+      - name: Run native C crypto tests — embedded & standalone (ASan + UBSan + LSan)
         working-directory: feather/android/app/src/main/cpp
         run: |
           set -euo pipefail
-          if [ -f feather_crypto.c ] && [ -f feather_crypto_test.c ]; then
-            gcc -std=c11 -O1 -g -fsanitize=address,undefined,leak -fno-omit-frame-pointer \
-              -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DZSTD_DISABLE_ASM=1 \
-              -c zstddeclib.c -o "$RUNNER_TEMP/zstddeclib.o"
-            gcc -std=c11 -O1 -g -fsanitize=address,undefined,leak -fno-omit-frame-pointer \
-              -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DZSTD_DISABLE_ASM=1 \
-              -Wall -Wextra -Werror \
-              feather_extract.c feather_crypto.c feather_crypto_test.c "$RUNNER_TEMP/zstddeclib.o" \
-              -lpthread -o "$RUNNER_TEMP/feather_crypto_test"
-            ASAN_OPTIONS=detect_leaks=1 "$RUNNER_TEMP/feather_crypto_test"
-            rm -f "$RUNNER_TEMP/zstddeclib.o" "$RUNNER_TEMP/feather_crypto_test"
-          else
-            echo "feather_crypto_test.c not present yet; skipping."
-          fi
+          test -f feather_crypto.c && test -f feather_crypto_test.c
+          gcc -std=c11 -O1 -g -fsanitize=address,undefined,leak -fno-omit-frame-pointer \
+            -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DZSTD_DISABLE_ASM=1 \
+            -c zstddeclib.c -o "$RUNNER_TEMP/zstddeclib.o"
+          gcc -std=c11 -O1 -g -fsanitize=address,undefined,leak -fno-omit-frame-pointer \
+            -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DZSTD_DISABLE_ASM=1 \
+            -DFEATHER_CRYPTO_TEST_HOOKS \
+            -Wall -Wextra -Werror \
+            feather_extract.c feather_crypto.c feather_crypto_test.c "$RUNNER_TEMP/zstddeclib.o" \
+            -lpthread -o "$RUNNER_TEMP/feather_crypto_test_embedded"
+          ASAN_OPTIONS=detect_leaks=1 "$RUNNER_TEMP/feather_crypto_test_embedded"
+
+          gcc -std=c11 -O1 -g -fsanitize=address,undefined,leak -fno-omit-frame-pointer \
+            -DFEATHER_CRYPTO_STANDALONE=1 -DFEATHER_CRYPTO_TEST_HOOKS \
+            -Wall -Wextra -Werror \
+            feather_crypto.c feather_crypto_test.c \
+            -o "$RUNNER_TEMP/feather_crypto_test_standalone"
+          ASAN_OPTIONS=detect_leaks=1 "$RUNNER_TEMP/feather_crypto_test_standalone"
+          rm -f "$RUNNER_TEMP/zstddeclib.o" \
+            "$RUNNER_TEMP/feather_crypto_test_embedded" \
+            "$RUNNER_TEMP/feather_crypto_test_standalone"
 
   kotlin-verify:
     if: github.repository != 'ccch1mneyyy/dsh-Go'
@@ -290,19 +371,19 @@ jobs:
           flutter pub get
           printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
 
-      - name: Run native C Zstd+Tar extractor tests (ASan + UBSan)
+      - name: Run native C Zstd+Tar extractor tests (ASan + UBSan + LSan)
         working-directory: feather/android/app/src/main/cpp
         run: |
           set -euo pipefail
-          gcc -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+          gcc -std=c11 -O1 -g -fsanitize=address,undefined,leak -fno-omit-frame-pointer \
             -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DZSTD_DISABLE_ASM=1 \
             -c zstddeclib.c -o "$RUNNER_TEMP/zstddeclib.o"
-          gcc -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+          gcc -std=c11 -O1 -g -fsanitize=address,undefined,leak -fno-omit-frame-pointer \
             -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DZSTD_DISABLE_ASM=1 \
             -Wall -Wextra -Werror \
             feather_extract.c feather_extract_test.c "$RUNNER_TEMP/zstddeclib.o" \
             -lpthread -o "$RUNNER_TEMP/feather_extract_test"
-          "$RUNNER_TEMP/feather_extract_test"
+          ASAN_OPTIONS=detect_leaks=1 "$RUNNER_TEMP/feather_extract_test"
           rm -f "$RUNNER_TEMP/zstddeclib.o" "$RUNNER_TEMP/feather_extract_test"
 
       - name: Run Kotlin JUnit 4 + real host-Linux JNI tests (skip Dart compile)
@@ -506,7 +587,7 @@ jobs:
           if-no-files-found: error
 
   build-linux:
-    if: github.repository == 'mjyoke1111/dsh-Go'
+    if: github.repository != 'ccch1mneyyy/dsh-Go'
     name: Build & Smoke-Test Linux x64
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -544,7 +625,7 @@ jobs:
           test -d linux || { echo "::error::feather/linux platform runner is missing" >&2; exit 1; }
           flutter config --enable-linux-desktop
           flutter pub get
-          flutter build linux --release
+          flutter build linux --release --obfuscate --split-debug-info=build/symbols/linux
           bundle="build/linux/x64/release/bundle"
           bin="$bundle/dsh_feather"
           test -x "$bin"
@@ -565,14 +646,12 @@ jobs:
           fi
           echo "LINUX_SMOKE=PASS (exit=$rc)"
 
-      - name: Package Linux release archive
+      - name: Package & audit relocatable Linux x64 archive
         run: |
           set -euo pipefail
-          pub_ver=$(sed -n 's/^version:[[:space:]]*\([^+[:space:]]*\).*/\1/p' feather/pubspec.yaml | head -n1)
-          mkdir -p dist-linux
-          archive="dsh-feather-v${pub_ver}-linux-x64.tar.gz"
-          tar -C feather/build/linux/x64/release/bundle -czf "dist-linux/$archive" .
-          (cd dist-linux && sha256sum "$archive" > SHA256SUMS.txt)
+          bash tooling/package-linux.sh \
+            --bundle feather/build/linux/x64/release/bundle \
+            --out dist-linux
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -585,7 +664,7 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    if: github.repository == 'mjyoke1111/dsh-Go'
+    if: github.repository != 'ccch1mneyyy/dsh-Go'
     name: Build macOS Release
     runs-on: macos-15
     timeout-minutes: 25
@@ -608,14 +687,31 @@ jobs:
           restore-keys: |
             feather-pub-cache-macos-${{ env.FLUTTER_VERSION }}-
 
-      - name: Build macOS release app
+      - name: Build macOS release app & verify native crypto symbols
         working-directory: feather
         run: |
           set -euo pipefail
           test -d macos || { echo "::error::feather/macos platform runner is missing" >&2; exit 1; }
           flutter config --enable-macos-desktop
           flutter pub get
-          flutter build macos --release
+          flutter build macos --release --obfuscate --split-debug-info=build/symbols/macos
+          app_dir="$(find build/macos/Build/Products/Release -maxdepth 1 -name '*.app' -print -quit)"
+          test -d "$app_dir"
+          macos_syms="$(find "$app_dir/Contents/MacOS" "$app_dir/Contents/Frameworks" -type f 2>/dev/null \
+              -exec nm -gU {} + 2>/dev/null || true)"
+          for sym in \
+            feather_aes_gcm_encrypt_ctx \
+            feather_aes_gcm_encrypt_ctx_v2 \
+            feather_x25519_shared_secret \
+            feather_hmac_sha512_ctx_compute \
+            feather_aes_ctr_hmac_etm_encrypt \
+            feather_buf_wipe_free_auto; do
+            if ! printf '%s\n' "$macos_syms" | grep -Eq "_${sym}\$"; then
+              echo "::error::Exported symbol $sym not found in macOS app ($app_dir)" >&2
+              exit 1
+            fi
+          done
+          echo "MACOS_CRYPTO_SYMBOL=PASS"
 
       - name: Package macOS release archive
         run: |
@@ -639,7 +735,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    if: github.repository == 'mjyoke1111/dsh-Go'
+    if: github.repository != 'ccch1mneyyy/dsh-Go'
     name: Build Windows x64 Release
     runs-on: windows-2022
     timeout-minutes: 25
@@ -654,6 +750,14 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Cache Dart & Flutter pub packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/AppData/Local/Pub/Cache
+          key: feather-pub-cache-windows-${{ env.FLUTTER_VERSION }}-${{ hashFiles('feather/pubspec.yaml', 'packages/dsh_client/pubspec.yaml', 'packages/dartssh2/pubspec.yaml') }}
+          restore-keys: |
+            feather-pub-cache-windows-${{ env.FLUTTER_VERSION }}-
+
       - name: Build Windows release bundle
         working-directory: feather
         shell: pwsh
@@ -662,7 +766,34 @@ jobs:
           if (-not (Test-Path windows)) { throw 'feather/windows platform runner is missing' }
           flutter config --enable-windows-desktop
           flutter pub get
-          flutter build windows --release
+          flutter build windows --release --obfuscate --split-debug-info=build/symbols/windows
+          $dll = 'build/windows/x64/runner/Release/feather_crypto.dll'
+          if (-not (Test-Path $dll)) {
+            throw 'Missing native feather_crypto.dll in Windows release bundle'
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter 'dumpbin.exe' -Recurse |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) {
+            throw 'dumpbin.exe not found in Visual Studio installation'
+          }
+          $exports = (& $dumpbin /NOLOGO /EXPORTS $dll) -join "`n"
+          $required = @(
+            'feather_aes_gcm_encrypt_ctx',
+            'feather_aes_gcm_encrypt_ctx_v2',
+            'feather_x25519_shared_secret',
+            'feather_hmac_sha512_ctx_compute',
+            'feather_aes_ctr_hmac_etm_encrypt',
+            'feather_buf_wipe_free_auto'
+          )
+          foreach ($sym in $required) {
+            if ($exports -notmatch "(?m)\b$([regex]::Escape($sym))\b") {
+              throw "Exported symbol $sym not found in $dll"
+            }
+          }
+          Write-Host 'WINDOWS_CRYPTO_SYMBOL=PASS'
 
       - name: Package Windows release archive
         shell: pwsh
@@ -686,7 +817,7 @@ jobs:
           if-no-files-found: error
 
   build-ios-unsigned:
-    if: github.repository == 'mjyoke1111/dsh-Go'
+    if: github.repository != 'ccch1mneyyy/dsh-Go'
     name: Build iOS Release (Unsigned)
     runs-on: macos-15
     timeout-minutes: 25
@@ -709,13 +840,30 @@ jobs:
           restore-keys: |
             feather-pub-cache-ios-${{ env.FLUTTER_VERSION }}-
 
-      - name: Build unsigned iOS release app
+      - name: Build unsigned iOS release app & verify native crypto symbols
         working-directory: feather
         run: |
           set -euo pipefail
           test -d ios || { echo "::error::feather/ios platform runner is missing" >&2; exit 1; }
           flutter pub get
-          flutter build ios --release --no-codesign
+          flutter build ios --release --no-codesign --obfuscate --split-debug-info=build/symbols/ios
+          app_dir="build/ios/iphoneos/Runner.app"
+          test -d "$app_dir"
+          ios_syms="$(find "$app_dir" -maxdepth 3 -type f 2>/dev/null \
+              -exec nm -gU {} + 2>/dev/null || true)"
+          for sym in \
+            feather_aes_gcm_encrypt_ctx \
+            feather_aes_gcm_encrypt_ctx_v2 \
+            feather_x25519_shared_secret \
+            feather_hmac_sha512_ctx_compute \
+            feather_aes_ctr_hmac_etm_encrypt \
+            feather_buf_wipe_free_auto; do
+            if ! printf '%s\n' "$ios_syms" | grep -Eq "_${sym}\$"; then
+              echo "::error::Exported symbol $sym not found in iOS app ($app_dir)" >&2
+              exit 1
+            fi
+          done
+          echo "IOS_CRYPTO_SYMBOL=PASS"
 
       - name: Package unsigned iOS archive
         run: |
@@ -739,11 +887,25 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [dart-verify, kotlin-verify, node-runtime-verify, build-apk]
+    needs:
+      - dart-verify
+      - kotlin-verify
+      - node-runtime-verify
+      - build-apk
+      - build-linux
+      - build-macos
+      - build-windows
+      - build-ios-unsigned
     if: >-
+      always() &&
       github.repository != 'ccch1mneyyy/dsh-Go' &&
       (startsWith(github.ref, 'refs/tags/v') ||
-       (github.event_name == 'workflow_dispatch' && inputs.publish_release == true))
+       (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)) &&
+      needs.dart-verify.result == 'success' &&
+      needs.kotlin-verify.result == 'success' &&
+      needs.node-runtime-verify.result == 'success' &&
+      needs.build-apk.result == 'success' &&
+      needs.build-linux.result == 'success'
     name: Publish SemVer GitHub Release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -754,13 +916,40 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download verified APK artifact
+      - name: Download verified Android APK artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dsh-feather-android-arm64
-          path: dist
+          path: staging/android
 
-      - name: Assert SemVer tag sync & publish GitHub Release
+      - name: Download verified Linux x64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dsh-feather-linux-x64
+          path: staging/linux
+
+      - name: Download macOS artifact (if built)
+        if: needs.build-macos.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dsh-feather-macos
+          path: staging/macos
+
+      - name: Download Windows x64 artifact (if built)
+        if: needs.build-windows.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dsh-feather-windows-x64
+          path: staging/windows
+
+      - name: Download unsigned iOS artifact (if built)
+        if: needs.build-ios-unsigned.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dsh-feather-ios-unsigned
+          path: staging/ios
+
+      - name: Assert SemVer tag sync, verify unified checksums & publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
@@ -777,9 +966,29 @@ jobs:
             exit 1
           fi
 
-          apk="dist/dsh-feather-${tag}-android-arm64.apk"
-          test -f "$apk"
+          mkdir -p dist
+          for dir in staging/*; do
+            [ -d "$dir" ] || continue
+            (cd "$dir" && sha256sum -c SHA256SUMS.txt)
+            shopt -s nullglob
+            for asset in "$dir"/dsh-feather-"${tag}"-*; do
+              cp "$asset" dist/
+            done
+            shopt -u nullglob
+          done
+
+          test -f "dist/dsh-feather-${tag}-android-arm64.apk"
+          test -f "dist/dsh-feather-${tag}-linux-x64.tar.gz"
+
+          mapfile -t release_files < <(cd dist && printf '%s\n' dsh-feather-"${tag}"-* | LC_ALL=C sort)
+          (cd dist && sha256sum "${release_files[@]}" > SHA256SUMS.txt)
           (cd dist && sha256sum -c SHA256SUMS.txt)
+
+          upload_args=()
+          for f in "${release_files[@]}"; do
+            upload_args+=("dist/$f")
+          done
+          upload_args+=("dist/SHA256SUMS.txt")
 
           pre_flag=()
           if [[ "$pub_ver" == *-* ]]; then
@@ -787,11 +996,19 @@ jobs:
           fi
 
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" "$apk" dist/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$tag" "${upload_args[@]}" --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$tag" "$apk" dist/SHA256SUMS.txt \
+            gh release create "$tag" "${upload_args[@]}" \
               --title "DSH Feather ${tag}" \
               --generate-notes \
               "${pre_flag[@]}" \
               --repo "$GITHUB_REPOSITORY"
           fi
+
+          {
+            echo "## DSH Feather ${tag} — Published Release Assets"
+            echo ""
+            echo '```text'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

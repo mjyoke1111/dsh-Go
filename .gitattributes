@@ -1,3 +1,21 @@
 # Nested patches are applied to upstream sources byte for byte; never convert their line endings.
 tooling/ios/phone-self-runner/*.patch -text
 runtime/tawcroot/*.diff -text
+
+# Enforce LF line endings on scripts, CI workflows, and SVG sources.
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.svg text eol=lf
+
+# Mark rendered brand artwork, fonts, and native shared libraries as binary.
+*.png binary
+*.webp binary
+*.jpg binary
+*.ico binary
+*.ttf binary
+*.otf binary
+*.woff2 binary
+*.so binary
+*.dll binary

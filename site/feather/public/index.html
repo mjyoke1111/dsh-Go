@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.github.com; base-uri 'self'; form-action 'self'; object-src 'none';">
+  <title>DSH Feather · Ultra-lightweight multi-platform client inspired by DeepSeek Harness</title>
+  <meta name="description" content="Ultra-lightweight multi-platform native client inspired by DeepSeek Harness. 12 MB signed Android APK, Linux/macOS/Windows/iOS support, native C11/SIMD SSH crypto, and strictly 6 Android permissions.">
+  <meta name="theme-color" content="#13151A">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="DSH Feather">
+  <meta property="og:description" content="Ultra-lightweight multi-platform client inspired by DeepSeek Harness. 12 MB APK, native C11/SIMD SSH crypto, and 6 minimal Android permissions.">
+  <meta property="og:image" content="https://mjyoke1111.github.io/dsh-Go/assets/og-card.png">
+  <meta property="og:url" content="https://mjyoke1111.github.io/dsh-Go/">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="DSH Feather">
+  <meta name="twitter:description" content="Ultra-lightweight multi-platform client inspired by DeepSeek Harness.">
+  <meta name="twitter:image" content="https://mjyoke1111.github.io/dsh-Go/assets/og-card.png">
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
+  <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png">
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content" data-i18n="skipToContent">Skip to content</a>
+
+  <header class="site-header" id="site-header">
+    <div class="container header-inner">
+      <a class="brand-lockup" href="#top" aria-label="DSH Feather home" data-i18n-aria="ariaBrandHome">
+        <img class="brand-mark" src="./assets/dsh-feather.svg" width="30" height="30" alt="">
+        <span class="brand-name">DSH Feather</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary navigation" data-i18n-aria="ariaPrimaryNav">
+        <a class="nav-link" href="#download" data-i18n="navDownload">Download</a>
+        <a class="nav-link" href="#benchmarks" data-i18n="navBenchmarks">Benchmarks</a>
+        <a class="nav-link" href="#security" data-i18n="navSecurity">Security</a>
+        <a class="nav-link" href="#architecture" data-i18n="navArchitecture">Architecture</a>
+      </nav>
+
+      <div class="header-controls">
+        <div class="segmented-control segmented-control--compact" role="group" aria-label="Language" data-i18n-aria="ariaLanguage">
+          <button type="button" class="seg-option is-active" data-lang-select="en" aria-pressed="true">EN</button>
+          <button type="button" class="seg-option" data-lang-select="zh" aria-pressed="false">中文</button>
+        </div>
+
+        <div class="segmented-control segmented-control--compact" role="group" aria-label="Color theme" data-i18n-aria="ariaTheme">
+          <button type="button" class="seg-option" data-theme-select="light" aria-pressed="false" data-i18n="themeLight">Light</button>
+          <button type="button" class="seg-option is-active" data-theme-select="dark" aria-pressed="true" data-i18n="themeDark">Dark</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <!-- Opening Architectural Hero -->
+    <section class="hero" id="top" aria-labelledby="hero-title">
+      <div class="container hero-inner">
+        <h1 class="hero-title" id="hero-title" data-i18n="heroTitle">Native speed for DeepSeek Harness</h1>
+        <p class="hero-copy" data-i18n="heroCopy">A 12 MB multi-platform client with hardware SSH acceleration, six Android permissions, and on-demand local runtime.</p>
+        <div class="hero-action">
+          <a class="primary-cta" id="hero-primary-cta" href="#download" data-i18n="heroCtaDefault">Download DSH Feather</a>
+        </div>
+
+        <figure class="hero-stage">
+          <img
+            class="hero-stage-image"
+            src="./assets/poster.png"
+            width="1920"
+            height="1080"
+            alt="DSH Feather adaptive desktop split-pane, mobile chat canvas, native C11/SIMD crypto bars, and 6-permission shield overview"
+            data-i18n-alt="altHeroStage"
+            decoding="async"
+            fetchpriority="high"
+          >
+        </figure>
+      </div>
+    </section>
+
+    <!-- Section 1: Platform Download Matrix -->
+    <section class="section" id="download" aria-labelledby="download-heading">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title" id="download-heading" data-i18n="downloadTitle">Get DSH Feather for your platform</h2>
+          <p class="section-copy" data-i18n="downloadCopy">Signed binaries ship for Android and Linux x64 alongside full native source runners for macOS, Windows, and iOS. Every package verifies with SHA-256.</p>
+        </div>
+
+        <div class="control-bar">
+          <div class="segmented-control" id="platform-tabs" role="tablist" aria-label="Target platform" data-i18n-aria="ariaTargetPlatform">
+            <button type="button" class="seg-option is-active" role="tab" id="tab-android" aria-selected="true" aria-controls="platform-panel" data-platform="android">Android</button>
+            <button type="button" class="seg-option" role="tab" id="tab-linux" aria-selected="false" aria-controls="platform-panel" data-platform="linux">Linux</button>
+            <button type="button" class="seg-option" role="tab" id="tab-macos" aria-selected="false" aria-controls="platform-panel" data-platform="macos">macOS</button>
+            <button type="button" class="seg-option" role="tab" id="tab-windows" aria-selected="false" aria-controls="platform-panel" data-platform="windows">Windows</button>
+            <button type="button" class="seg-option" role="tab" id="tab-ios" aria-selected="false" aria-controls="platform-panel" data-platform="ios">iOS</button>
+          </div>
+          <p class="release-meta" id="release-status" aria-live="polite" data-i18n="releaseFallbackStatus">Release v3.1.0</p>
+        </div>
+
+        <div class="download-surface" id="platform-panel" role="tabpanel" aria-labelledby="tab-android">
+          <div class="download-overview">
+            <h3 class="subsection-title" id="platform-name">Android</h3>
+            <p class="body-text" id="platform-summary" data-i18n="defaultAndroidSummary">Signed release APK with 6 minimal permissions, embedded ARMv8 hardware crypto, and on-demand Schema-2 local runtime.</p>
+
+            <dl class="spec-list">
+              <div class="spec-row">
+                <dt data-i18n="specArtifact">Package</dt>
+                <dd class="tabular" id="platform-artifact">dsh-feather-v3.1.0-android-arm64.apk</dd>
+              </div>
+              <div class="spec-row">
+                <dt data-i18n="specArchitecture">Target</dt>
+                <dd id="platform-arch" data-i18n="defaultAndroidArch">arm64-v8a, Android 8.0+ (API 26+)</dd>
+              </div>
+              <div class="spec-row">
+                <dt data-i18n="specSize">Size</dt>
+                <dd class="tabular" id="platform-size">12.10 MB</dd>
+              </div>
+              <div class="spec-row">
+                <dt data-i18n="specRuntime">Local engine</dt>
+                <dd id="platform-engine" data-i18n="defaultAndroidEngine">On-demand Schema-2 r17 (~163 MB fresh, ~73 MB deltas)</dd>
+              </div>
+              <div class="spec-row">
+                <dt data-i18n="specCredentials">Credentials</dt>
+                <dd id="platform-credentials" data-i18n="defaultAndroidCredentials">Android Keystore AES-256-GCM</dd>
+              </div>
+              <div class="spec-row">
+                <dt data-i18n="specCrypto">SSH crypto</dt>
+                <dd id="platform-crypto" data-i18n="defaultAndroidCrypto">libfeather_extract.so (81.2 KB, 43 ARMv8 SIMD APIs)</dd>
+              </div>
+            </dl>
+
+            <div class="download-actions">
+              <a class="primary-cta" id="platform-download-link" href="https://github.com/mjyoke1111/dsh-Go/releases/download/v3.1.0/dsh-feather-v3.1.0-android-arm64.apk" rel="noopener noreferrer" data-i18n="defaultAndroidCta">Download Android APK</a>
+              <a class="text-link" id="all-releases-link" href="https://github.com/mjyoke1111/dsh-Go/releases/latest" rel="noopener noreferrer" data-i18n="allReleasesLink">Inspect release notes and checksums on GitHub</a>
+            </div>
+          </div>
+
+          <div class="download-commands">
+            <div class="command-block">
+              <div class="command-header">
+                <span class="command-label" data-i18n="installCommandsLabel">Verify and install</span>
+                <button type="button" class="copy-trigger" id="copy-command-btn" data-i18n="copyCommand">Copy command</button>
+              </div>
+              <pre class="code-block"><code id="platform-command">sha256sum -c --ignore-missing SHA256SUMS.txt
+adb install -r dsh-feather-v3.1.0-android-arm64.apk</code></pre>
+            </div>
+
+            <div class="command-block command-block--divided">
+              <div class="command-header">
+                <span class="command-label" data-i18n="sha256Label">SHA-256 digest</span>
+                <button type="button" class="copy-trigger" id="copy-sha-btn" data-i18n="copySha">Copy SHA-256</button>
+              </div>
+              <pre class="code-block code-block--single"><code id="platform-sha256">ccb960e2c3902fba774e9612b46155d1391c5f2fe8d01ec23419379d659d86ad</code></pre>
+              <p class="helper-note" id="copy-feedback" role="status" aria-live="polite"></p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Interactive Performance Benchmark Visualizer -->
+    <section class="section section--tinted" id="benchmarks" aria-labelledby="benchmarks-heading">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title" id="benchmarks-heading" data-i18n="benchmarksTitle">Hardware-accelerated SSH and lean footprint</h2>
+          <p class="section-copy" data-i18n="benchmarksCopy">A zero-dependency C11 crypto core dispatches at runtime to ARMv8 Crypto or x86_64 AES-NI over dart:ffi, falling back automatically to fast pure Dart.</p>
+        </div>
+
+        <div class="control-bar">
+          <div class="segmented-control" id="benchmark-tabs" role="tablist" aria-label="Benchmark workload" data-i18n-aria="ariaBenchmarkWorkload">
+            <button type="button" class="seg-option is-active" role="tab" id="bench-tab-aes128gcm" aria-selected="true" aria-controls="benchmark-panel" data-bench="aes128gcm" data-i18n="benchTabAes">AES-128-GCM</button>
+            <button type="button" class="seg-option" role="tab" id="bench-tab-chacha20" aria-selected="false" aria-controls="benchmark-panel" data-bench="chacha20" data-i18n="benchTabChacha">ChaCha20-Poly1305</button>
+            <button type="button" class="seg-option" role="tab" id="bench-tab-aesctr_hmac" aria-selected="false" aria-controls="benchmark-panel" data-bench="aesctr_hmac" data-i18n="benchTabShaHmac">SHA-256 &amp; HMAC</button>
+            <button type="button" class="seg-option" role="tab" id="bench-tab-x25519" aria-selected="false" aria-controls="benchmark-panel" data-bench="x25519" data-i18n="benchTabX25519">X25519 KEX</button>
+            <button type="button" class="seg-option" role="tab" id="bench-tab-footprint" aria-selected="false" aria-controls="benchmark-panel" data-bench="footprint" data-i18n="benchTabFootprint">APK Footprint</button>
+          </div>
+        </div>
+
+        <div class="benchmark-stage" id="benchmark-panel" role="tabpanel" aria-labelledby="bench-tab-aes128gcm">
+          <h3 class="subsection-title" id="bench-headline" data-i18n="benchDefaultHeadline">Hardware-accelerated SSH tunnel crypto</h3>
+          <ul class="bench-list" id="bench-bars" aria-label="Benchmark comparison results" data-i18n-aria="ariaBenchmarkResults">
+            <li class="bench-item">
+              <div class="bench-row-head">
+                <span class="bench-label" data-i18n="benchAesC11">x86_64 C11 8-way AES-NI (4,707x)</span>
+                <span class="bench-value bench-value--lead">3,765.9 MB/s</span>
+              </div>
+              <div class="bench-track" role="progressbar" aria-label="x86_64 C11 8-way AES-NI (4,707x)" data-i18n-aria="benchAesC11" aria-valuemin="0" aria-valuemax="3765.9" aria-valuenow="3765.9">
+                <div class="bench-fill bench-fill--native bench-fill--aes-c11"></div>
+              </div>
+            </li>
+            <li class="bench-item">
+              <div class="bench-row-head">
+                <span class="bench-label" data-i18n="benchAesFfi">End-to-End Dart FFI x86_64 (3,107x)</span>
+                <span class="bench-value">2,592.4 MB/s</span>
+              </div>
+              <div class="bench-track" role="progressbar" aria-label="End-to-End Dart FFI x86_64 (3,107x)" data-i18n-aria="benchAesFfi" aria-valuemin="0" aria-valuemax="3765.9" aria-valuenow="2592.4">
+                <div class="bench-fill bench-fill--ffi bench-fill--aes-ffi"></div>
+              </div>
+            </li>
+            <li class="bench-item">
+              <div class="bench-row-head">
+                <span class="bench-label" data-i18n="benchAesArm64">ARM64 Native C11 (AES/PMULL)</span>
+                <span class="bench-value">2,435.1 MB/s</span>
+              </div>
+              <div class="bench-track" role="progressbar" aria-label="ARM64 Native C11 (AES/PMULL)" data-i18n-aria="benchAesArm64" aria-valuemin="0" aria-valuemax="3765.9" aria-valuenow="2435.1">
+                <div class="bench-fill bench-fill--ffi bench-fill--aes-arm64"></div>
+              </div>
+            </li>
+            <li class="bench-item">
+              <div class="bench-row-head">
+                <span class="bench-label" data-i18n="benchAesDart">Pure-Dart FastAesGcmCipher (41x)</span>
+                <span class="bench-value">33.2 MB/s</span>
+              </div>
+              <div class="bench-track" role="progressbar" aria-label="Pure-Dart FastAesGcmCipher (41x)" data-i18n-aria="benchAesDart" aria-valuemin="0" aria-valuemax="3765.9" aria-valuenow="33.2">
+                <div class="bench-fill bench-fill--fast bench-fill--aes-dart"></div>
+              </div>
+            </li>
+            <li class="bench-item">
+              <div class="bench-row-head">
+                <span class="bench-label" data-i18n="benchAesBase">PointyCastle Baseline (1x)</span>
+                <span class="bench-value">0.8 MB/s</span>
+              </div>
+              <div class="bench-track" role="progressbar" aria-label="PointyCastle Baseline (1x)" data-i18n-aria="benchAesBase" aria-valuemin="0" aria-valuemax="3765.9" aria-valuenow="0.8">
+                <div class="bench-fill bench-fill--baseline bench-fill--aes-base"></div>
+              </div>
+            </li>
+          </ul>
+          <p class="bench-methodology" id="bench-methodology" data-i18n="benchDefaultMethodology">Verified v3.1.0 Colab measurements: x86_64 C11 8-way AES-NI reaches 3,765.9 MB/s (4,707x), end-to-end Dart FFI reaches 2,592.4 MB/s (3,107x vs PointyCastle 0.8 MB/s baseline), ARM64 C11 reaches 2,435.1 MB/s, and pure-Dart FastAesGcmCipher delivers 33.2 MB/s (41x).</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: 6-Permission Security & Audit Explorer -->
+    <section class="section" id="security" aria-labelledby="security-heading">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title" id="security-heading" data-i18n="securityTitle">Minimal permissions and fail-closed secrets</h2>
+          <p class="section-copy" data-i18n="securityCopy">DSH Feather declares exactly six Android permissions, strips transitive plugin storage and camera claims at manifest merge time, and enforces the boundary with an aapt2 release gate.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col" data-i18n="colPermission">Android permission</th>
+                <th scope="col" data-i18n="colPurpose">Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code class="perm-code">INTERNET</code></td>
+                <td data-i18n="permInternet">Connects to remote DeepSeek Harness hosts, SSH tunnels, model APIs, and on-demand runtime archives.</td>
+              </tr>
+              <tr>
+                <td><code class="perm-code">ACCESS_NETWORK_STATE</code></td>
+                <td data-i18n="permNetwork">Observes Wi-Fi and cellular transitions to trigger fast reconnects and resumable downloads.</td>
+              </tr>
+              <tr>
+                <td><code class="perm-code">FOREGROUND_SERVICE</code></td>
+                <td data-i18n="permFgs">Keeps the local on-device engine and runtime downloads alive without background eviction.</td>
+              </tr>
+              <tr>
+                <td><code class="perm-code">FOREGROUND_SERVICE_SPECIAL_USE</code></td>
+                <td data-i18n="permFgsSpecial">Declares the Android 14+ compliant special-use local developer runtime service type.</td>
+              </tr>
+              <tr>
+                <td><code class="perm-code">POST_NOTIFICATIONS</code></td>
+                <td data-i18n="permNotify">Displays live local engine status with a one-tap stop control in the notification shade.</td>
+              </tr>
+              <tr>
+                <td><code class="perm-code">WAKE_LOCK</code></td>
+                <td data-i18n="permWakeLock">Holds a partial wake lock only during active agent turns with automatic release on idle.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="stripped-summary">
+          <h3 class="subsection-title" data-i18n="strippedTitle">Explicitly stripped high-risk permissions</h3>
+          <p class="body-text" data-i18n="strippedCopy">Accessibility services, system alert overlay windows, MediaProjection screen capture, location, camera, microphone, broad external storage access, unknown-source package installs, and usage statistics are removed via tools:node="remove" and verified on every build.</p>
+        </div>
+
+        <div class="pillars-grid">
+          <div class="pillar-item">
+            <h3 class="subsection-title" data-i18n="pillarAndroidTitle">Android Keystore</h3>
+            <p class="body-text" data-i18n="pillarAndroidCopy">Seals API keys and SSH secrets off the main thread with AES-256-GCM and fails closed without plaintext fallback.</p>
+          </div>
+          <div class="pillar-item">
+            <h3 class="subsection-title" data-i18n="pillarAppleTitle">Apple CryptoKit</h3>
+            <p class="body-text" data-i18n="pillarAppleCopy">iOS stores host credentials inside native Keychain items encrypted with Apple CryptoKit and bounded read-only lookup.</p>
+          </div>
+          <div class="pillar-item">
+            <h3 class="subsection-title" data-i18n="pillarDesktopTitle">Desktop POSIX 0600</h3>
+            <p class="body-text" data-i18n="pillarDesktopCopy">Linux, macOS, and Windows protect stored tokens in fail-closed AES-256-GCM keyfiles guarded by 0600 permissions and symlink checks.</p>
+          </div>
+          <div class="pillar-item">
+            <h3 class="subsection-title" data-i18n="pillarExtractTitle">Fused SHA-256 and O_NOFOLLOW</h3>
+            <p class="body-text" data-i18n="pillarExtractCopy">libfeather_extract.so hashes raw Zstandard streams in one pass with ARMv8 hardware SHA-256 and blocks Tar-Slip and symlink escapes.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: Architecture & Schema-2 Layer Stage -->
+    <section class="section section--tinted" id="architecture" aria-labelledby="architecture-heading">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title" id="architecture-heading" data-i18n="archTitle">Layered local runtime without APK bloat</h2>
+          <p class="section-copy" data-i18n="archCopy">One shared Flutter, Riverpod, and Dart client stack adapts to on-demand Android Schema-2 extraction or direct desktop host supervision.</p>
+        </div>
+
+        <figure class="architecture-stage">
+          <img
+            class="architecture-image"
+            src="./assets/architecture.png"
+            width="2560"
+            height="1280"
+            alt="DSH Feather system architecture connecting Flutter UI, Riverpod SWR cache, dsh_client worker isolate, dartssh2 C11/SIMD FFI, desktop host bridge, and Android Schema-2 runtime"
+            data-i18n-alt="altArchitecture"
+            loading="lazy"
+            decoding="async"
+          >
+        </figure>
+
+        <div class="control-bar control-bar--spaced">
+          <div class="segmented-control" id="arch-tabs" role="tablist" aria-label="Runtime execution mode" data-i18n-aria="ariaRuntimeMode">
+            <button type="button" class="seg-option is-active" role="tab" id="arch-tab-android" aria-selected="true" aria-controls="arch-panel" data-arch="android" data-i18n="archModeAndroid">Android Schema-2 runtime</button>
+            <button type="button" class="seg-option" role="tab" id="arch-tab-desktop" aria-selected="false" aria-controls="arch-panel" data-arch="desktop" data-i18n="archModeDesktop">Desktop host bridge</button>
+          </div>
+        </div>
+
+        <div class="arch-breakdown" id="arch-panel" role="tabpanel" aria-labelledby="arch-tab-android">
+          <div class="arch-pane" id="arch-pane-android">
+            <h3 class="subsection-title" data-i18n="archAndroidTitle">Split-layer Zstandard rootfs for smaller incremental updates</h3>
+            <p class="body-text" data-i18n="archAndroidCopy">Fresh installs fetch Ubuntu 24.04 + Node.js 24.22.1 once as the cached Base layer, while future DeepSeek Harness releases only replace the Engine layer with atomic .old rollback.</p>
+
+            <div class="layer-bar" role="img" aria-label="Base layer 89.63 MiB and Engine layer 73.26 MiB" data-i18n-aria="ariaLayerBar">
+              <div class="layer-segment layer-segment--base">
+                <span class="tabular" data-i18n="layerBaseLabel">Base layer · 89.63 MiB</span>
+              </div>
+              <div class="layer-segment layer-segment--engine">
+                <span class="tabular" data-i18n="layerEngineLabel">Engine layer · 73.26 MiB</span>
+              </div>
+            </div>
+
+            <div class="pillars-grid pillars-grid--three">
+              <div class="pillar-item">
+                <h4 class="pillar-heading" data-i18n="archStatFreshTitle">Initial on-demand runtime</h4>
+                <p class="body-text" data-i18n="archStatFreshCopy">162.89 MiB fresh install streamed directly through ZSTD_DStream with zero duplicate flash copies, freeing 89.6 MiB of peak temporary space.</p>
+              </div>
+              <div class="pillar-item">
+                <h4 class="pillar-heading" data-i18n="archStatDeltaTitle">Fast engine-only upgrades</h4>
+                <p class="body-text" data-i18n="archStatDeltaCopy">73.26 MiB engine delta skips the cached base archive completely when SHA-256 matches, cutting download size by 55.5% and extraction time by 2.14x.</p>
+              </div>
+              <div class="pillar-item">
+                <h4 class="pillar-heading" data-i18n="archStatLibTitle">Native extraction and crypto core</h4>
+                <p class="body-text" data-i18n="archStatLibCopy">81.2 KB 16 KB ELF-aligned libfeather_extract.so unifies 6-thread DirFD LRU extraction, hardware SHA-256, and 43 SIMD SSH crypto APIs.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="arch-pane is-hidden" id="arch-pane-desktop">
+            <h3 class="subsection-title" data-i18n="archDesktopTitle">Direct host supervision across Linux, macOS, and Windows</h3>
+            <p class="body-text" data-i18n="archDesktopCopy">Desktop builds skip rootfs downloads altogether. DesktopProcessRuntimeBridge launches and monitors your local dsh web binary directly while connecting over loopback with zero compression overhead.</p>
+
+            <div class="pillars-grid pillars-grid--three">
+              <div class="pillar-item">
+                <h4 class="pillar-heading" data-i18n="archDeskProcTitle">Safe process lifecycle</h4>
+                <p class="body-text" data-i18n="archDeskProcCopy">Serialized startup, hardened command quoting, clean shutdown on exit, and Windows taskkill /T /F tree cleanup.</p>
+              </div>
+              <div class="pillar-item">
+                <h4 class="pillar-heading" data-i18n="archDeskCryptoTitle">Desktop hardware crypto library</h4>
+                <p class="body-text" data-i18n="archDeskCryptoCopy">94 KB standalone libfeather_crypto.so and feather_crypto.dll accelerate remote SSH tunnels via 8-way AES-NI, PCLMULQDQ, AVX2, SHA-NI, and X25519.</p>
+              </div>
+              <div class="pillar-item">
+                <h4 class="pillar-heading" data-i18n="archDeskUiTitle">Adaptive workspace</h4>
+                <p class="body-text" data-i18n="archDeskUiCopy">Viewports at 900 px and wider expand a resizable split-pane sidebar with Ctrl/Cmd+K switching and two-tier Markdown rendering.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <div class="footer-lockup">
+          <img class="brand-mark" src="./assets/dsh-feather.svg" width="24" height="24" alt="">
+          <span class="footer-brand-name">DSH Feather</span>
+        </div>
+        <p class="footer-notice" data-i18n="footerLicense">Released under GNU AGPL-3.0. Independent derivative of ccch1mneyyy/dsh-Go with 100% original AGPL-3.0 vector artwork.</p>
+        <p class="footer-disclaimer" data-i18n="footerDisclaimer">Inspired by DeepSeek Harness. Unofficial community client, not affiliated with or endorsed by DeepSeek.</p>
+      </div>
+
+      <nav class="footer-links" aria-label="Project links" data-i18n-aria="ariaProjectLinks">
+        <a href="https://github.com/mjyoke1111/dsh-Go" rel="noopener noreferrer" data-i18n="footerGitHub">GitHub repository</a>
+        <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest" rel="noopener noreferrer" data-i18n="footerReleases">Releases</a>
+        <a href="https://github.com/mjyoke1111/dsh-Go/blob/main/feather/README.md" rel="noopener noreferrer" data-i18n="footerDocs">Documentation</a>
+        <a href="https://github.com/mjyoke1111/dsh-Go/blob/main/SECURITY.md" rel="noopener noreferrer" data-i18n="footerSecurity">Security policy</a>
+        <a href="https://github.com/mjyoke1111/dsh-Go/blob/main/CREDITS.md" rel="noopener noreferrer" data-i18n="footerCredits">Upstream credits</a>
+        <a href="https://github.com/ccch1mneyyy/dsh-Go" rel="noopener noreferrer" data-i18n="footerUpstream">Upstream ccch1mneyyy/dsh-Go</a>
+        <a href="https://github.com/deepseek-ai/deepseek-harness" rel="noopener noreferrer" data-i18n="footerHarness">DeepSeek Harness</a>
+        <a href="https://github.com/mjyoke1111/dsh-Go/blob/main/LICENSE" rel="noopener noreferrer" data-i18n="footerAgpl">GNU AGPL-3.0</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

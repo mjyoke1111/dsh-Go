@@ -1,23 +1,26 @@
 # AGENTS.md
 
-dsh-Go（本 Fork 为 **DSH Feather**，`mjyoke1111/dsh-Go`）是 DeepSeek Harness 的手机应用：当前主工程为 `feather/`（极简 Flutter 客户端 + 6 权限 Android 宿主 + 按需下载的本机 Linux/Node/DSH 运行时），同时保留继承自上游的传统完整版 `app/`（含 PRoot 与鸿蒙 ArkTS 宿主 `app/ohos/`，引擎跑在 App 进程内的 Node 里，见 [docs/architecture.md §3B](docs/architecture.md)）。改动前先读 [CONTRIBUTING.md](CONTRIBUTING.md)（贡献与验证契约）与 [docs/architecture.md](docs/architecture.md)。
+dsh-Go（本 Fork 为 **DSH Feather**，`mjyoke1111/dsh-Go`，官网 [https://mjyoke1111.github.io/dsh-Go/](https://mjyoke1111.github.io/dsh-Go/)）是 DeepSeek Harness 的跨平台原生客户端：当前主工程为 **DSH Feather v3**（`feather/`：Android / Linux / macOS / Windows / iOS 极简 Flutter 客户端 + 零依赖 C11/FFI 硬件加速 SSH 加密 `feather_crypto.{h,c}` + 6 权限 Android 宿主 + 按需 Schema-2 分层本机运行时），同时保留继承自上游的传统完整版 `app/`（含 PRoot 与鸿蒙 ArkTS 宿主 `app/ohos/`，引擎跑在 App 进程内的 Node 里，见 [docs/architecture.md §3B](docs/architecture.md)）。改动前先读 [CONTRIBUTING.md](CONTRIBUTING.md)（贡献与验证契约）与 [docs/architecture.md](docs/architecture.md)。
 
 ## 仓库布局
 
 ```
-feather/                     DSH Feather v2 主工程：极简 Flutter 客户端、6 权限 Android 工程与按需运行时插件
+feather/                     DSH Feather v3 主工程：多平台 Flutter 客户端（Android/Linux/macOS/Windows/iOS）、6 权限 Android 工程、C11 硬件加密（feather_crypto.{h,c}）与 Zstd 提取器
+packages/dsh_client/         纯 Dart 客户端：HTTP/SSE、mux、后台解码 Isolate、会话导出/检索与删除 API
+packages/dartssh2/           内置纯 Dart + C11/FFI 硬件加速 SSH-2.0 客户端与本地端口转发
+site/feather/                DSH Feather v3 原创 AGPL-3.0 官方静态站点（部署至 https://mjyoke1111.github.io/dsh-Go/）
+docs/brand/                  DSH Feather 原创 AGPL-3.0 品牌视觉套件（SVG 源文件与渲染图）
+runtime/                     打补丁的 DSH 引擎运行时（Schema-2 分层 rootfs、PRoot / Tawcroot 辅助二进制与构建脚本）
+runtime/bridge/dsh-go-bridge/  App ↔ 引擎的 HTTP 桥（/dsh-go/v1/*，含会话删除路由）
+runtime/patches/             引擎补丁及其 pins.json（补丁与版本钉死，targetSets 分 android / ohos）
+tooling/                     DSH Feather 构建/打包/审计脚本（build-feather.sh、package-linux.sh、check_feather_contract.py、check_repo_health.py、prune_flutter_assets.py、recompress_apk_zopfli.py）与传统脚本
 app/                         继承自上游的传统完整版 Flutter App（v1 参考）：原生界面、Riverpod 状态、l10n、手机操控
 app/lib/l10n/parts/          传统 v1 界面文案的中英文 ARB 输入
 app/ohos/                    鸿蒙 ArkTS 宿主工程（Android 不读）
-packages/dsh_client/         纯 Dart 客户端：HTTP/SSE、mux、会话与删除 API
-packages/dartssh2/           内置纯 Dart SSH 客户端与本地端口转发
-packages/dsh_remote/         远程传输：WebRTC / LAN / TURN / 中继
-runtime/                     打补丁的 DSH 引擎运行时（PRoot / Tawcroot 辅助二进制与 rootfs 构建）
-runtime/bridge/dsh-go-bridge/  App ↔ 引擎的 HTTP 桥（/dsh-go/v1/*，含会话删除路由）
-runtime/patches/             引擎补丁及其 pins.json（补丁与版本钉死，targetSets 分 android / ohos）
+packages/dsh_remote/         远程传输：WebRTC / LAN / TURN / 中继（传统 v1 依赖）
 runtime/ohos/                鸿蒙本机引擎：Node 宿主、虚拟进程、生命周期、运行时组成
-sdk/plugin-kit/              插件 SDK
-tooling/                     DSH Feather 构建/审计脚本（`tooling/build-feather.sh`）与传统构建脚本；tooling/ohos/ 是鸿蒙构建、ArkTS 检查与门禁
+sdk/plugin-kit/              插件 SDK（MIT）
+site/home/                   继承自上游的非 AGPL 展示页源码（禁止修改、打包或发布）
 docs/                        架构、发布、路线图、用户指南（鸿蒙版在 docs/guide/harmony/，设计在 docs/design/harmonyos/）
 ```
 
@@ -26,14 +29,27 @@ docs/                        架构、发布、路线图、用户指南（鸿蒙
 按改动面选择验证，在 PR/报告里写实际执行的命令和结果。完整说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ```bash
-# DSH Feather v2 主工程（优先）
+# DSH Feather v3 主工程（优先）
+python3 tooling/check_repo_health.py                               # 契约 + GitHub YAML + 文档外链 + 6 权限清单 + LICENSE + Pages 站点全量健康检查
+python3 -m unittest tooling/test_check_repo_health.py              # 仓库健康检查单元测试
 (cd feather && flutter pub get && flutter analyze && flutter test --reporter expanded)
 (cd feather/android && ./gradlew :app:testDebugUnitTest -x :app:compileFlutterBuildDebug -Dfeather.requireHostJni=true --no-daemon)
-bash tooling/build-feather.sh --strict --out dist/                 # 13 项 Schema-2 契约核验 + 并行单测 + 混淆剥离 APK + 严格 6 权限/体积审计
+bash tooling/build-feather.sh --strict --out dist/                 # 13 项 Schema-2 契约核验 + 并行单测 + 混淆剥离 APK + Zopfli + 严格 6 权限/体积审计
+bash tooling/package-linux.sh --out dist-linux                     # 确定性 Linux x64 桌面归档打包 + ldd/符号/sqlite3 审计
 
-# 共享 Dart 包与传统 v1 工程
+# 原生 C11 加密（嵌入 + 独立双模式）与 Zstd 提取器测试（ASan + UBSan + LSan）
+(cd feather/android/app/src/main/cpp && \
+  gcc -std=c11 -O1 -g -fsanitize=address,undefined,leak -fno-omit-frame-pointer \
+    -DFEATHER_CRYPTO_STANDALONE=1 -DFEATHER_CRYPTO_TEST_HOOKS -Wall -Wextra -Werror \
+    feather_crypto.c feather_crypto_test.c -o /tmp/feather_crypto_test_sa && \
+  ASAN_OPTIONS=detect_leaks=1 /tmp/feather_crypto_test_sa && rm -f /tmp/feather_crypto_test_sa)
+
+# 官网与共享 Dart 包
+node site/feather/scripts/check-site.mjs && node --test site/feather/tests/site.test.mjs
 (cd packages/dsh_client && dart pub get && dart analyze && dart test)
 (cd packages/dartssh2 && dart pub get && dart analyze && dart test)
+
+# 传统 v1 参考工程与运行时脚本
 (cd app && flutter pub get && flutter analyze && flutter test)     # 传统 v1 Flutter 应用
 (cd packages/dsh_remote && dart pub get && dart analyze && dart test)
 (cd sdk/plugin-kit && npm install && npm test)
@@ -45,14 +61,15 @@ tooling/ohos/check-arkts.sh --sdk <OpenHarmony SDK> --hms-stubs    # 鸿蒙严�
 bash tooling/ohos/run-gates.sh --config <inputs.json> --out <dir>  # 鸿蒙全量门禁（tooling/ohos/GATES.zh.md）
 ```
 
-DSH Feather v2 的活跃 CI 与 SemVer 发布工作流为 `.github/workflows/feather-ci.yml`（`dart-verify`、`kotlin-verify`、`build-apk` 三路并行 + `release` 门禁发布）。上游 `.github/workflows/{ci,ios-*,ohos-*,pr-gate,release-apk,runtime,tawcroot-compat,goldens,phone-delay-benchmark}.yml` 均已按 `github.repository == 'ccch1mneyyy/dsh-Go'` 门控，不在本 Fork 自动触发；`.github/workflows/fork-android-apk.yml` 仅保留手动 `workflow_dispatch` 供传统 v1 参考使用。CI 不碰真机和真实账号，绿了不等于手机上没问题。
+DSH Feather v3 的活跃 CI/CD 与 SemVer 多平台发布工作流为 [`.github/workflows/feather-ci.yml`](.github/workflows/feather-ci.yml)（并行执行带实时 `FEATHER_CRYPTO_LIB` 的 `dart-verify`、`node-runtime-verify`、`kotlin-verify`、`build-apk`、`build-linux`、`build-macos`、`build-windows`、`build-ios-unsigned` 以及统一多平台 `release` 发布）；官网静态校验与 GitHub Pages 自动部署由 [`.github/workflows/pages.yml`](.github/workflows/pages.yml) 负责；每周依赖安全更新由 [`.github/dependabot.yml`](.github/dependabot.yml) 管理。上游 `.github/workflows/{ci,ios-*,ohos-*,pr-gate,release-apk,runtime,tawcroot-compat,goldens,phone-delay-benchmark}.yml` 均已按 `github.repository == 'ccch1mneyyy/dsh-Go'` 门控，不在本 Fork 自动触发；`.github/workflows/fork-android-apk.yml` 仅保留手动 `workflow_dispatch` 供传统 v1 参考使用。CI 不碰真机和真实账号，绿了不等于手机上没问题。
 
 ## 硬规则
 
-### Fork 隔离与 PR 政策（最高优先级）
+### Fork 隔离、许可与 PR 政策（最高优先级）
 
 - **禁止向上游 `ccch1mneyyy/dsh-Go` 创建外部 PR**（上游不接受任何外部 PR）；所有 DSH Feather 开发与维护留在 `mjyoke1111/dsh-Go`。
 - **禁止替用户创建或合并 PR**，除非用户在当次对话里明确要求。
+- **禁止修改根目录 `LICENSE`（GNU AGPL-3.0 原文）或上游非 AGPL 遗留目录 `site/home/`**；DSH Feather 官网与品牌素材统一维护在 `site/feather/` 与 `docs/brand/`。
 
 ### 源码、生成物与运行时补丁
 

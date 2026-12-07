@@ -202,6 +202,18 @@ class MessageSource {
   String? get requestId => asString(raw['rpcId']);
   String? get provider => asString(raw['provider']);
   String? get model => asString(raw['model']);
+
+  /// Returns a memory-compacted copy with heavy `replayState` removed while
+  /// retaining lightweight source metadata (`rpcId`, `provider`, `model`,
+  /// `principal`, `form`, `goalId`, `round`, etc.).
+  MessageSource compactForTranscript() {
+    if (!raw.containsKey('replayState')) return this;
+    final trimmed = <String, Object?>{
+      for (final entry in raw.entries)
+        if (entry.key != 'replayState') entry.key: entry.value,
+    };
+    return MessageSource(kind, trimmed);
+  }
 }
 
 class Message {
@@ -316,6 +328,26 @@ class Message {
   }
 
   List<ToolCallPart> get toolCalls => parts.whereType<ToolCallPart>().toList(growable: false);
+
+  /// Returns a memory-compacted copy with `raw` stripped, `source.raw['replayState']`
+  /// removed, and [isFinalAnswer] memoized.
+  Message compactForTranscript() {
+    final finalAnswer = isFinalAnswer;
+    final compactedSource = source.compactForTranscript();
+    if (raw.isEmpty && identical(compactedSource, source) && _isFinalAnswer != null) {
+      return this;
+    }
+    return Message(
+      id: id,
+      role: role,
+      parts: parts,
+      source: compactedSource,
+      toolCallId: toolCallId,
+      isError: isError,
+      raw: const <String, Object?>{},
+      isFinalAnswer: finalAnswer,
+    );
+  }
 }
 
 class TokenUsage {
@@ -504,6 +536,23 @@ class TimedChunk {
   }
   DateTime? at(int? ms) => ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms);
   return (first: at(first), last: at(last));
+}
+
+/// Extracts the terminal [LlmFailure] from a compact `AssistantStreamRecord[]`
+/// by scanning raw records backwards for the last `finish` chunk without
+/// expanding delta records.
+LlmFailure? _extractStreamFailure(Object? records) {
+  final list = asListOrEmpty(records);
+  for (var i = list.length - 1; i >= 0; i--) {
+    final map = asMapOrEmpty(list[i]);
+    if (asString(map['type']) != 'chunk') continue;
+    final chunk = asMapOrEmpty(map['chunk']);
+    if (asString(chunk['type']) == 'finish') {
+      final reason = asMapOrEmpty(chunk['reason']);
+      return LlmFailure.fromJson(reason['failure']);
+    }
+  }
+  return null;
 }
 
 /// Expands the compact `AssistantStreamRecord[]` stored in
@@ -1630,6 +1679,20 @@ final class UserMessageEvent extends SessionLogEvent {
 
   /// The `requestId` passed to `session/prompt`, for optimistic-echo matching.
   String? get requestId => message.source.requestId;
+
+  /// Returns a memory-compacted copy with duplicated raw `content` and
+  /// `message.raw` stripped while retaining `source` and scalar metadata.
+  UserMessageEvent compactForTranscript() {
+    final compactedMessage = message.compactForTranscript();
+    final hasHeavyData = data.containsKey('content');
+    if (!hasHeavyData && identical(compactedMessage, message)) return this;
+    final trimmed = <String, Object?>{
+      for (final entry in data.entries)
+        if (entry.key != 'content')
+          entry.key: entry.key == 'source' ? compactedMessage.source.raw : entry.value,
+    };
+    return UserMessageEvent(seq, time, trimmed, message: compactedMessage);
+  }
 }
 
 /// The committed assistant message of one step (text, reasoning, tool calls).
@@ -1668,22 +1731,32 @@ final class AssistantMessageEvent extends SessionLogEvent {
   /// The exact timed stream (`data.stream`), expanded on demand.
   List<TimedChunk> get chunks => expandCompactStream(data['stream']);
 
-  /// Returns a memory-compacted copy with `(firstToken, lastToken)` extracted
-  /// and the redundant raw `data['stream']` chunk array stripped.
+  /// Returns a memory-compacted copy with `(firstToken, lastToken)` cached,
+  /// `message` compacted (`message.raw` and `replayState` stripped while
+  /// memoizing `isFinalAnswer`), and heavy raw `data['stream']`, `data['message']`,
+  /// and `data['error']` removed while retaining forward-compatible metadata.
   AssistantMessageEvent compactForTranscript() {
-    if (!data.containsKey('stream') || data['stream'] == null) return this;
+    final compactedMessage = message.compactForTranscript();
+    final hasHeavyData =
+        data.containsKey('stream') || data.containsKey('message') || data.containsKey('error');
+    if (!hasHeavyData && identical(compactedMessage, message) && _hasStreamBounds) {
+      return this;
+    }
     final bounds = streamBounds;
-    final trimmed = <String, Object?>{
-      for (final entry in data.entries)
-        if (entry.key != 'stream') entry.key: entry.value,
-    };
+    final trimmed = hasHeavyData
+        ? <String, Object?>{
+            for (final entry in data.entries)
+              if (entry.key != 'stream' && entry.key != 'message' && entry.key != 'error')
+                entry.key: entry.value,
+          }
+        : data;
     return AssistantMessageEvent(
       seq,
       time,
       trimmed,
       turn: turn,
       step: step,
-      message: message,
+      message: compactedMessage,
       usage: usage,
       interrupted: interrupted,
       firstToken: bounds.first,
@@ -1729,23 +1802,25 @@ final class AssistantAttemptEvent extends SessionLogEvent {
   /// The terminal failure, when the attempt's finish chunk carried one.
   LlmFailure? get failure {
     if (_hasCachedFailure) return _cachedFailure;
-    for (final timed in chunks.reversed) {
-      final chunk = timed.chunk;
-      if (chunk is FinishChunk) return chunk.failure;
-    }
-    return null;
+    return _extractStreamFailure(data['stream']);
   }
 
   /// Returns a memory-compacted copy with stream timestamps and failure cached
-  /// and the redundant raw `data['stream']` chunk array stripped.
+  /// (scanned backwards from raw `data['stream']` without expanding chunks) and
+  /// heavy raw `data['stream']`, `data['message']`, and `data['error']` stripped.
   AssistantAttemptEvent compactForTranscript() {
-    if (!data.containsKey('stream') || data['stream'] == null) return this;
+    final hasHeavyData =
+        data.containsKey('stream') || data.containsKey('message') || data.containsKey('error');
+    if (!hasHeavyData && _hasStreamBounds && _hasCachedFailure) return this;
     final bounds = streamBounds;
     final terminalFailure = failure;
-    final trimmed = <String, Object?>{
-      for (final entry in data.entries)
-        if (entry.key != 'stream') entry.key: entry.value,
-    };
+    final trimmed = hasHeavyData
+        ? <String, Object?>{
+            for (final entry in data.entries)
+              if (entry.key != 'stream' && entry.key != 'message' && entry.key != 'error')
+                entry.key: entry.value,
+          }
+        : data;
     return AssistantAttemptEvent(
       seq,
       time,
@@ -1788,6 +1863,36 @@ final class ToolCallEvent extends SessionLogEvent {
   }
 
   Map<String, Object?>? get decodedArguments => asMap(tryDecodeJson(arguments));
+
+  /// Returns a memory-compacted copy stripping redundant heavy `arguments`,
+  /// `stream`, `message`, and `error` keys while retaining `phoneRunId` and
+  /// forward-compatible metadata.
+  ToolCallEvent compactForTranscript() {
+    final hasHeavyData =
+        data.containsKey('arguments') ||
+        data.containsKey('stream') ||
+        data.containsKey('message') ||
+        data.containsKey('error');
+    if (!hasHeavyData) return this;
+    final trimmed = <String, Object?>{
+      for (final entry in data.entries)
+        if (entry.key != 'arguments' &&
+            entry.key != 'stream' &&
+            entry.key != 'message' &&
+            entry.key != 'error')
+          entry.key: entry.value,
+    };
+    return ToolCallEvent(
+      seq,
+      time,
+      trimmed,
+      turn: turn,
+      step: step,
+      callId: callId,
+      name: name,
+      arguments: arguments,
+    );
+  }
 }
 
 class ToolFailure {
@@ -1825,6 +1930,31 @@ final class ToolResultEvent extends SessionLogEvent {
 
   /// Tool-private presentation payload (`data.meta`), e.g. diffs.
   Object? get meta => data['meta'];
+
+  /// Returns a memory-compacted copy stripping redundant heavy `stream`,
+  /// `message`, and `error` keys while retaining `meta` and forward-compatible
+  /// metadata in a mutable map.
+  ToolResultEvent compactForTranscript() {
+    final compactedMessage = message.compactForTranscript();
+    final hasHeavyData =
+        data.containsKey('stream') || data.containsKey('message') || data.containsKey('error');
+    if (!hasHeavyData && identical(compactedMessage, message)) return this;
+    final trimmed = <String, Object?>{
+      for (final entry in data.entries)
+        if (entry.key != 'stream' && entry.key != 'message' && entry.key != 'error')
+          entry.key: entry.value,
+    };
+    return ToolResultEvent(
+      seq,
+      time,
+      trimmed,
+      turn: turn,
+      step: step,
+      message: compactedMessage,
+      callSeq: callSeq,
+      failure: failure,
+    );
+  }
 }
 
 final class TitleChangedEvent extends SessionLogEvent {
@@ -1958,6 +2088,37 @@ final class UnknownEvent extends SessionLogEvent {
   /// Whether a supported DSH release declares this type (as opposed to a
   /// newer/plugin type).
   bool get isKnownType => knownSessionEventTypes.contains(type);
+
+  /// Known heavy non-visual event types whose raw payload maps are safe to strip
+  /// once stored in a [ChatTranscript] while preserving [seq], [time], and [type].
+  static const Set<String> _compactableHeavyTypes = <String>{
+    'system/message',
+    'developer/message',
+    'request/header',
+    'request/context',
+    'subagent/catalog',
+    'subagent/descriptor',
+    'subagent/model-selection-policy',
+    'compaction/start',
+    'compaction/end',
+    'compaction/prune',
+    'compaction/summary',
+    'session/title-llm-request',
+    'web/deepseek-search-llm-request',
+    'hook/invoked',
+    'hook/result',
+    'image/offload',
+    'workspace/changes',
+  };
+
+  /// Returns a memory-compacted copy stripping heavy raw payload maps from
+  /// known non-visual event types while preserving [seq], [time], and [type].
+  UnknownEvent compactForTranscript() {
+    if ((data.isEmpty && rawData == null) || !_compactableHeavyTypes.contains(type)) {
+      return this;
+    }
+    return UnknownEvent(seq, time, type, const <String, Object?>{});
+  }
 }
 
 /// Union of `KNOWN_SESSION_EVENT_TYPES` in dsh-session 0.2.0-rc.2 and

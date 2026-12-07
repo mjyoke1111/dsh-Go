@@ -1005,7 +1005,7 @@ void main() {
           List<int>.generate(32, (_) => rng.nextInt(256)),
         );
         final nativeMac = NativeSshCrypto.createHmacSha256(macKey)!;
-        final pcMac = SSHMacType.hmacSha256.createMac(macKey);
+        final pcMac = HMac(SHA256Digest(), 64)..init(KeyParameter(macKey));
 
         final seq = Uint8List.fromList([0, 0, 0, 42]);
         final len4 = Uint8List.fromList([0, 0, 0x80, 0]);

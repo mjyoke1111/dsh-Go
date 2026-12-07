@@ -1,22 +1,26 @@
 <p align="center">
-  <a href="README.md">简体中文</a> · <b>English</b>
+  <a href="README.md">简体中文</a> · <b>English</b> · <a href="https://mjyoke1111.github.io/dsh-Go/">Website</a>
 </p>
 
 <p align="center">
-  <img src="feather/assets/brand/dsh_feather.svg" width="88" height="88" alt="DSH Feather">
+  <a href="https://mjyoke1111.github.io/dsh-Go/">
+    <img src="docs/brand/dsh-feather-banner.png" alt="DSH Feather — Ultra-lightweight multi-platform client inspired by DeepSeek Harness" width="100%">
+  </a>
 </p>
 
 <h1 align="center">DSH Feather</h1>
 
 <p align="center">
   <b>Inspired by DeepSeek Harness</b><br>
-  An ultra-lightweight, multi-platform native client — <b><code>12.00 MB</code> signed Android APK</b> (<code>-94.6%</code> vs upstream) + <b><code>13.64 MB</code> Linux x64 desktop bundle</b> + macOS / Windows / iOS runners,<br>
-  powered by <b>&gt;1,200× hardware-accelerated C11/FFI SSH crypto</b> (<code>984–1,091 MB/s</code> Dart FFI / <code>2,299 MB/s</code> ARM64), strictly 6 minimal Android permissions, and an on-demand <b>Schema-2 layered local runtime</b>.
+  An ultra-lightweight, multi-platform native client — <b><code>12.10 MB</code> signed Android APK</b> (<code>-94.6%</code> vs upstream) + <b><code>13.78 MB</code> Linux x64 desktop bundle</b> + macOS / Windows / iOS runners,<br>
+  powered by <b>&gt;3,100× hardware-accelerated C11/SIMD FFI SSH crypto</b> (<code>2,592–2,657 MB/s</code> Dart FFI / <code>3,766 MB/s</code> 8-way AES-NI / <code>1,144 MB/s</code> AVX2 ChaCha20 / <code>47 µs</code> X25519), strictly 6 minimal Android permissions, and an on-demand <b>Schema-2 layered local runtime</b>.
 </p>
 
 <p align="center">
+  <a href="https://mjyoke1111.github.io/dsh-Go/"><img alt="Website" src="https://img.shields.io/badge/Website-mjyoke1111.github.io%2Fdsh--Go-415FF2?style=flat-square&labelColor=1F2937"></a>
   <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/mjyoke1111/dsh-Go?style=flat-square&color=415FF2&labelColor=1F2937&label=Release"></a>
-  <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="APK 12.00 MB" src="https://img.shields.io/badge/APK-12.00%20MB%20(-94.6%25)-2563EB?style=flat-square&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/actions/workflows/feather-ci.yml"><img alt="Feather CI" src="https://img.shields.io/github/actions/workflow/status/mjyoke1111/dsh-Go/feather-ci.yml?style=flat-square&labelColor=1F2937&label=CI"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="APK 12.10 MB" src="https://img.shields.io/badge/APK-12.10%20MB%20(-94.6%25)-2563EB?style=flat-square&labelColor=1F2937"></a>
   <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="Multi-Platform" src="https://img.shields.io/badge/Platform-Android%20%7C%20Linux%20%7C%20macOS%20%7C%20Win%20%7C%20iOS-0F766E?style=flat-square&labelColor=1F2937"></a>
   <a href="feather/android/app/src/main/AndroidManifest.xml"><img alt="6 Minimal Permissions" src="https://img.shields.io/badge/Permissions-6%20Minimal-15803D?style=flat-square&labelColor=1F2937"></a>
   <a href="LICENSE"><img alt="License AGPL-3.0" src="https://img.shields.io/badge/License-AGPL--3.0-0F766E?style=flat-square&labelColor=1F2937"></a>
@@ -42,29 +46,38 @@
 
 ## Why DSH Feather v3
 
-| Dimension | Upstream Baseline (`app/`) | DSH Feather v3 (`feather/` `v3.0.0`) |
+| Dimension | Upstream Baseline (`app/`) | DSH Feather v3 (`feather/` `v3.1.0`) |
 | --- | --- | --- |
-| **Android Release APK Size** | `222.71 MB` | **`12.00 MB`** (`12,582,425 B`, **`-94.6%`**; includes `73.3 KB` ARMv8 HW crypto + SHA-256 + DirFD native lib, Zopfli compression & ART Baseline Profile) |
-| **Platform Support** | Android only | **Android (`12.00 MB` APK) + Linux x64 (`13.64 MB` native tarball) + macOS / Windows / iOS runners** (adaptive `>=900px` split-pane + `Ctrl/Cmd+K` Quick Switcher) |
+| **Android Release APK Size** | `222.71 MB` | **`12.10 MB`** (`12,684,913 B`, **`-94.6%`**; includes `81.2 KB` 43-API ARMv8 HW crypto + SHA-256 + DirFD native lib, Zopfli compression & ART Baseline Profile) |
+| **Platform Support** | Android only | **Android (`12.10 MB` APK) + Linux x64 (`13.78 MB` native tarball) + macOS / Windows / iOS runners** (adaptive `>=900px` split-pane + `Ctrl/Cmd+K` Quick Switcher) |
 | **Android Permissions** | Accessibility, overlay, camera, voice, storage, etc. | **Strictly 6 minimal permissions** (`tools:node="remove"` blocks transitive merges; Play-Protect-clean) |
-| **SSH Tunnel Crypto** | PointyCastle pure Dart (`0.8–0.9 MB/s`) | **Native C11/FFI hardware AES-NI / ARMv8 Crypto measured `1,266×–1,279×` faster** (`984.5–1,090.8 MB/s` Dart FFI; `2,299.0 MB/s` ARM64 native) + `50×` pure-Dart fallback |
+| **SSH Tunnel Crypto** | PointyCastle pure Dart (`0.8 MB/s`) | **8-way AES-NI + AVX2 ChaCha20 + SHA-NI + X25519 + Fused ETM**: Dart FFI AES-128-GCM **`2,592–2,657 MB/s` (`3,107×–3,123×`)**, C11 **`3,766 MB/s`** / ARM64 **`2,435 MB/s`**, X25519 **`47 µs`** |
 | **Local Linux / Node / DSH Runtime** | Bundled inside APK | **Android on-demand Schema-2 layered `r17`** (`~163 MB` fresh, `~73 MB` / `-55.5%` future engine deltas); **Desktop manages host `dsh web` directly** |
-| **Rendering & Memory** | Glass/blur + companion mascot + voice | **Official DeepSeek / DSH Desktop flat UI** (2-tier native Markdown fast-path, leak-free image paste/preview, virtualized diffs/sheets, WCAG AA + `320px`) |
-| **Automated Verification** | Upstream baseline | **`1,467 / 1,467` real-boundary tests passing** (`0` failures, `0` analyzer issues, incl. host-Linux JNI, loopback SSH-2.0 E2E & Xvfb Linux desktop smoke test) |
+| **Rendering & Memory** | Glass/blur + companion mascot + voice | **Official DeepSeek / DSH Desktop flat UI** (CJK & `snake_case`-capable 2-tier Markdown fast-path, chunked >80-line code blocks, smart bottom follow, leak-free image paste, WCAG AA + `320px`) |
+| **Automated Verification** | Upstream baseline | **`1,672 / 1,672` real-boundary tests passing** (`0` failures, `0` analyzer issues, incl. host-Linux JNI, ASan+UBSan+LSan, live FFI, Playwright site QA & Xvfb Linux smoke test) |
 
 ### Highlights
 
-- **&gt;1,200× Hardware-Accelerated Native C11/FFI SSH Crypto & Low-Memory `dsh_client`**
-  - Zero-dependency C11 crypto core ([`feather_crypto.c`](feather/android/app/src/main/cpp/feather_crypto.c), embedded inside Android's `libfeather_extract.so` for `~10 KB` overhead and compiled standalone as `47 KB` `libfeather_crypto.{so,dll}` on Linux/Windows) integrates into `packages/dartssh2` via `dart:ffi` `isLeaf: true` calls, a single pre-allocated native slab, and `NativeFinalizer` cleanup — dispatching at runtime to **ARMv8-A AES/PMULL/SHA2** or **x86_64 AES-NI/PCLMULQDQ/SSSE3/AVX2/SHA**, with transparent fallback to our `50×` pure-Dart `FastAesGcmCipher`.
-  - Measured throughput: end-to-end Dart FFI (x86_64 AES-NI) AES-128-GCM runs at **`984.5–1,090.8 MB/s`** (**`1,266×–1,279×` faster** than PointyCastle's `0.8–0.9 MB/s`, and **`29.1×–33.4×` faster** than pure-Dart `FastAesGcmCipher`); native ARM64 C core reaches **`2,299.0 MB/s`** AES-128-GCM, **`1,890.4 MB/s`** AES-256-GCM, **`3,410.3 MB/s`** AES-128-CTR, and **`1,377.5 MB/s`** HMAC-SHA256.
-  - `packages/dsh_client` adds a lazy persistent `DshDecoderWorker` isolate (`TransferableTypedData`), 64-element chunked copy-on-write `_DurableFold`, incremental resync append, stream compaction, loopback `Accept-Encoding: identity`, and zero-copy NDJSON decoding.
-- **Even Lighter `12.00 MB` Android APK & On-Demand Schema-2 Layered Runtime (`r17`)**
-  - Even with full hardware SSH crypto and multi-platform desktop layout built in, strict resource shrinking (`keep.xml`), pruning 7 unused Latin Modern math OTF weights & unused `ink_sparkle.frag` (synchronizing `AssetManifest.bin` + `FontManifest.json` with 0 dangling entries), `META-INF` stripping, and **Zopfli recompression** (preserving `ZIP_STORED` alignment on `resources.arsc` & `baseline.prof*`, saving `487.7 KB`) bring the signed release APK down to **`12.00 MB`** (`-632 KB` vs `v2.7.0`, **`-94.6%`** vs upstream).
-  - Android on-device execution continues to pull pinned **Schema-2 layered [`runtime-arm64-v8a-r17`](https://github.com/mjyoke1111/dsh-Go/releases/tag/runtime-arm64-v8a-r17)** on demand (`162.89 MiB` / `~163 MB` fresh; **`73.26 MiB` / `-55.5%`** future engine-only upgrades with atomic `.old` rollback), unpacked by our 16 KB-aligned `libfeather_extract.so` (`73.3 KB` compressed) with fused **ARMv8 HW SHA-256 + DirFD LRU + 6-thread POSIX `O_NOFOLLOW`** I/O.
-- **True Multi-Platform Support & Adaptive Desktop Power UI**
-  - **Adaptive Mobile & Desktop Ergonomics**: Keeps a clean single-hand drawer on phones and automatically expands into a resizable, collapsible left split-pane on `>= 900px` screens with a **`Ctrl/Cmd+K` Quick Switcher**, `Ctrl/Cmd+Enter` submit, and `Esc` cancel.
-  - **Native Desktop Runtime & Platform Secrets**: Linux, macOS, and Windows manage host `dsh web` directly via `DesktopProcessRuntimeBridge`; secrets are encrypted fail-closed via **AES-256-GCM keyfiles (POSIX `0600` + symlink checks)** on desktop and **Apple CryptoKit + Keychain** in `ios/Runner/AppDelegate.swift` on iOS.
-  - **2-Tier Native Markdown Fast-Path & Memory Hardening**: Plain/inline replies bypass the heavy Markdown parser via native `Text.rich`; flat-coalescing `_FlatSyntaxSpanRenderer` trims span allocations; `ComposerBar` fixes `Image.memory` cache leaks (`ResizeImage` + explicit eviction) and adds native IME/clipboard image paste; ships with virtualized Unified Diffs, `/outline`, `/export` (`.md`/`.json`), and `/perf` frame p95 + 1-tap redacted reports.
+- **&gt;3,100× Hardware-Accelerated Native C11/SIMD FFI SSH Crypto (43 APIs) & High-Concurrency `dsh_client`**
+  - Zero-dependency C11 crypto core ([`feather_crypto.c`](feather/android/app/src/main/cpp/feather_crypto.c), exporting **43 `FEATHER_CRYPTO_API` symbols** — embedded into Android's `81.2 KB` `libfeather_extract.so`, built standalone as `94 KB` `libfeather_crypto.{so,dll}` on Linux/Windows, and statically linked on macOS/iOS) eliminates PointyCastle bottlenecks across the full SSH-2.0 stack via `dart:ffi` `isLeaf: true` + single-slab pool + `NativeFinalizer`:
+    - **8-way pipelined AES-GCM v2** (preserving 320B v1 ABI), **8-way AVX2 ChaCha20-Poly1305**, **x86_64 SHA-NI hardware SHA-256**, **64-bit SHA-512**, **midstate-cached pre-keyed HMAC-SHA256/512**, **single-call Fused AES-CTR+HMAC-ETM**, and **constant-time RFC 7748 X25519 KEX** (rejecting low-order all-zero secrets), with `fc_secure_wipe` on all key contexts and automatic `41×` pure-Dart fallback.
+  - **Measured Colab x86_64 (AMD EPYC 7B12) + ARM64 Throughput**:
+    - **AES-128-GCM**: x86_64 C11 8-way **`3,765.9 MB/s`** (`4,707×`); end-to-end Dart FFI **`2,592.4–2,656.9 MB/s`** (**`3,107×–3,123×`** vs PointyCastle `0.8 MB/s`; **`75×–80×`** vs pure-Dart `33.2 MB/s`); ARM64 native **`2,435.1 MB/s`**.
+    - **ChaCha20-Poly1305 / SHA-NI / Fused ETM / X25519**: AVX2 ChaCha20 **`1,143.7 MB/s`** (`~91×`); SHA-NI SHA-256 **`1,513.4 MB/s`** (Dart FFI `1,368.0 MB/s`, `23×–40×`); Dart FFI HMAC-SHA512 **`387.3 MB/s`** (`71.7×`); Fused CTR+HMAC256-ETM **`735.9 MB/s`**; X25519 **`47.3 µs/op` (`21,154 ops/s`)** (Dart FFI `49–53 µs`, **`15×–17×`** vs TweetNaCl).
+  - `packages/dsh_client` and `feather/lib/state` add a dedicated WebSocket decoder isolate lane, contiguous `List` event logs, O(log N) binary-search fork lookups, real queued-byte uplink backpressure (`waitForWritable`), reconnect stranding fixes, and active-session delete race protection.
+- **Featherweight `12.10 MB` Android APK, Turbo C11 Extractor & On-Demand Schema-2 Runtime (`r17`)**
+  - Even with all 43 SIMD crypto APIs and multi-platform runners included, strict resource shrinking (`keep.xml`), unused font/shader pruning (rewriting `AssetManifest.bin` + `FontManifest.json` with 0 dangling entries), `-DHUF_FORCE_DECOMPRESS_X1=1`, `-Wl,--icf=all`, and **40-iteration Zopfli recompression** (preserving `ZIP_STORED` alignment on `resources.arsc` & `baseline.prof*`, saving `492.2 KB`) keep the signed release APK at **`12.10 MB`** (**`-94.6%`** vs upstream).
+  - `libfeather_extract.so` (`81.2 KB` compressed, 16 KB ELF aligned) eliminates symlink pipeline stalls, inlines 0-byte files, adds a 1 KiB buffer bucket, NEON/SSE2 4K zero-page detection, and `EMFILE` writer-pool flushing; Android pulls pinned **Schema-2 layered [`runtime-arm64-v8a-r17`](https://github.com/mjyoke1111/dsh-Go/releases/tag/runtime-arm64-v8a-r17)** on demand (`162.89 MiB` / `~163 MB` fresh; **`73.26 MiB` / `-55.5%`** future engine-only upgrades with atomic `.old` rollback).
+- **Adaptive Cross-Platform UI, Production Brand Suite & Bilingual Website**
+  - **Adaptive Mobile & Desktop Ergonomics**: Single-hand drawer on phones, resizable/collapsible left split-pane on `>= 900px` screens with **`Ctrl/Cmd+K` Quick Switcher**; desktop supervises host `dsh web` with fail-closed `0600` AES-256-GCM keyfiles, while iOS uses Apple CryptoKit + Keychain.
+  - **Upgraded 2-Tier Markdown & Smooth Scroll**: Tier-1 fast-path supports CJK and `snake_case` replies (256-entry LRU), chunks `> 80`-line code blocks, separates user scroll from auto-follow bottom, and lazily formats large tool arguments + virtualized Unified Diffs.
+  - **100% Original AGPL-3.0 Brand Suite & Production Website**: Full SVG + high-DPI raster brand identity ([`docs/brand/`](docs/brand/)) and a zero-external-resource bilingual GitHub Pages site at [**mjyoke1111.github.io/dsh-Go**](https://mjyoke1111.github.io/dsh-Go/) (strict CSP, interactive benchmark visualizer, 6-permission audit table, and live GitHub Release hydration).
+
+<p align="center">
+  <a href="https://mjyoke1111.github.io/dsh-Go/">
+    <img src="docs/brand/dsh-feather-poster.png" alt="DSH Feather v3.1 Product Poster" width="100%">
+  </a>
+</p>
 
 ---
 
@@ -72,52 +85,63 @@
 
 | Platform | Distribution | Local Engine | Credential Storage | Hardware SSH Crypto |
 | --- | --- | --- | --- | --- |
-| **Android (`arm64-v8a`, API 26+)** | [**Signed APK (`12.00 MB`)**](https://github.com/mjyoke1111/dsh-Go/releases/latest) | On-demand Schema-2 `r17` (no root / Termux) | Android Keystore AES-256-GCM | ✅ `libfeather_extract.so` (ARMv8 Crypto) |
-| **Linux (`x86_64` GTK3)** | [**Native Tarball (`13.64 MB`)**](https://github.com/mjyoke1111/dsh-Go/releases/latest) | Host `dsh web` + Remote SSH/HTTP | `0600` AES-256-GCM keyfile | ✅ `libfeather_crypto.so` (AES-NI / AVX2) |
-| **macOS / Windows** | Full `feather/{macos,windows}/` runners | Host `dsh web` + Remote SSH/HTTP | `0600` / user-dir AES-256-GCM | ✅ Windows `feather_crypto.dll` / macOS native or `50×` fallback |
-| **iOS** | Full `feather/ios/` runner | Remote SSH Tunnel / Direct HTTP | iOS Keychain + Apple CryptoKit | ✅ `50×` pure-Dart `FastAesGcmCipher` |
+| **Android (`arm64-v8a`, API 26+)** | [**Signed APK (`12.10 MB`)**](https://github.com/mjyoke1111/dsh-Go/releases/latest) | On-demand Schema-2 `r17` (no root / Termux) | Android Keystore AES-256-GCM | ✅ `libfeather_extract.so` (`81.2 KB`, 43 ARMv8 SIMD APIs) |
+| **Linux (`x86_64` GTK3)** | [**Native Tarball (`13.78 MB`)**](https://github.com/mjyoke1111/dsh-Go/releases/latest) | Host `dsh web` + Remote SSH/HTTP | `0600` AES-256-GCM keyfile | ✅ `libfeather_crypto.so` (`94 KB`, 43 AES-NI/AVX2/SHA-NI APIs) |
+| **macOS / Windows** | Full `feather/{macos,windows}/` runners | Host `dsh web` + Remote SSH/HTTP | `0600` / user-dir AES-256-GCM | ✅ Windows `feather_crypto.dll` / macOS static 43-API C11 + `41×` fallback |
+| **iOS** | Full `feather/ios/` runner | Remote SSH Tunnel / Direct HTTP | iOS Keychain + Apple CryptoKit | ✅ Static ARMv8 C11 FFI (43 APIs) + `41×` pure-Dart fallback |
 
 ---
 
 ## Architecture
 
+<p align="center">
+  <img src="docs/brand/dsh-feather-architecture.png" alt="DSH Feather System Architecture" width="100%">
+</p>
+
+<details>
+<summary>Expand Mermaid architecture source</summary>
+
 ```mermaid
 flowchart LR
   UI["DSH Feather Flutter UI — Adaptive Split-Pane / Ctrl+K / 2-Tier Markdown / Virtualized Diff"] --> State["Riverpod State & SWR Cache — Keystore / CryptoKit / 0600 AES-GCM"]
-  State --> Client["packages/dsh_client — Worker Isolate / Chunked CoW Fold / HTTP+WS Mux"]
+  State --> Client["packages/dsh_client — Dual-Lane Worker Isolate / Chunked CoW / HTTP+WS Mux"]
   Client -->|"Direct HTTP/WS"| Remote["Remote dsh web Host"]
-  Client -->|"Loopback Forward"| SSH["packages/dartssh2 — >1,200x Native C11/FFI Crypto / TOFU / TCP_NODELAY"]
+  Client -->|"Loopback Forward"| SSH["packages/dartssh2 — >3,100x Native C11/SIMD FFI (43 APIs) / X25519 / Fused ETM"]
   SSH --> Remote
   Client -->|"Desktop Subprocess"| DesktopEngine["Host dsh web — Linux / macOS / Windows"]
   Client -->|"Android 127.0.0.1 + Token"| Android["Android Runtime Plugin — 6 Permissions / FGS / WakeLock"]
-  Android --> Extractor["libfeather_extract.so — 73.3 KB ARMv8 Crypto + HW SHA-256 + DirFD + Zstd"]
+  Android --> Extractor["libfeather_extract.so — 81.2 KB 43-API ARMv8 Crypto + HW SHA-256 + DirFD + Zstd"]
   Extractor -->|"On-Demand Schema-2 r17 — base 89.6 MiB + engine 73.3 MiB"| Engine["Local Ubuntu 24.04 + Node 24.22.1 + DSH — Direct / Tawcroot / PRoot"]
 ```
+
+</details>
 
 ---
 
 ## Download & Install
 
 ### Android (Android 8.0 / API 26+, `arm64-v8a`)
-1. Download `dsh-feather-v3.0.0-android-arm64.apk` and `SHA256SUMS.txt` from the [**Latest GitHub Release**](https://github.com/mjyoke1111/dsh-Go/releases/latest).
+1. Download `dsh-feather-v3.1.0-android-arm64.apk` and `SHA256SUMS.txt` from the [**Latest GitHub Release**](https://github.com/mjyoke1111/dsh-Go/releases/latest) or [**Project Website**](https://mjyoke1111.github.io/dsh-Go/#download).
 2. *(Recommended)* Verify integrity before sideloading:
    ```bash
    sha256sum -c --ignore-missing SHA256SUMS.txt
    ```
+   - `dsh-feather-v3.1.0-android-arm64.apk` (`12.10 MB` / `12,684,913 B`) SHA-256: `ccb960e2c3902fba774e9612b46155d1391c5f2fe8d01ec23419379d659d86ad`
 3. Install the APK. Package ID `io.github.mjyoke1111.dsh_feather` (**DSH Feather**) is signed with a persistent release keystore for seamless in-place upgrades and side-by-side coexistence with official DSH Go.
 4. Launch and pick your mode:
    - **Remote first**: Enter a Direct HTTP launch URL or SSH tunnel host, run **Test Connection**, and save.
    - **Local engine**: Tap **Install Local Engine (~163 MB)** to fetch and SHA-256 verify Schema-2 layered `runtime-arm64-v8a-r17` (`~73 MB` future engine-only upgrades), then add your LLM API key in **Settings**.
 
 ### Linux x86_64 Desktop
-1. Download `dsh-feather-v3.0.0-linux-x64.tar.gz` and `SHA256SUMS.txt` from the [**Latest GitHub Release**](https://github.com/mjyoke1111/dsh-Go/releases/latest).
+1. Download `dsh-feather-v3.1.0-linux-x64.tar.gz` and `SHA256SUMS.txt` from the [**Latest GitHub Release**](https://github.com/mjyoke1111/dsh-Go/releases/latest).
 2. Verify, unpack, and launch (requires standard GTK3 runtime libraries):
    ```bash
    sha256sum -c --ignore-missing SHA256SUMS.txt
-   tar -xzf dsh-feather-v3.0.0-linux-x64.tar.gz
-   ./dsh-feather-v3.0.0-linux-x64/dsh_feather
+   tar -xzf dsh-feather-v3.1.0-linux-x64.tar.gz
+   ./dsh-feather-v3.1.0-linux-x64/dsh_feather
    ```
-   Ships with bundled `lib/libfeather_crypto.so` (automatic x86_64 AES-NI hardware acceleration), `io.github.mjyoke1111.dsh_feather.desktop`, and `dsh_feather.svg`. Automatically manages a host `dsh` CLI when installed, or connects to remote hosts over SSH Tunnel / Direct HTTP.
+   - `dsh-feather-v3.1.0-linux-x64.tar.gz` (`13.78 MB` / `14,446,447 B`) SHA-256: `fdd16ec2b73949743955078fbb711a40d8da87527515d85745adaf349360b599`
+   - Ships with bundled `lib/libfeather_crypto.so` (`94 KB`, automatic x86_64 8-way AES-NI / AVX2 / SHA-NI / X25519 hardware acceleration), `io.github.mjyoke1111.dsh_feather.desktop`, and `io.github.mjyoke1111.dsh_feather.svg`. Automatically manages a host `dsh` CLI when installed, or connects to remote hosts over SSH Tunnel / Direct HTTP.
 
 ---
 
@@ -173,18 +197,19 @@ Android artifacts are written to `dist/dsh-feather-v<version>-android-arm64.apk`
 
 ## Verification Matrix
 
-Every `v3.0.0` release passes **1,467 / 1,467** real-boundary automated tests (`0` failures, `0` analyzer issues), plus strict Android APK audits and a live headless Xvfb Linux desktop smoke test:
+Every `v3.1.0` release passes **1,672 / 1,672** real-boundary automated tests (`0` failures, `0` analyzer issues), plus deep Android APK audits, Playwright Chromium website QA, and a live headless Xvfb Linux desktop smoke test:
 
 | Suite | Result | Real-Boundary Coverage |
 | --- | ---: | --- |
-| **Native C Extractor (ASan + UBSan + LSan)** | **21 / 21 PASS** | ARMv8 HW/SW SHA-256 vectors, DirFD LRU 0-FD-leak, Schema-2 overlay, Tar-Slip/symlink escape, fuzz & 5k-file benchmark |
-| **Native C Crypto Core (ARM64 + x86_64 ASan/UBSan)** | **6 / 6 PASS** | 26 NIST AES-GCM HW/SW vectors, ChaCha20-Poly1305, AES-CTR, RFC 4231 HMAC-SHA256, 100 random-length HW↔SW parity & throughput benchmarks |
-| **Python Tooling, Contract, Pruning & Zopfli** | **33 / 33 PASS** | `check_feather_contract.py` (`v3.0.0` + 13 constants), `prune_flutter_assets` (`AssetManifest.bin`), `recompress_apk_zopfli`, `check_apk_jni` & `pins.json` (`android=241, ohos=278`) |
+| **Native C Extractor (ASan + UBSan + LSan)** | **24 / 24 PASS** | ARMv8 HW/SW SHA-256, DirFD LRU 0-FD-leak, `RLIMIT_NOFILE` pool flush, worker `EACCES`, PAX/symlink bounds, Tar-Slip/escape & 5k-file benchmark |
+| **Native C Crypto Core (Embedded + Standalone ASan/UBSan/LSan)** | **9 / 9 PASS (×2 modes)** | 43 symbols, 8-way AES-GCM v2 + v1 compat, 8-way AVX2 ChaCha20, SHA-NI/SHA-512, pre-keyed CTR/HMAC, fused ETM, RFC 7748 X25519 (incl. low-order rejection) & HW↔SW parity |
+| **Python Tooling, Contract, Pruning, Zopfli & Repo Health** | **48 / 48 PASS** | `check_feather_contract.py` (`v3.1.0`), `check_repo_health.py`, `prune_flutter_assets`, `recompress_apk_zopfli`, `check_apk_jni` & `pins.json` (`android=241, ohos=278`) |
 | **Node Runtime (`runtime/tests/`)** | **51 / 51 PASS** | `boot-cache.mjs`, `direct-dns-addrconfig.mjs`, `direct/dns.mjs`, `direct/modules.mjs` & `direct/process-environment.mjs` |
-| **`packages/dartssh2` (Live Native FFI)** | **764 / 764 PASS** | **Live `libfeather_crypto.so` FFI `984.5–1,090.8 MB/s` (`1,266×–1,279×` vs PointyCastle)**, pure-Dart parity, invalid-key/short-packet guards, bounded `ChunkBuffer`, `SSHKeepAlive` (25 upstream skipped) |
-| **`packages/dsh_client` (29 suites)** | **308 / 308 PASS** | Persistent `DshDecoderWorker` isolate, 64-chunk CoW fold, incremental resync, stream compaction, HTTPS Host, multipart, WebSocket & SemVer activation |
-| **Flutter (`feather/`) Strict Analyze + E2E + UI** | **178 / 178 PASS** | Desktop bridge/secret store/adaptive `>=900px` split-pane/`Ctrl+K`, 2-tier Markdown fast-path, loopback SSH-2.0 & HTTP/WS E2E, crash boundaries, `320×568 @ 1.3×` & WCAG AA |
-| **Android Kotlin JUnit + Real Host-Linux JNI** | **106 / 106 PASS** | Real JVM ↔ JNI ↔ `libfeather_extract.so` (`-Dfeather.requireHostJni=true`), launch fallback & races, Schema-2 layer-by-layer/delta rollback & real `/bin/sh` supervision |
+| **GitHub Pages Production Website (`site/feather/`)** | **7 / 7 PASS (+9 static checks)** | Strict CSP, nested 404 `<base href="/dsh-Go/">`, 100% EN/ZH parity, trusted GitHub URL/filename/tag validation, brand raster dimensions & Chromium responsive QA |
+| **`packages/dartssh2` (Live Native FFI)** | **780 / 780 PASS** | **Live `libfeather_crypto.so` FFI `2,592–2,657 MB/s` (`3,107×–3,123×` vs PointyCastle)**, X25519 KEX, fused ETM, real channel uplink backpressure (`waitForWritable`) & bounds hardening |
+| **`packages/dsh_client` (30 suites)** | **432 / 432 PASS** | Dual-lane `DshDecoderWorker` isolate, contiguous event log, binary-search fork lookup, full denylist compaction, zero-expand error extraction, HTTPS/multipart/WS & SemVer |
+| **Flutter (`feather/`) Strict Analyze + E2E + UI** | **205 / 205 PASS** | Desktop bridge/secret store/adaptive `>=900px` split-pane/`Ctrl+K`, CJK/`snake_case` Markdown fast-path, smart auto-follow scroll, concurrency/delete races, SSH-2.0 E2E, `320×568 @ 1.3×` & WCAG AA |
+| **Android Kotlin JUnit + Real Host-Linux JNI** | **116 / 116 PASS** | Real JVM ↔ JNI ↔ `libfeather_extract.so` (`-Dfeather.requireHostJni=true`), throttled state saves, `diagnosticsCacheGen` TOCTOU protection, Schema-2 delta/rollback & `/bin/sh` supervision |
 
 ---
 
@@ -192,15 +217,17 @@ Every `v3.0.0` release passes **1,467 / 1,467** real-boundary automated tests (`
 
 | Path | Contents |
 | --- | --- |
-| [`feather/`](feather/) | **DSH Feather v3 primary app**: multi-platform Flutter client (Android/Linux/macOS/Windows/iOS), 6-permission Android project, C11 hardware crypto & native extractor |
-| [`packages/dsh_client/`](packages/dsh_client/) | Pure-Dart client, persistent worker isolate & high-speed transcript reducer for DeepSeek Harness `dsh web` |
-| [`packages/dartssh2/`](packages/dartssh2/) | Pure-Dart + C11/FFI hardware-accelerated SSH-2.0 client and local port forwarding |
+| [`feather/`](feather/) | **DSH Feather v3 primary app**: multi-platform Flutter client (Android/Linux/macOS/Windows/iOS), 6-permission Android project, 43-API C11/SIMD crypto & native extractor |
+| [`packages/dsh_client/`](packages/dsh_client/) | Pure-Dart client, dual-lane persistent worker isolate & high-speed transcript reducer for DeepSeek Harness `dsh web` |
+| [`packages/dartssh2/`](packages/dartssh2/) | Pure-Dart + C11/SIMD FFI hardware-accelerated SSH-2.0 client, X25519 KEX, fused ETM & backpressured local port forwarding |
+| [`site/feather/`](site/feather/) | **DSH Feather production website** (deployed to GitHub Pages; zero-CDN static site, strict CSP, EN/ZH parity & automated tests) |
+| [`docs/brand/`](docs/brand/) | 100% original AGPL-3.0 brand visual suite (logo, wordmark, banner, poster & architecture diagram SVG + high-DPI PNGs) |
 | [`runtime/`](runtime/) | Android Linux runtime builder (Schema-2 layered `r17`), PRoot/Tawcroot helpers & engine patches |
-| [`tooling/`](tooling/) | Toolchain setup, `build-feather.sh`, contract checker, asset pruner, Zopfli recompressor & strict artifact audits |
+| [`tooling/`](tooling/) | Toolchain setup, `build-feather.sh`, `package-linux.sh`, `generate_brand_assets.py`, `check_repo_health.py`, asset pruner, Zopfli recompressor & strict artifact audits |
 | [`app/`](app/) | Legacy upstream-derived full Flutter app (retained as v1 reference) |
 | [`packages/dsh_remote/`](packages/dsh_remote/) | Dart client for DSHarness Remote (legacy v1 reference) |
 | [`sdk/plugin-kit/`](sdk/plugin-kit/) · [`examples/plugins/`](examples/plugins/) | Native plugin authoring kit & examples (MIT) |
-| [`docs/`](docs/) | Architecture notes and reference documentation |
+| [`docs/`](docs/) | Architecture notes, brand visuals, and reference documentation |
 
 ---
 

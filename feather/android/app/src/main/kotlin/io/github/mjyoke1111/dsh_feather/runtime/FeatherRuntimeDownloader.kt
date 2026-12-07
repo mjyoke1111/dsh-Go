@@ -69,6 +69,9 @@ class FeatherRuntimeDownloader(
     private val maxSegmentWorkers: Int = DEFAULT_MAX_SEGMENT_WORKERS,
     private val maxRetries: Int = DEFAULT_MAX_RETRIES,
     private val retryBaseDelayMs: Long = DEFAULT_RETRY_BASE_DELAY_MS,
+    private val statePersistIntervalMs: Long = DEFAULT_STATE_PERSIST_INTERVAL_MS,
+    private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val onSegmentStatePersisted: ((BooleanArray) -> Unit)? = null,
 ) {
     private class HttpStatusException(val statusCode: Int, message: String) : IOException(message)
 
@@ -1049,6 +1052,9 @@ class FeatherRuntimeDownloader(
         val stateLock = ReentrantLock()
         val stateChanged = stateLock.newCondition()
         val statePersistLock = Any()
+        var lastStatePersistMs = monotonicClockMs()
+        var stateDirty = false
+        var lastPersistedCount = completed.count { it }
         val aborted = AtomicBoolean(false)
         val workersDone = AtomicBoolean(false)
         val firstError = AtomicReference<Throwable?>(null)
@@ -1056,6 +1062,33 @@ class FeatherRuntimeDownloader(
         val currentUrl = AtomicReference(probe.resolvedUrl)
         val resolveLock = Any()
         val doneLatch = CountDownLatch(1)
+
+        fun persistSegmentStateLocked(force: Boolean) {
+            val snapshot = stateLock.withLock { completed.copyOf() }
+            val completedNow = snapshot.count { it }
+            val isLastChunk = completedNow >= numChunks
+            if (!force && completedNow <= lastPersistedCount) {
+                stateDirty = false
+                return
+            }
+            val nowMs = monotonicClockMs()
+            if (!force && !isLastChunk && (nowMs - lastStatePersistMs) < statePersistIntervalMs) {
+                return
+            }
+            if (!stateDirty && !force && completedNow <= lastPersistedCount) return
+            persistSegmentState(
+                stateFile = stateFile,
+                totalBytes = totalBytes,
+                segmentSize = chunkSize,
+                etag = probe.etag,
+                expectedSha256 = expectedSha,
+                completed = snapshot,
+            )
+            onSegmentStatePersisted?.invoke(snapshot)
+            lastStatePersistMs = nowMs
+            lastPersistedCount = completedNow
+            stateDirty = false
+        }
 
         var alreadyDone = 0L
         val pendingQueue = ConcurrentLinkedQueue<Int>()
@@ -1091,14 +1124,21 @@ class FeatherRuntimeDownloader(
                 if (!allocated || raf.length() != totalBytes) {
                     raf.setLength(totalBytes)
                 }
-                persistSegmentState(
-                    stateFile = stateFile,
-                    totalBytes = totalBytes,
-                    segmentSize = chunkSize,
-                    etag = probe.etag,
-                    expectedSha256 = expectedSha,
-                    completed = completed,
-                )
+                synchronized(statePersistLock) {
+                    val snapshot = stateLock.withLock { completed.copyOf() }
+                    persistSegmentState(
+                        stateFile = stateFile,
+                        totalBytes = totalBytes,
+                        segmentSize = chunkSize,
+                        etag = probe.etag,
+                        expectedSha256 = expectedSha,
+                        completed = snapshot,
+                    )
+                    onSegmentStatePersisted?.invoke(snapshot)
+                    lastStatePersistMs = monotonicClockMs()
+                    lastPersistedCount = snapshot.count { it }
+                    stateDirty = false
+                }
             }
             val channel = raf.channel
 
@@ -1128,6 +1168,7 @@ class FeatherRuntimeDownloader(
                 Thread({
                     try {
                         val hashBuf = ByteArray(IO_BUFFER_SIZE)
+                        val hashByteBuf = ByteBuffer.wrap(hashBuf)
                         var nextChunk = 0
                         while (nextChunk < numChunks && !aborted.get() && !isCancelled()) {
                             val ready = stateLock.withLock {
@@ -1145,10 +1186,11 @@ class FeatherRuntimeDownloader(
                             var pos = chunkStart
                             while (pos <= chunkEnd && !aborted.get() && !isCancelled()) {
                                 val toRead = minOf(hashBuf.size.toLong(), chunkEnd - pos + 1L).toInt()
-                                val bb = ByteBuffer.wrap(hashBuf, 0, toRead)
+                                hashByteBuf.clear()
+                                hashByteBuf.limit(toRead)
                                 var readTotal = 0
                                 while (readTotal < toRead) {
-                                    val r = channel.read(bb, pos + readTotal)
+                                    val r = channel.read(hashByteBuf, pos + readTotal)
                                     if (r < 0) throw IOException("Unexpected EOF hashing chunk $nextChunk")
                                     readTotal += r
                                 }
@@ -1190,6 +1232,7 @@ class FeatherRuntimeDownloader(
                 repeat(workerCount) {
                     futures += activePool.submit {
                         val buf = ByteArray(SEGMENT_IO_BUFFER_SIZE)
+                        val writeBuf = ByteBuffer.wrap(buf)
                         while (!aborted.get() && !isCancelled()) {
                             val chunkIdx = pendingQueue.poll() ?: break
                             try {
@@ -1202,6 +1245,7 @@ class FeatherRuntimeDownloader(
                                     totalBytes = totalBytes,
                                     channel = channel,
                                     buf = buf,
+                                    writeBuf = writeBuf,
                                     totalDownloaded = totalDownloaded,
                                     lastReported = lastReported,
                                     onProgress = onProgress,
@@ -1214,15 +1258,8 @@ class FeatherRuntimeDownloader(
                                     stateChanged.signalAll()
                                 }
                                 synchronized(statePersistLock) {
-                                    val snapshot = stateLock.withLock { completed.copyOf() }
-                                    persistSegmentState(
-                                        stateFile = stateFile,
-                                        totalBytes = totalBytes,
-                                        segmentSize = chunkSize,
-                                        etag = probe.etag,
-                                        expectedSha256 = expectedSha,
-                                        completed = snapshot,
-                                    )
+                                    stateDirty = true
+                                    persistSegmentStateLocked(force = false)
                                 }
                             } catch (t: Throwable) {
                                 firstError.compareAndSet(null, t)
@@ -1244,10 +1281,10 @@ class FeatherRuntimeDownloader(
                 aborted.set(true)
                 cancelConnections(activeConnections)
             }
+            var interrupted = false
             val activePool = pool
             if (activePool != null) {
                 if (aborted.get()) activePool.shutdownNow() else activePool.shutdown()
-                var interrupted = false
                 try {
                     if (!activePool.awaitTermination(1, TimeUnit.MINUTES)) {
                         activePool.shutdownNow()
@@ -1261,6 +1298,12 @@ class FeatherRuntimeDownloader(
             }
             workersDone.set(true)
             stateLock.withLock { stateChanged.signalAll() }
+            synchronized(statePersistLock) {
+                val completedNow = stateLock.withLock { completed.count { it } }
+                if (stateDirty || interrupted || completedNow > lastPersistedCount) {
+                    runCatching { persistSegmentStateLocked(force = true) }
+                }
+            }
             val activeHasher = hasherThread
             if (activeHasher != null) {
                 try {
@@ -1317,6 +1360,7 @@ class FeatherRuntimeDownloader(
         totalBytes: Long,
         channel: FileChannel,
         buf: ByteArray,
+        writeBuf: ByteBuffer,
         totalDownloaded: AtomicLong,
         lastReported: AtomicLong,
         onProgress: (Long, Long) -> Unit,
@@ -1399,9 +1443,10 @@ class FeatherRuntimeDownloader(
                         val n = input.read(buf, 0, maxRead)
                         if (n < 0) break
                         if (n == 0) continue
-                        val bb = ByteBuffer.wrap(buf, 0, n)
-                        while (bb.hasRemaining()) {
-                            val written = channel.write(bb, writePos)
+                        writeBuf.clear()
+                        writeBuf.limit(n)
+                        while (writeBuf.hasRemaining()) {
+                            val written = channel.write(writeBuf, writePos)
                             if (written <= 0) throw IOException("Short channel write at offset $writePos")
                             writePos += written
                         }
@@ -2353,6 +2398,21 @@ class FeatherRuntimeDownloader(
         const val DEFAULT_SEGMENT_SIZE_BYTES = 4L * 1024L * 1024L
         const val DEFAULT_MAX_SEGMENT_WORKERS = 4
         private const val MAX_ALLOWED_SEGMENT_WORKERS = 6
+        internal const val DEFAULT_STATE_PERSIST_INTERVAL_MS = 1_500L
+        internal const val DEFAULT_HTTP_MAX_CONNECTIONS = 8
+
+        init {
+            ensureHttpKeepAlivePoolCapacity()
+        }
+
+        internal fun ensureHttpKeepAlivePoolCapacity(minConnections: Int = DEFAULT_HTTP_MAX_CONNECTIONS) {
+            runCatching {
+                val current = System.getProperty("http.maxConnections")?.trim()?.toIntOrNull()
+                if (current == null || current <= 5) {
+                    System.setProperty("http.maxConnections", minConnections.coerceAtLeast(6).toString())
+                }
+            }
+        }
 
         private const val IO_BUFFER_SIZE = 1 shl 18
         private const val SEGMENT_IO_BUFFER_SIZE = 1 shl 18

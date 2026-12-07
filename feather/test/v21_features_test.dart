@@ -103,7 +103,7 @@ void main() {
     });
 
     test('parseLatestFeatherRelease prefers clean SemVer v2+ stable releases and respects prereleases', () {
-      expect(kFeatherAppVersion, '3.0.0');
+      expect(kFeatherAppVersion, '3.1.0');
       expect(kFeatherReleasesWebUrl, contains('mjyoke1111/dsh-Go'));
 
       final releases = <Object?>[

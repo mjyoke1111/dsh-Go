@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 160" width="640" height="160" role="img" aria-label="DSH Feather wordmark">
+  <defs>
+    <style>
+      .wm-primary { fill: #0F172A; }
+      .wm-accent { fill: #415FF2; }
+      .wm-sub { fill: #475569; }
+      @media (prefers-color-scheme: dark) {
+        .wm-primary { fill: #F1F5F9; }
+        .wm-accent { fill: #6B85FF; }
+        .wm-sub { fill: #94A3B8; }
+      }
+    </style>
+    <linearGradient id="wm-bg" gradientUnits="userSpaceOnUse" x1="20" y1="20" x2="132" y2="140">
+      <stop offset="0%" stop-color="#5877FF"/>
+      <stop offset="50%" stop-color="#415FF2"/>
+      <stop offset="100%" stop-color="#243DC9"/>
+    </linearGradient>
+    <linearGradient id="wm-rim" gradientUnits="userSpaceOnUse" x1="24" y1="24" x2="136" y2="136">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#0B133A" stop-opacity="0.34"/>
+    </linearGradient>
+    <linearGradient id="wm-plume" gradientUnits="userSpaceOnUse" x1="40" y1="120" x2="112" y2="40">
+      <stop offset="0%" stop-color="#D4E3FF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <linearGradient id="wm-belly" gradientUnits="userSpaceOnUse" x1="50" y1="118" x2="110" y2="88">
+      <stop offset="0%" stop-color="#BDD3FF"/>
+      <stop offset="100%" stop-color="#EAF2FF"/>
+    </linearGradient>
+    <clipPath id="wm-clip">
+      <rect x="24" y="24" width="112" height="112" rx="27" ry="27"/>
+    </clipPath>
+  </defs>
+
+  <!-- Sculpted DSH Feather Emblem -->
+  <g clip-path="url(#wm-clip)">
+    <rect x="24" y="24" width="112" height="112" fill="url(#wm-bg)"/>
+    <g transform="translate(24, 24) scale(1.555556) translate(-18, -18)">
+      <path d="M76.4,25C79.8,31.4 79.4,40.4 76.2,48C72.6,48.8 67.2,50.8 64.4,53C68.6,53 73,53.9 75,55.2C73,67.2 64.8,77.8 52.4,79.6C43.4,80.9 34.4,79.6 27.6,80.4C26.2,80.5 25.6,79.4 26.4,78.1C28,75.6 29,73.2 28.8,70.6C27.4,62.4 29.8,52.8 36.4,44.8C40.2,44.6 45.4,43.8 48.4,43C44.6,41.2 41.4,39.8 40.2,38.8C48.8,29.8 62.2,24.4 76.4,25Z" fill="url(#wm-plume)"/>
+      <path d="M72.8,56.6C70.8,66.2 63.4,75.8 52.2,77.7C44.6,78.9 37.6,78 32.6,76.6C37.4,71 44.4,65 53.2,60C60.4,55.8 67.4,54.8 72.8,56.6Z" fill="url(#wm-belly)"/>
+      <path d="M74.2,27.8 Q52.4,45.8 31.6,75.4" fill="none" stroke="#2B46D9" stroke-opacity="0.3" stroke-width="2" stroke-linecap="round"/>
+      <circle cx="77.2" cy="72" r="4.4" fill="#EDF4FF"/>
+    </g>
+  </g>
+  <rect x="24.75" y="24.75" width="110.5" height="110.5" rx="26.25" ry="26.25" fill="none" stroke="url(#wm-rim)" stroke-width="1.5"/>
+
+  <!-- Geometric Typography Lockup -->
+  <text x="164" y="88" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="56" font-weight="700" letter-spacing="-1.6">
+    <tspan class="wm-primary">DSH </tspan><tspan class="wm-accent">Feather</tspan>
+  </text>
+  <text x="166" y="124" class="wm-sub" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18.5" font-weight="500" letter-spacing="0.1">
+    Inspired by DeepSeek Harness
+  </text>
+</svg>

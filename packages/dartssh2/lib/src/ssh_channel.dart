@@ -109,7 +109,77 @@ class SSHChannelController {
   /// A [StreamController] that accepts data from local end of the channel.
   final _localStream = StreamController<SSHChannelData>();
 
+  late final _localSink = _CountingChannelSink(this, _localStream.sink);
+
   late final _locaStreamConsumer = SSHChannelDataConsumer(_localStream.stream);
+
+  /// Queued local uplink payload bytes awaiting remote window credit.
+  var _bufferedUploadBytes = 0;
+
+  /// Pending callers awaiting uplink queue drain below their threshold.
+  final _writableWaiters = <_WritableWaiter>[];
+
+  /// Current queued uplink payload bytes not yet sent into the transport.
+  int get bufferedUploadBytes => _bufferedUploadBytes;
+
+  bool get _isUploadClosed => _done.isCompleted || _hasSentEOF || _hasSentClose;
+
+  void _onLocalDataQueued(int byteLength) {
+    if (byteLength <= 0 || _isUploadClosed) return;
+    _bufferedUploadBytes += byteLength;
+  }
+
+  void _onLocalDataSent(int byteLength) {
+    if (byteLength > 0) {
+      _bufferedUploadBytes = max(0, _bufferedUploadBytes - byteLength);
+    }
+    _notifyWritableWaiters();
+  }
+
+  void _notifyWritableWaiters({bool forceAll = false}) {
+    if (_writableWaiters.isEmpty) return;
+    if (forceAll || _isUploadClosed) {
+      final waiters = List<_WritableWaiter>.of(_writableWaiters);
+      _writableWaiters.clear();
+      for (final waiter in waiters) {
+        if (!waiter.completer.isCompleted) {
+          waiter.completer.complete();
+        }
+      }
+      return;
+    }
+    var i = 0;
+    while (i < _writableWaiters.length) {
+      final waiter = _writableWaiters[i];
+      if (_bufferedUploadBytes <= waiter.maxBufferedBytes) {
+        _writableWaiters.removeAt(i);
+        if (!waiter.completer.isCompleted) {
+          waiter.completer.complete();
+        }
+      } else {
+        i++;
+      }
+    }
+  }
+
+  /// Completes immediately if queued uplink payload bytes are already at or
+  /// below [maxBufferedBytes] or the channel is closed; otherwise waits until
+  /// `_uploadLoop` drains below [maxBufferedBytes] or the channel closes.
+  Future<void> waitForWritable({int maxBufferedBytes = 256 * 1024}) {
+    if (maxBufferedBytes < 0) {
+      throw ArgumentError.value(
+        maxBufferedBytes,
+        'maxBufferedBytes',
+        'must be >= 0',
+      );
+    }
+    if (_isUploadClosed || _bufferedUploadBytes <= maxBufferedBytes) {
+      return Future<void>.value();
+    }
+    final waiter = _WritableWaiter(maxBufferedBytes);
+    _writableWaiters.add(waiter);
+    return waiter.completer.future;
+  }
 
   /// Handler of channel requests from the remote side.
   late var _requestHandler = _defaultRequestHandler;
@@ -276,6 +346,8 @@ class SSHChannelController {
 
     _locaStreamConsumer.cancel();
     _sendEOFIfNeeded();
+    _bufferedUploadBytes = 0;
+    _notifyWritableWaiters(forceAll: true);
 
     if (_remoteStream.isClosed) {
       _sendCloseIfNeeded();
@@ -314,9 +386,11 @@ class SSHChannelController {
 
   void _finish(Object error, [StackTrace? stackTrace]) {
     _requestReplyQueue.closeWithError(error, stackTrace);
+    _bufferedUploadBytes = 0;
     if (!_done.isCompleted) {
       _done.complete();
     }
+    _notifyWritableWaiters(forceAll: true);
   }
 
   void _handleWindowAdjustMessage(int bytesToAdd) {
@@ -436,6 +510,7 @@ class SSHChannelController {
     if (_done.isCompleted) return;
     if (_hasSentEOF) return;
     _hasSentEOF = true;
+    _notifyWritableWaiters(forceAll: true);
 
     try {
       sendMessage(SSH_Message_Channel_EOF(recipientChannel: remoteId));
@@ -547,6 +622,7 @@ class SSHChannelController {
       sendMessage(message);
 
       _remoteWindow -= data.bytes.length;
+      _onLocalDataSent(data.bytes.length);
     }
   });
 
@@ -572,7 +648,16 @@ class SSHChannel {
 
   /// A [StreamSink] that sends data to the remote side. Chucks must be
   /// equal to or less than [maximumPacketSize].
-  StreamSink<SSHChannelData> get sink => _controller._localStream.sink;
+  StreamSink<SSHChannelData> get sink => _controller._localSink;
+
+  /// Number of local uplink payload bytes currently queued awaiting remote
+  /// SSH window credit.
+  int get bufferedUploadBytes => _controller.bufferedUploadBytes;
+
+  /// Waits until queued uplink payload bytes drop to or below
+  /// [maxBufferedBytes], or returns immediately once closed.
+  Future<void> waitForWritable({int maxBufferedBytes = 256 * 1024}) =>
+      _controller.waitForWritable(maxBufferedBytes: maxBufferedBytes);
 
   Future<void> get done => _controller._done.future;
 
@@ -727,4 +812,45 @@ class OnceSimultaneously {
       _isRunning = false;
     }
   }
+}
+
+class _WritableWaiter {
+  _WritableWaiter(this.maxBufferedBytes);
+
+  final int maxBufferedBytes;
+  final Completer<void> completer = Completer<void>();
+}
+
+class _CountingChannelSink implements StreamSink<SSHChannelData> {
+  _CountingChannelSink(this._controller, this._inner);
+
+  final SSHChannelController _controller;
+  final StreamSink<SSHChannelData> _inner;
+
+  @override
+  void add(SSHChannelData event) {
+    _inner.add(event);
+    _controller._onLocalDataQueued(event.bytes.length);
+  }
+
+  @override
+  void addError(Object error, [StackTrace? stackTrace]) {
+    _inner.addError(error, stackTrace);
+  }
+
+  @override
+  Future<dynamic> addStream(Stream<SSHChannelData> stream) {
+    return _inner.addStream(
+      stream.map((event) {
+        _controller._onLocalDataQueued(event.bytes.length);
+        return event;
+      }),
+    );
+  }
+
+  @override
+  Future<dynamic> close() => _inner.close();
+
+  @override
+  Future<dynamic> get done => _inner.done;
 }

@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="DSH Feather emblem">
+  <defs>
+    <linearGradient id="cobalt-bg" gradientUnits="userSpaceOnUse" x1="56" y1="32" x2="456" y2="480">
+      <stop offset="0%" stop-color="#5877FF"/>
+      <stop offset="48%" stop-color="#415FF2"/>
+      <stop offset="100%" stop-color="#243DC9"/>
+    </linearGradient>
+    <radialGradient id="top-sheen" gradientUnits="userSpaceOnUse" cx="170" cy="112" r="290">
+      <stop offset="0%" stop-color="#9CB4FF" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#4D6BFE" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#1A2EA8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim-bevel" gradientUnits="userSpaceOnUse" x1="88" y1="40" x2="424" y2="472">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="45%" stop-color="#C8DAFF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0B133A" stop-opacity="0.38"/>
+    </linearGradient>
+    <linearGradient id="plume-body" gradientUnits="userSpaceOnUse" x1="120" y1="418" x2="404" y2="108">
+      <stop offset="0%" stop-color="#CFE0FF"/>
+      <stop offset="45%" stop-color="#EDF4FF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <linearGradient id="plume-fin" gradientUnits="userSpaceOnUse" x1="146" y1="358" x2="394" y2="116">
+      <stop offset="0%" stop-color="#EAF2FF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <linearGradient id="plume-belly" gradientUnits="userSpaceOnUse" x1="158" y1="406" x2="386" y2="286">
+      <stop offset="0%" stop-color="#B7CEFF"/>
+      <stop offset="100%" stop-color="#E7F0FF"/>
+    </linearGradient>
+    <linearGradient id="quill-spine" gradientUnits="userSpaceOnUse" x1="392" y1="114" x2="122" y2="400">
+      <stop offset="0%" stop-color="#2B46D9" stop-opacity="0.16"/>
+      <stop offset="50%" stop-color="#2B46D9" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#1E34AE" stop-opacity="0.22"/>
+    </linearGradient>
+    <radialGradient id="spark-orb" gradientUnits="userSpaceOnUse" cx="395" cy="364" r="38">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="68%" stop-color="#E2ECFF"/>
+      <stop offset="100%" stop-color="#B9D0FF"/>
+    </radialGradient>
+    <radialGradient id="spark-halo" gradientUnits="userSpaceOnUse" cx="401" cy="372" r="52">
+      <stop offset="0%" stop-color="#A8C4FF" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#4D6BFE" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="tile-shadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="12"/>
+    </filter>
+    <filter id="plume-shadow" x="-14%" y="-14%" width="128%" height="132%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#14237A" flood-opacity="0.28"/>
+    </filter>
+    <clipPath id="squircle-clip">
+      <rect x="32" y="32" width="448" height="448" rx="108" ry="108"/>
+    </clipPath>
+  </defs>
+
+  <!-- Clean soft shadow matching squircle curvature with zero stepped edge clipping -->
+  <rect x="38" y="46" width="436" height="436" rx="104" ry="104" fill="#0B1330" opacity="0.28" filter="url(#tile-shadow)"/>
+
+  <g>
+    <g clip-path="url(#squircle-clip)">
+      <rect x="32" y="32" width="448" height="448" fill="url(#cobalt-bg)"/>
+      <rect x="32" y="32" width="448" height="448" fill="url(#top-sheen)"/>
+
+      <!-- Subtle aerodynamic contour arc inside the cobalt surface -->
+      <path d="M52,386 C162,250 286,158 468,96" fill="none" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="2.5"/>
+      <path d="M84,444 C202,324 316,246 476,192" fill="none" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="2"/>
+
+      <!-- Normalized 72x72 brand feather mapped cleanly into the 448x448 tile -->
+      <g transform="translate(32, 32) scale(6.222222) translate(-18, -18)" filter="url(#plume-shadow)">
+        <path d="M76.4,25C79.8,31.4 79.4,40.4 76.2,48C72.6,48.8 67.2,50.8 64.4,53C68.6,53 73,53.9 75,55.2C73,67.2 64.8,77.8 52.4,79.6C43.4,80.9 34.4,79.6 27.6,80.4C26.2,80.5 25.6,79.4 26.4,78.1C28,75.6 29,73.2 28.8,70.6C27.4,62.4 29.8,52.8 36.4,44.8C40.2,44.6 45.4,43.8 48.4,43C44.6,41.2 41.4,39.8 40.2,38.8C48.8,29.8 62.2,24.4 76.4,25Z" fill="url(#plume-body)"/>
+        <path d="M74.8,26.8C77.2,32.2 77,39.2 74.6,46.2C67,48.6 57.6,52.6 47.8,58.6C40,63.4 34.4,68.4 30.8,72.4C29.8,64.4 31.8,55 37.8,46.8C41.8,46.4 47,45.2 51.2,43.4C47.2,41 44,39.6 42.8,38.8C50.6,31.4 62.6,26.4 74.8,26.8Z" fill="url(#plume-fin)"/>
+        <path d="M72.8,56.6C70.8,66.2 63.4,75.8 52.2,77.7C44.6,78.9 37.6,78 32.6,76.6C37.4,71 44.4,65 53.2,60C60.4,55.8 67.4,54.8 72.8,56.6Z" fill="url(#plume-belly)"/>
+        <path d="M74.2,27.8 Q52.4,45.8 31.6,75.4" fill="none" stroke="url(#quill-spine)" stroke-width="1.85" stroke-linecap="round"/>
+      </g>
+
+      <!-- Luminous cobalt-white droplet orb -->
+      <circle cx="400.5" cy="368" r="50" fill="url(#spark-halo)"/>
+      <circle cx="400.5" cy="368" r="27.4" fill="url(#spark-orb)"/>
+    </g>
+
+    <!-- Precision 1.5px inner rim bevel -->
+    <rect x="33.5" y="33.5" width="445" height="445" rx="106.5" ry="106.5" fill="none" stroke="url(#rim-bevel)" stroke-width="3"/>
+  </g>
+</svg>

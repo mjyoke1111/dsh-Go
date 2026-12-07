@@ -1,13 +1,13 @@
 # Legacy v1 (`app/`) side-by-side Android arm64-v8a dev APK workflow (`DSH Feather Dev`,
 # package `io.github.mjyoke1111.dsh_feather.dev`) on GitHub-hosted `ubuntu-24.04` runners.
 #
-# NOTE: `.github/workflows/feather-ci.yml` is now the active CI and APK release
-# workflow for DSH Feather v2 (`feather/`). This legacy workflow is restricted
+# NOTE: `.github/workflows/feather-ci.yml` is now the active CI and multi-platform
+# release workflow for DSH Feather v3 (`feather/`). This legacy workflow is restricted
 # to manual `workflow_dispatch` only.
 name: Fork Android Dev APK (Legacy v1)
 
 on:
-  # Active DSH Feather v2 APK releases are built by `.github/workflows/feather-ci.yml`.
+  # Active DSH Feather v3 releases are built by `.github/workflows/feather-ci.yml`.
   # Keep this legacy v1 (`app/`) workflow strictly manual-only.
   workflow_dispatch:
     inputs:

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:dsh_client/dsh_client.dart';
@@ -7,7 +8,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../runtime/runtime_controller.dart';
 import 'chat_state.dart'
-    show loadCachedPreviewSnippets, removeCachedPreviewSnippet, removeCachedPreviewSnippets;
+    show
+        loadCachedPreviewSnippets,
+        markPreviewSessionsDeleted,
+        removeCachedPreviewSnippet,
+        removeCachedPreviewSnippets;
 import 'connection_state.dart';
 import 'hosts_state.dart';
 import 'shared_prefs_provider.dart';
@@ -160,7 +165,11 @@ Future<void> _writeSessionsCache(
   }
 }
 
-String? _readLastActiveSessionId(SharedPreferences? prefs, String hostId) {
+String? _readLastActiveSessionId(
+  SharedPreferences? prefs,
+  String hostId, {
+  ({List<SessionSummary> sessions, String? lastActiveSessionId})? cached,
+}) {
   if (prefs == null || hostId.isEmpty) return null;
   final key = _lastActiveSessionKey(hostId);
   if (prefs.containsKey(key)) {
@@ -168,7 +177,7 @@ String? _readLastActiveSessionId(SharedPreferences? prefs, String hostId) {
     return (raw != null && raw.isNotEmpty) ? raw : null;
   }
   // Backwards-compatible fallback to legacy field stored inside the sessions blob.
-  return _readSessionsCache(prefs, hostId).lastActiveSessionId;
+  return (cached ?? _readSessionsCache(prefs, hostId)).lastActiveSessionId;
 }
 
 Future<void> _writeLastActiveSessionId(
@@ -464,6 +473,7 @@ final activeSessionIdProvider = NotifierProvider<ActiveSessionIdController, Stri
 /// and live `$events` + `watchWorkspaces()` updates.
 class SessionsController extends Notifier<SessionsState> {
   int _generation = 0;
+  int _refreshSeq = 0;
   String _boundHostId = HostProfile.localId;
   String? _snippetsHydratedHostId;
   DshClient? _boundClient;
@@ -486,7 +496,9 @@ class SessionsController extends Notifier<SessionsState> {
     _prefs = _tryReadSharedPrefs(ref);
     final cached = _readSessionsCache(_prefs, _boundHostId);
     _lastCachedSessions = cached.sessions;
-    _lastActiveSessionId = ref.read(activeSessionIdProvider) ?? _readLastActiveSessionId(_prefs, _boundHostId);
+    _lastActiveSessionId =
+        ref.read(activeSessionIdProvider) ??
+        _readLastActiveSessionId(_prefs, _boundHostId, cached: cached);
 
     ref.listen<({String hostId, DshClient? client, bool isUnauthorized})>(
       connectionProvider.select(
@@ -498,12 +510,13 @@ class SessionsController extends Notifier<SessionsState> {
       ),
       (previous, next) {
         final hostChanged = previous != null && previous.hostId != next.hostId;
+        ({List<SessionSummary> sessions, String? lastActiveSessionId})? nextCache;
         if (hostChanged) {
           unawaited(_flushCacheSave());
           _boundHostId = next.hostId;
-          final nextCache = _readSessionsCache(_prefs, next.hostId);
+          nextCache = _readSessionsCache(_prefs, next.hostId);
           _lastCachedSessions = nextCache.sessions;
-          _lastActiveSessionId = _readLastActiveSessionId(_prefs, next.hostId);
+          _lastActiveSessionId = _readLastActiveSessionId(_prefs, next.hostId, cached: nextCache);
           ref.read(activeSessionIdProvider.notifier).syncToHost(next.hostId);
         }
 
@@ -516,6 +529,7 @@ class SessionsController extends Notifier<SessionsState> {
           resetSearch: hostChanged,
           clearForUnauthorized: next.isUnauthorized,
           hostChanged: hostChanged,
+          cachedSessions: nextCache?.sessions,
         );
       },
     );
@@ -565,8 +579,10 @@ class SessionsController extends Notifier<SessionsState> {
     bool resetSearch = false,
     bool clearForUnauthorized = false,
     bool hostChanged = false,
+    List<SessionSummary>? cachedSessions,
   }) {
     final gen = ++_generation;
+    _refreshSeq++;
     _unbindClient();
     _boundHostId = hostId;
     _boundClient = client;
@@ -576,7 +592,7 @@ class SessionsController extends Notifier<SessionsState> {
     final nextFilter = resetSearch ? SessionFilter.all : state.filter;
     final prefs = _tryReadSharedPrefs(ref);
     final hydratedSessions = hostChanged
-        ? _readSessionsCache(prefs, hostId).sessions
+        ? (cachedSessions ?? _readSessionsCache(prefs, hostId).sessions)
         : (clearForUnauthorized ? const <SessionSummary>[] : state.sessions);
     final hydratedSnippets = hostChanged
         ? loadCachedPreviewSnippets(prefs, hostId)
@@ -659,11 +675,6 @@ class SessionsController extends Notifier<SessionsState> {
       ..addAll(nextArchived);
 
     if (_archivedIds.isNotEmpty) {
-      final activeId = ref.read(activeSessionIdProvider);
-      if (activeId != null && _archivedIds.contains(activeId)) {
-        ref.read(activeSessionIdProvider.notifier).select(null, hostId: _boundHostId);
-      }
-
       final removedIds = <String>[];
       final filtered = <SessionSummary>[];
       for (final session in state.sessions) {
@@ -673,6 +684,15 @@ class SessionsController extends Notifier<SessionsState> {
           filtered.add(session);
         }
       }
+
+      final toClean = <String>{
+        ...removedIds,
+        for (final id in _archivedIds)
+          if (!previousArchived.contains(id)) id,
+      };
+      // Record tombstones BEFORE clearing activeSessionIdProvider so ChatController
+      // never stashes or re-persists an archived active session.
+      markPreviewSessionsDeleted(_boundHostId, _archivedIds);
 
       final hasArchivedSnippet = state.previewSnippets.keys.any(_archivedIds.contains);
       final nextSnippets = hasArchivedSnippet
@@ -704,13 +724,13 @@ class SessionsController extends Notifier<SessionsState> {
         }
       }
 
-      final toClean = <String>{
-        ...removedIds,
-        for (final id in _archivedIds)
-          if (!previousArchived.contains(id)) id,
-      };
       if (toClean.isNotEmpty) {
         unawaited(removeCachedPreviewSnippets(_prefs, _boundHostId, toClean));
+      }
+
+      final activeId = ref.read(activeSessionIdProvider);
+      if (activeId != null && _archivedIds.contains(activeId)) {
+        ref.read(activeSessionIdProvider.notifier).select(null, hostId: _boundHostId);
       }
     }
 
@@ -727,9 +747,16 @@ class SessionsController extends Notifier<SessionsState> {
       case SessionRemovedEvent(:final sessionId):
         _removeLocalSession(sessionId);
       case SessionStatusEvent(:final sessionId, :final running):
-        _updateSession(sessionId, (existing) => existing.copyWith(running: running));
+        _updateSession(
+          sessionId,
+          (existing) => existing.running == running ? existing : existing.copyWith(running: running),
+        );
       case SessionActivityEvent(:final sessionId, :final updatedAt):
-        _updateSession(sessionId, (existing) => existing.copyWith(updatedAt: updatedAt), resort: true);
+        _updateSession(
+          sessionId,
+          (existing) => existing.updatedAt == updatedAt ? existing : existing.copyWith(updatedAt: updatedAt),
+          resort: true,
+        );
       case HostReadyEvent():
         unawaited(refresh());
       default:
@@ -742,31 +769,46 @@ class SessionsController extends Notifier<SessionsState> {
     final client = _boundClient ?? (conn.muxState == DshConnectionState.unauthorized ? null : conn.client);
     if (client == null) return;
     final gen = _generation;
+    final refreshSeq = ++_refreshSeq;
 
     state = state.copyWith(loading: true, clearError: true);
     try {
       final raw = await client.listSessions();
-      if (!ref.mounted || gen != _generation) return;
+      if (!ref.mounted || gen != _generation || refreshSeq != _refreshSeq) return;
 
       final visible = [
         for (final session in raw)
           if (!session.isSubagent && !_archivedIds.contains(session.sessionId)) session,
       ]..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
 
-      final Map<String, String> mergedSnippets;
+      final visibleIds = <String>{for (final session in visible) session.sessionId};
+      final Map<String, String> candidateSnippets;
       if (_snippetsHydratedHostId == _boundHostId) {
-        mergedSnippets = state.previewSnippets;
+        candidateSnippets = state.previewSnippets;
       } else {
         final diskSnippets = loadCachedPreviewSnippets(_prefs, _boundHostId);
         _snippetsHydratedHostId = _boundHostId;
-        mergedSnippets = diskSnippets.isEmpty && state.previewSnippets.isEmpty
+        candidateSnippets = diskSnippets.isEmpty && state.previewSnippets.isEmpty
             ? const <String, String>{}
-            : Map<String, String>.unmodifiable(<String, String>{
+            : <String, String>{
                 ...diskSnippets,
                 ...state.previewSnippets,
-              });
+              };
       }
-      final visibleIds = <String>{for (final session in visible) session.sessionId};
+      final hasStaleSnippets = candidateSnippets.keys.any((id) => !visibleIds.contains(id));
+      final Map<String, String> mergedSnippets;
+      if (hasStaleSnippets) {
+        mergedSnippets = Map<String, String>.unmodifiable(<String, String>{
+          for (final entry in candidateSnippets.entries)
+            if (visibleIds.contains(entry.key)) entry.key: entry.value,
+        });
+      } else if (identical(candidateSnippets, state.previewSnippets)) {
+        mergedSnippets = state.previewSnippets;
+      } else {
+        mergedSnippets = candidateSnippets.isEmpty
+            ? const <String, String>{}
+            : Map<String, String>.unmodifiable(candidateSnippets);
+      }
       final hasStalePins = state.pinnedIds.any((id) => !visibleIds.contains(id));
       final nextPinned = hasStalePins
           ? Set<String>.unmodifiable(<String>{
@@ -786,7 +828,7 @@ class SessionsController extends Notifier<SessionsState> {
         unawaited(_persistPinnedIds(_boundHostId, nextPinned));
       }
     } on Object catch (error) {
-      if (!ref.mounted || gen != _generation) return;
+      if (!ref.mounted || gen != _generation || refreshSeq != _refreshSeq) return;
       state = state.copyWith(
         loading: false,
         error: error is DshException ? error.message : error.toString(),
@@ -865,7 +907,7 @@ class SessionsController extends Notifier<SessionsState> {
   /// Updates the in-memory searchable preview snippet for [sessionId].
   void updatePreviewSnippet(String sessionId, String snippet) {
     final cleaned = snippet.trim();
-    if (sessionId.isEmpty || cleaned.isEmpty) return;
+    if (sessionId.isEmpty || cleaned.isEmpty || _archivedIds.contains(sessionId)) return;
     if (state.previewSnippets[sessionId] == cleaned) return;
     final next = Map<String, String>.of(state.previewSnippets)..[sessionId] = cleaned;
     state = state.copyWith(previewSnippets: Map<String, String>.unmodifiable(next));
@@ -993,9 +1035,11 @@ class SessionsController extends Notifier<SessionsState> {
   void updateLocalTitle(String id, String title) {
     _updateSession(
       id,
-      (existing) => existing.copyWith(
-        projections: existing.projections.withValue('title', title, existing.projections.asOfSeq + 1),
-      ),
+      (existing) => existing.title == title
+          ? existing
+          : existing.copyWith(
+              projections: existing.projections.withValue('title', title, existing.projections.asOfSeq + 1),
+            ),
     );
   }
 
@@ -1030,17 +1074,30 @@ class SessionsController extends Notifier<SessionsState> {
     SessionSummary Function(SessionSummary existing) transform, {
     bool resort = false,
   }) {
-    final index = state.sessions.indexWhere((s) => s.sessionId == sessionId);
+    final current = state.sessions;
+    final index = current.indexWhere((s) => s.sessionId == sessionId);
     if (index < 0) return;
-    final list = [...state.sessions];
-    final updated = transform(list[index]);
-    if (resort) {
+    final existing = current[index];
+    final updated = transform(existing);
+    if (identical(updated, existing)) return;
+
+    final staysInPlace =
+        !resort ||
+        ((index == 0 || !updated.updatedAt.isAfter(current[index - 1].updatedAt)) &&
+            (index == current.length - 1 || !updated.updatedAt.isBefore(current[index + 1].updatedAt)));
+
+    final List<SessionSummary> list;
+    if (staysInPlace) {
+      // Fast path when active/updated session stays in place (e.g. index 0):
+      // update in place without removeAt(0) + insert(0) shifts.
+      list = List<SessionSummary>.of(current, growable: false);
+      list[index] = updated;
+    } else {
+      list = List<SessionSummary>.of(current);
       list.removeAt(index);
       _insertDescending(list, updated);
-    } else {
-      list[index] = updated;
     }
-    state = state.copyWith(sessions: List<SessionSummary>.unmodifiable(list));
+    state = state.copyWith(sessions: UnmodifiableListView<SessionSummary>(list));
     _scheduleCacheSave();
   }
 
@@ -1065,6 +1122,9 @@ class SessionsController extends Notifier<SessionsState> {
   }
 
   void _removeLocalSession(String sessionId) {
+    // Record tombstone BEFORE updating state or clearing activeSessionIdProvider
+    // so ChatController._onSessionChanged skips stashing/re-persisting the deleted session.
+    markPreviewSessionsDeleted(_boundHostId, <String>{sessionId});
     final next = [
       for (final session in state.sessions)
         if (session.sessionId != sessionId) session,

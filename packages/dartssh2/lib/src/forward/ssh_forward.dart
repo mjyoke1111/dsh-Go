@@ -49,26 +49,59 @@ class SSHForwardChannel implements SSHSocket {
 
   /// Creates an [SSHForwardChannel] wrapping an underlying [_channel].
   SSHForwardChannel(this._channel) {
-    unawaited(
-      _sinkController.stream
-          .handleError((Object _) {
-            _channel.destroy();
-          })
-          .map((data) => data is Uint8List ? data : Uint8List.fromList(data))
-          .map((data) => SSHChannelData(data))
-          .pipe(_channel.sink)
-          .catchError((Object _) {}),
+    _sink = _ForwardCountingSink(this, _sinkController.sink);
+    _sinkSubscription = _sinkController.stream.listen(
+      (data) {
+        final bytes = data is Uint8List ? data : Uint8List.fromList(data);
+        try {
+          _channel.sink.add(SSHChannelData(bytes));
+        } catch (_) {
+          // Channel sink may already be closed during teardown.
+        }
+        _onSinkBytesDelivered(bytes.length);
+      },
+      onError: (Object _) {
+        _pendingSinkBytes = 0;
+        _sinkClosed = true;
+        _channel.destroy();
+      },
+      onDone: () {
+        _pendingSinkBytes = 0;
+        _sinkClosed = true;
+        unawaited(_channel.sink.close().catchError((Object _) {}));
+      },
+      cancelOnError: true,
     );
     unawaited(
       _channel.done
-          .whenComplete(_closeSinkController)
+          .whenComplete(() => _closeSinkController(cancelSubscription: true))
           .catchError((Object _) {}),
     );
   }
 
   final _sinkController = StreamController<List<int>>();
+  late final StreamSink<List<int>> _sink;
+  late final StreamSubscription<List<int>> _sinkSubscription;
+  var _pendingSinkBytes = 0;
+  var _sinkClosed = false;
 
-  void _closeSinkController() {
+  void _onSinkBytesAdded(int length) {
+    if (length <= 0 || _sinkClosed) return;
+    _pendingSinkBytes += length;
+  }
+
+  void _onSinkBytesDelivered(int length) {
+    if (length <= 0) return;
+    _pendingSinkBytes =
+        _pendingSinkBytes >= length ? _pendingSinkBytes - length : 0;
+  }
+
+  void _closeSinkController({bool cancelSubscription = false}) {
+    _sinkClosed = true;
+    if (cancelSubscription) {
+      _pendingSinkBytes = 0;
+      unawaited(_sinkSubscription.cancel().catchError((Object _) {}));
+    }
     if (!_sinkController.isClosed) {
       unawaited(_sinkController.close().catchError((Object _) {}));
     }
@@ -80,7 +113,24 @@ class SSHForwardChannel implements SSHSocket {
 
   /// Write to this sink to send data to the remote host.
   @override
-  StreamSink<List<int>> get sink => _sinkController.sink;
+  StreamSink<List<int>> get sink => _sink;
+
+  /// Waits until queued outbound bytes for this forwarded channel drop to or
+  /// below [maxBufferedBytes], or returns immediately once closed.
+  Future<void> waitForWritable({int maxBufferedBytes = 256 * 1024}) async {
+    if (maxBufferedBytes < 0) {
+      throw ArgumentError.value(
+        maxBufferedBytes,
+        'maxBufferedBytes',
+        'must be >= 0',
+      );
+    }
+    await Future<void>.microtask(() {});
+    while (_pendingSinkBytes > 0 && !_sinkClosed) {
+      await Future<void>.microtask(() {});
+    }
+    await _channel.waitForWritable(maxBufferedBytes: maxBufferedBytes);
+  }
 
   /// Close our end of the channel. Returns a future that waits for the
   /// other side to close.
@@ -97,16 +147,53 @@ class SSHForwardChannel implements SSHSocket {
   /// Destroys the socket in both directions.
   @override
   void destroy() {
-    _closeSinkController();
+    _closeSinkController(cancelSubscription: true);
     _channel.destroy();
   }
 
   /// Force flush any buffered outgoing data.
   @override
   Future<void> flush() async {
-    await Future.microtask(() {});
+    await Future<void>.microtask(() {});
+    while (_pendingSinkBytes > 0 && !_sinkClosed) {
+      await Future<void>.microtask(() {});
+    }
     await _channel.flush();
   }
+}
+
+class _ForwardCountingSink implements StreamSink<List<int>> {
+  _ForwardCountingSink(this._owner, this._inner);
+
+  final SSHForwardChannel _owner;
+  final StreamSink<List<int>> _inner;
+
+  @override
+  void add(List<int> event) {
+    _inner.add(event);
+    _owner._onSinkBytesAdded(event.length);
+  }
+
+  @override
+  void addError(Object error, [StackTrace? stackTrace]) {
+    _inner.addError(error, stackTrace);
+  }
+
+  @override
+  Future<dynamic> addStream(Stream<List<int>> stream) {
+    return _inner.addStream(
+      stream.map((event) {
+        _owner._onSinkBytesAdded(event.length);
+        return event;
+      }),
+    );
+  }
+
+  @override
+  Future<dynamic> close() => _inner.close();
+
+  @override
+  Future<dynamic> get done => _inner.done;
 }
 
 /// An [SSHForwardChannel] specifically representing an incoming X11 forwarded channel.

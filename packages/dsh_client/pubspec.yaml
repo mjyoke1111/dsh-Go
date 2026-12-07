@@ -3,7 +3,7 @@ description: >-
   Pure-Dart client for the DeepSeek Harness (DSH) `dsh web` API: launch-token
   login, typed unary RPC over POST /api/<endpoint>, the /api/remote.mux
   WebSocket with its $events stream, and high-level session helpers.
-  Verified against DSH 0.2.0-rc.2 and 0.2.1-rc.2.
+  Verified against DSH 0.2.0-rc.2, 0.2.1-rc.2, and 0.2.2-rc.1.
 version: 0.1.0
 publish_to: none
 

@@ -4,6 +4,7 @@ import 'package:dartssh2/src/ssh_errors.dart';
 import 'package:dartssh2/src/ssh_kex.dart';
 import 'package:dartssh2/src/utils/bigint.dart';
 import 'package:dartssh2/src/utils/list.dart';
+import 'package:dartssh2/src/utils/native_crypto.dart';
 import 'package:pinenacl/tweetnacl.dart';
 
 class SSHKexX25519 implements SSHKexECDH {
@@ -16,7 +17,8 @@ class SSHKexX25519 implements SSHKexECDH {
 
   factory SSHKexX25519() {
     final privateKey = randomBytes(32);
-    final publicKey = _ScalarMult.scalseMultBase(privateKey);
+    final publicKey = NativeSshCrypto.x25519PublicKey(privateKey) ??
+        _ScalarMult.scalseMultBase(privateKey);
     return SSHKexX25519._(
       privateKey: privateKey,
       publicKey: publicKey,
@@ -39,7 +41,23 @@ class SSHKexX25519 implements SSHKexECDH {
       );
     }
 
-    final secret = _ScalarMult.scalseMult(privateKey, remotePublicKey);
+    Uint8List? nativeSecret;
+    if (NativeSshCrypto.hasX25519) {
+      try {
+        nativeSecret = NativeSshCrypto.x25519SharedSecret(
+          privateKey,
+          remotePublicKey,
+        );
+      } on NativeX25519LowOrderError {
+        throw SSHHandshakeError(
+          'Invalid X25519 exchange: shared secret is all-zero '
+          '(peer public key may be a small-order point)',
+        );
+      }
+    }
+
+    final secret =
+        nativeSecret ?? _ScalarMult.scalseMult(privateKey, remotePublicKey);
 
     // https://tools.ietf.org/html/rfc8731#section-3 MUSTs: if the computed
     // shared secret is all-zero, abort. Curve25519 has a handful of small

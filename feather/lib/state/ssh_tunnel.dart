@@ -12,7 +12,12 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// Binds `127.0.0.1:0` and forwards each accepted local connection to
 /// `127.0.0.1:<remotePort>` on the remote SSH host.
 class FeatherSshTunnel {
-  FeatherSshTunnel._(this._client, this._server, this._remotePort) {
+  FeatherSshTunnel._(
+    this._client,
+    this._server,
+    this._remotePort, [
+    this._remoteEofGraceTimeout = _defaultRemoteEofGraceTimeout,
+  ]) {
     _serverSub = _server.listen(
       _handleIncomingConnection,
       onError: (Object _) {},
@@ -25,19 +30,38 @@ class FeatherSshTunnel {
     );
   }
 
+  /// Wraps an already-authenticated [SSHClient] and bound [ServerSocket] for
+  /// deterministic bridge, backpressure, and half-close unit tests.
+  factory FeatherSshTunnel.fromClientForTest({
+    required SSHClient client,
+    required ServerSocket server,
+    required int remotePort,
+    Duration remoteEofGraceTimeout = _defaultRemoteEofGraceTimeout,
+  }) => FeatherSshTunnel._(
+    client,
+    server,
+    remotePort,
+    remoteEofGraceTimeout,
+  );
+
   /// [SharedPreferences] key storing TOFU-pinned SSH host-key fingerprints.
   static const String knownHostsPrefsKey = 'feather.ssh_known_hosts.v1';
 
   static const Duration _forwardOpenTimeout = Duration(seconds: 8);
-  static const int _backpressureHighWaterBytes = 512 * 1024;
-  static const Duration _remoteEofGraceTimeout = Duration(seconds: 5);
+  static const int backpressureHighWaterBytes = 512 * 1024;
+  static const int maxConcurrentBridges = 64;
+  static const Duration _defaultRemoteEofGraceTimeout = Duration(seconds: 5);
 
   final SSHClient _client;
   final ServerSocket _server;
   final int _remotePort;
+  final Duration _remoteEofGraceTimeout;
   final Set<void Function()> _activeClosers = {};
   StreamSubscription<Socket>? _serverSub;
   bool _closed = false;
+
+  /// Count of currently active forwarded socket bridges (used by tests).
+  int get activeBridgeCountForTest => _activeClosers.length;
 
   int get localPort => _server.port;
 
@@ -293,7 +317,7 @@ class FeatherSshTunnel {
   }
 
   void _handleIncomingConnection(Socket localSocket) {
-    if (_closed || _client.isClosed) {
+    if (_closed || _client.isClosed || _activeClosers.length >= maxConcurrentBridges) {
       localSocket.destroy();
       return;
     }
@@ -385,12 +409,43 @@ class FeatherSshTunnel {
         return;
       }
 
-      // Rely on dartssh2's native SSH channel window flow control instead of
-      // calling `activeChannel.flush()` per chunk, which stalls the shared SSH
-      // transport across all multiplexed channels. Flush only on clean EOF close.
+      // Bounded uplink backpressure: avoid calling `activeChannel.flush()` on
+      // small requests (so multiplexed channels stay un-stalled), but pause
+      // `localSocket` whenever buffered uplink bytes reach the high-water mark
+      // so large uploads over slow SSH links cannot grow `_sinkController` unboundedly.
+      var remoteWriteClosing = false;
+      Future<void> closeRemote({required bool flushFirst}) async {
+        if (pairClosed || remoteWriteClosed || remoteWriteClosing) return;
+        remoteWriteClosing = true;
+        try {
+          if (flushFirst) {
+            await activeChannel.flush();
+            if (pairClosed) return;
+          }
+          await activeChannel.sink.close();
+          if (pairClosed) return;
+          remoteWriteClosed = true;
+          if (localEnded) {
+            remoteEofTimer?.cancel();
+            remoteEofTimer = null;
+          }
+          finishGracefullyIfDone();
+        } on Object {
+          closePair();
+        }
+      }
+
+      Future<void> waitForUplinkDrain() async {
+        await activeChannel.waitForWritable(maxBufferedBytes: backpressureHighWaterBytes);
+        if (pairClosed || localEnded) return;
+        await activeChannel.flush();
+      }
+
+      var pendingToRemote = 0;
+      var localPaused = false;
       localToRemote = localSocket.listen(
         (Uint8List chunk) {
-          if (pairClosed) return;
+          if (pairClosed || remoteWriteClosed || remoteWriteClosing) return;
           try {
             // Pass Uint8List directly without copying via Uint8List.fromList.
             activeChannel.sink.add(chunk);
@@ -398,24 +453,30 @@ class FeatherSshTunnel {
             closePair();
             return;
           }
+          pendingToRemote += chunk.length;
+          if (!localPaused && pendingToRemote >= backpressureHighWaterBytes) {
+            localPaused = true;
+            localToRemote?.pause();
+            unawaited(
+              waitForUplinkDrain().then(
+                (_) {
+                  pendingToRemote = 0;
+                  localPaused = false;
+                  if (!pairClosed && !localEnded) {
+                    localToRemote?.resume();
+                  }
+                },
+                onError: (Object _) => closePair(),
+              ),
+            );
+          }
         },
         onError: (Object _) => closePair(),
         onDone: () {
           localEnded = true;
-          Future<void> closeRemote() async {
-            try {
-              await activeChannel.flush();
-              if (pairClosed) return;
-              await activeChannel.sink.close();
-              if (pairClosed) return;
-              remoteWriteClosed = true;
-              finishGracefullyIfDone();
-            } on Object {
-              closePair();
-            }
-          }
-
-          unawaited(closeRemote());
+          remoteEofTimer?.cancel();
+          remoteEofTimer = null;
+          unawaited(closeRemote(flushFirst: true));
         },
         cancelOnError: true,
       );
@@ -432,7 +493,7 @@ class FeatherSshTunnel {
             return;
           }
           pendingToLocal += chunk.length;
-          if (!remotePaused && pendingToLocal >= _backpressureHighWaterBytes) {
+          if (!remotePaused && pendingToLocal >= backpressureHighWaterBytes) {
             remotePaused = true;
             remoteToLocal?.pause();
             unawaited(
@@ -488,8 +549,14 @@ class FeatherSshTunnel {
             if (pairClosed) return;
             if (remoteEnded && localEnded && localWriteClosed && remoteWriteClosed) {
               finishGracefullyIfDone();
-            } else if (remoteEnded && localWriteClosed && !remoteWriteClosed) {
-              unawaited(_ignoreError(activeChannel.sink.close()));
+            } else if (remoteEnded && localWriteClosed) {
+              if (!remoteWriteClosed && !remoteWriteClosing) {
+                unawaited(closeRemote(flushFirst: false));
+              }
+              if (localEnded) {
+                remoteEofTimer?.cancel();
+                remoteEofTimer = null;
+              }
             }
           },
           onError: (Object _) => closePair(),

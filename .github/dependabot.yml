@@ -1,0 +1,58 @@
+# Automated weekly dependency & GitHub Actions security updates for DSH Feather.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "ci"
+    commit-message:
+      prefix: "ci(deps)"
+
+  - package-ecosystem: "pub"
+    directory: "/feather"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "feather"
+    commit-message:
+      prefix: "build(deps)"
+
+  - package-ecosystem: "pub"
+    directory: "/packages/dsh_client"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "feather"
+    commit-message:
+      prefix: "build(deps)"
+
+  - package-ecosystem: "pub"
+    directory: "/packages/dartssh2"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "feather"
+    commit-message:
+      prefix: "build(deps)"

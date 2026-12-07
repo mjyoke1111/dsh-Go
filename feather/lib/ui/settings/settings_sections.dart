@@ -873,6 +873,12 @@ class AboutSection extends ConsumerWidget {
               ),
               Divider(color: c.border, height: 1),
               _LinkRow(
+                title: 'Website',
+                subtitle: 'mjyoke1111.github.io/dsh-Go',
+                onTap: () => unawaited(_openValidatedUrl(context, 'https://mjyoke1111.github.io/dsh-Go/')),
+              ),
+              Divider(color: c.border, height: 1),
+              _LinkRow(
                 title: 'DSH Feather Repository',
                 subtitle: 'github.com/mjyoke1111/dsh-Go',
                 onTap: () => unawaited(_openValidatedUrl(context, 'https://github.com/mjyoke1111/dsh-Go')),
@@ -888,6 +894,42 @@ class AboutSection extends ConsumerWidget {
                 title: 'DeepSeek Harness',
                 subtitle: 'github.com/deepseek-ai/deepseek-harness',
                 onTap: () => unawaited(_openValidatedUrl(context, 'https://github.com/deepseek-ai/deepseek-harness')),
+              ),
+              Divider(color: c.border, height: 1),
+              InkWell(
+                onTap: () => showLicensePage(
+                  context: context,
+                  applicationName: 'DSH Feather',
+                  applicationVersion: 'v$kFeatherAppVersion',
+                  applicationIcon: const Padding(
+                    padding: EdgeInsets.only(top: 8, bottom: 4),
+                    child: FeatherMark(size: 40),
+                  ),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Open Source Licenses',
+                              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: c.ink),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              'Third-party packages & JetBrains Mono font license',
+                              style: TextStyle(fontSize: 12, color: c.inkMuted),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(Icons.chevron_right_rounded, size: 18, color: c.inkMuted),
+                    ],
+                  ),
+                ),
               ),
             ],
           ),

@@ -34,7 +34,7 @@ export 'empty_chat_canvas.dart'
 const int _kMaxImageBytes = 20 * 1024 * 1024;
 const int _kMaxFileBytes = 25 * 1024 * 1024;
 const int _kMaxAttachments = 8;
-const int _kIsolateBase64ThresholdBytes = 256 * 1024;
+const int _kIsolateBase64ThresholdBytes = 64 * 1024;
 const int _kMaxConcurrentImageEncodes = 2;
 
 class _QueuedImage {
@@ -83,6 +83,7 @@ class ComposerBar extends ConsumerStatefulWidget {
     this.onOpenDiagnostics,
     this.onViewLogs,
     this.maxPaletteHeight = 220,
+    this.compactHeight = false,
   });
 
   final VoidCallback onOpenSettings;
@@ -96,6 +97,7 @@ class ComposerBar extends ConsumerStatefulWidget {
   final VoidCallback? onOpenDiagnostics;
   final VoidCallback? onViewLogs;
   final double maxPaletteHeight;
+  final bool compactHeight;
 
   /// Runs asynchronous [task] over [items] with bounded [maxConcurrency] while
   /// preserving exact input order. Used for background image base64 encoding to
@@ -133,6 +135,37 @@ class ComposerBar extends ConsumerStatefulWidget {
 
 class _ComposerBarState extends ConsumerState<ComposerBar> {
   static final RegExp _slashQueryRegex = RegExp(r'^/[a-zA-Z0-9_-]*$');
+
+  static bool _isTrimWhitespace(int cu) {
+    if (cu <= 0x20) {
+      return cu == 0x20 || (cu >= 0x09 && cu <= 0x0D);
+    }
+    if (cu < 0x85) return false;
+    return cu == 0x0085 ||
+        cu == 0x00A0 ||
+        cu == 0x1680 ||
+        (cu >= 0x2000 && cu <= 0x200A) ||
+        cu == 0x2028 ||
+        cu == 0x2029 ||
+        cu == 0x202F ||
+        cu == 0x205F ||
+        cu == 0x3000 ||
+        cu == 0xFEFF;
+  }
+
+  /// Zero-allocation check equivalent to `s.trim().isNotEmpty` that exits in
+  /// O(1) on normal typing whenever either end is non-whitespace.
+  static bool _hasNonWhitespace(String s) {
+    final len = s.length;
+    if (len == 0) return false;
+    if (!_isTrimWhitespace(s.codeUnitAt(0)) || !_isTrimWhitespace(s.codeUnitAt(len - 1))) {
+      return true;
+    }
+    for (var i = 1; i < len - 1; i++) {
+      if (!_isTrimWhitespace(s.codeUnitAt(i))) return true;
+    }
+    return false;
+  }
 
   final TextEditingController _controller = TextEditingController();
   final FocusNode _focusNode = FocusNode();
@@ -285,9 +318,14 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     if (writeDraft) {
       ref.read(draftsProvider.notifier).setDraft(_currentDraftKey, raw, hostId: _currentHostId);
     }
-    final nextHasText = raw.trim().isNotEmpty;
+    final nextHasText = _hasNonWhitespace(raw);
     final nextSlashQuery =
-        widget.editingMessage == null && _images.isEmpty && _files.isEmpty && _slashQueryRegex.hasMatch(raw)
+        widget.editingMessage == null &&
+            _images.isEmpty &&
+            _files.isEmpty &&
+            raw.isNotEmpty &&
+            raw.codeUnitAt(0) == 0x2F &&
+            _slashQueryRegex.hasMatch(raw)
         ? raw
         : null;
 
@@ -694,12 +732,12 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   }
 
   void _insertTemplatePrompt(String prompt) {
-    if (prompt.trim().isEmpty) return;
+    if (!_hasNonWhitespace(prompt)) return;
     if (widget.editingMessage != null) {
       widget.onCancelEdit?.call();
     }
     final existing = _controller.text;
-    final nextText = existing.trim().isEmpty ? prompt : '$existing\n$prompt';
+    final nextText = !_hasNonWhitespace(existing) ? prompt : '$existing\n$prompt';
     _setControllerText(nextText, syncDraft: true);
     _focusNode.requestFocus();
   }
@@ -841,11 +879,13 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
       }
       _files.removeWhere(queuedFiles.contains);
       final remainingText = _controller.text;
-      _hasText = remainingText.trim().isNotEmpty;
+      _hasText = _hasNonWhitespace(remainingText);
       _slashQuery =
           widget.editingMessage == null &&
               _images.isEmpty &&
               _files.isEmpty &&
+              remainingText.isNotEmpty &&
+              remainingText.codeUnitAt(0) == 0x2F &&
               _slashQueryRegex.hasMatch(remainingText)
           ? remainingText
           : null;
@@ -948,10 +988,10 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
               : liveAvailableHeight;
           final Widget? paletteWidget;
           if (showSlashPalette) {
-            final paletteBudget = math.max(44.0, boundedHeight - 152.0);
+            final paletteBudget = math.max(0.0, boundedHeight - 152.0);
             final effectiveMaxPaletteHeight = math.min(
               math.max(0.0, widget.maxPaletteHeight),
-              math.min(paletteBudget, math.max(44.0, boundedHeight * 0.34)),
+              math.min(paletteBudget, math.max(0.0, boundedHeight * 0.34)),
             );
             paletteWidget = SlashCommandPalette(
               query: _slashQuery!,
@@ -1089,7 +1129,10 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
                       controller: _controller,
                       focusNode: _focusNode,
                       minLines: 1,
-                      maxLines: (constraints.hasBoundedHeight && constraints.maxHeight < 300) ? 3 : 6,
+                      maxLines: (widget.compactHeight ||
+                              (constraints.hasBoundedHeight && constraints.maxHeight < 300))
+                          ? 3
+                          : 6,
                       keyboardType: TextInputType.multiline,
                       textInputAction: TextInputAction.newline,
                       contentInsertionConfiguration: isEditing ? null : _contentInsertionConfig,

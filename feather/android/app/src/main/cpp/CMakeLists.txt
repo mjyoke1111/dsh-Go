@@ -29,10 +29,19 @@ target_compile_options(feather_extract PRIVATE
 )
 
 set_source_files_properties(
+    zstddeclib.c
+    PROPERTIES COMPILE_DEFINITIONS "HUF_FORCE_DECOMPRESS_X1=1"
+)
+
+set_source_files_properties(
     feather_extract.c
-    feather_extract_jni.c
     feather_crypto.c
     PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror"
+)
+
+set_source_files_properties(
+    feather_extract_jni.c
+    PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-Oz"
 )
 
 target_link_options(feather_extract PRIVATE
@@ -46,7 +55,7 @@ target_link_options(feather_extract PRIVATE
 )
 
 if(ANDROID)
-    target_link_options(feather_extract PRIVATE -Wl,--icf=safe)
+    target_link_options(feather_extract PRIVATE -Wl,--icf=all)
     target_link_libraries(feather_extract PRIVATE c)
 else()
     find_package(Threads REQUIRED)

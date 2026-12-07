@@ -28,6 +28,7 @@
 		33CC10F62044A3C60003C045 /* MainMenu.xib in Resources */ = {isa = PBXBuildFile; fileRef = 33CC10F42044A3C60003C045 /* MainMenu.xib */; };
 		33CC11132044BFA00003C045 /* MainFlutterWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CC11122044BFA00003C045 /* MainFlutterWindow.swift */; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
+		F3A7C0012F00000100FE0001 /* feather_crypto.c in Sources */ = {isa = PBXBuildFile; fileRef = F3A7C0022F00000100FE0002 /* feather_crypto.c */; settings = {COMPILER_FLAGS = "-DFEATHER_CRYPTO_STANDALONE=1 -std=c11 -O3 -fvisibility=hidden"; }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -80,6 +81,8 @@
 		78E0A7A72DC9AD7400C4905E /* FlutterGeneratedPluginSwiftPackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = FlutterGeneratedPluginSwiftPackage; path = ephemeral/Packages/FlutterGeneratedPluginSwiftPackage; sourceTree = "<group>"; };
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Release.xcconfig; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
+		F3A7C0022F00000100FE0002 /* feather_crypto.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = feather_crypto.c; path = ../android/app/src/main/cpp/feather_crypto.c; sourceTree = SOURCE_ROOT; };
+		F3A7C0032F00000100FE0003 /* feather_crypto.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = feather_crypto.h; path = ../android/app/src/main/cpp/feather_crypto.h; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -168,6 +171,8 @@
 			children = (
 				33CC10F02044A3C60003C045 /* AppDelegate.swift */,
 				33CC11122044BFA00003C045 /* MainFlutterWindow.swift */,
+				F3A7C0022F00000100FE0002 /* feather_crypto.c */,
+				F3A7C0032F00000100FE0003 /* feather_crypto.h */,
 				33E51913231747F40026EE4D /* DebugProfile.entitlements */,
 				33E51914231749380026EE4D /* Release.entitlements */,
 				33CC11242044D66E0003C045 /* Resources */,
@@ -357,6 +362,7 @@
 				33CC11132044BFA00003C045 /* MainFlutterWindow.swift in Sources */,
 				33CC10F12044A3C60003C045 /* AppDelegate.swift in Sources */,
 				335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */,
+				F3A7C0012F00000100FE0001 /* feather_crypto.c in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -493,7 +499,55 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-export_dynamic",
+					"-Wl,-u,_feather_aes_ctr_crypt",
+					"-Wl,-u,_feather_aes_ctr_ctx_crypt",
+					"-Wl,-u,_feather_aes_ctr_ctx_init",
+					"-Wl,-u,_feather_aes_ctr_ctx_set_iv",
+					"-Wl,-u,_feather_aes_ctr_ctx_size",
+					"-Wl,-u,_feather_aes_ctr_ctx_wipe",
+					"-Wl,-u,_feather_aes_ctr_hmac512_etm_decrypt",
+					"-Wl,-u,_feather_aes_ctr_hmac512_etm_encrypt",
+					"-Wl,-u,_feather_aes_ctr_hmac_etm_decrypt",
+					"-Wl,-u,_feather_aes_ctr_hmac_etm_encrypt",
+					"-Wl,-u,_feather_aes_gcm_ctx_size",
+					"-Wl,-u,_feather_aes_gcm_ctx_size_v2",
+					"-Wl,-u,_feather_aes_gcm_decrypt",
+					"-Wl,-u,_feather_aes_gcm_decrypt_ctx",
+					"-Wl,-u,_feather_aes_gcm_decrypt_ctx_v2",
+					"-Wl,-u,_feather_aes_gcm_encrypt",
+					"-Wl,-u,_feather_aes_gcm_encrypt_ctx",
+					"-Wl,-u,_feather_aes_gcm_encrypt_ctx_v2",
+					"-Wl,-u,_feather_aes_gcm_key_init",
+					"-Wl,-u,_feather_aes_gcm_key_init_v2",
+					"-Wl,-u,_feather_buf_alloc",
+					"-Wl,-u,_feather_buf_alloc_wipeable",
+					"-Wl,-u,_feather_buf_free",
+					"-Wl,-u,_feather_buf_wipe_free",
+					"-Wl,-u,_feather_buf_wipe_free_auto",
+					"-Wl,-u,_feather_chacha20_poly1305_decrypt",
+					"-Wl,-u,_feather_chacha20_poly1305_decrypt_len",
+					"-Wl,-u,_feather_chacha20_poly1305_encrypt",
+					"-Wl,-u,_feather_crypto_caps",
+					"-Wl,-u,_feather_hmac_sha256",
+					"-Wl,-u,_feather_hmac_sha256_ctx_compute",
+					"-Wl,-u,_feather_hmac_sha256_ctx_init",
+					"-Wl,-u,_feather_hmac_sha256_ctx_size",
+					"-Wl,-u,_feather_hmac_sha256_ctx_wipe",
+					"-Wl,-u,_feather_hmac_sha512",
+					"-Wl,-u,_feather_hmac_sha512_ctx_compute",
+					"-Wl,-u,_feather_hmac_sha512_ctx_init",
+					"-Wl,-u,_feather_hmac_sha512_ctx_size",
+					"-Wl,-u,_feather_hmac_sha512_ctx_wipe",
+					"-Wl,-u,_feather_sha256",
+					"-Wl,-u,_feather_sha512",
+					"-Wl,-u,_feather_x25519_public_key",
+					"-Wl,-u,_feather_x25519_shared_secret",
+				);
 				PROVISIONING_PROFILE_SPECIFIER = "";
+				STRIP_STYLE = "non-global";
 				SWIFT_VERSION = 5.0;
 			};
 			name = Profile;
@@ -625,6 +679,53 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-export_dynamic",
+					"-Wl,-u,_feather_aes_ctr_crypt",
+					"-Wl,-u,_feather_aes_ctr_ctx_crypt",
+					"-Wl,-u,_feather_aes_ctr_ctx_init",
+					"-Wl,-u,_feather_aes_ctr_ctx_set_iv",
+					"-Wl,-u,_feather_aes_ctr_ctx_size",
+					"-Wl,-u,_feather_aes_ctr_ctx_wipe",
+					"-Wl,-u,_feather_aes_ctr_hmac512_etm_decrypt",
+					"-Wl,-u,_feather_aes_ctr_hmac512_etm_encrypt",
+					"-Wl,-u,_feather_aes_ctr_hmac_etm_decrypt",
+					"-Wl,-u,_feather_aes_ctr_hmac_etm_encrypt",
+					"-Wl,-u,_feather_aes_gcm_ctx_size",
+					"-Wl,-u,_feather_aes_gcm_ctx_size_v2",
+					"-Wl,-u,_feather_aes_gcm_decrypt",
+					"-Wl,-u,_feather_aes_gcm_decrypt_ctx",
+					"-Wl,-u,_feather_aes_gcm_decrypt_ctx_v2",
+					"-Wl,-u,_feather_aes_gcm_encrypt",
+					"-Wl,-u,_feather_aes_gcm_encrypt_ctx",
+					"-Wl,-u,_feather_aes_gcm_encrypt_ctx_v2",
+					"-Wl,-u,_feather_aes_gcm_key_init",
+					"-Wl,-u,_feather_aes_gcm_key_init_v2",
+					"-Wl,-u,_feather_buf_alloc",
+					"-Wl,-u,_feather_buf_alloc_wipeable",
+					"-Wl,-u,_feather_buf_free",
+					"-Wl,-u,_feather_buf_wipe_free",
+					"-Wl,-u,_feather_buf_wipe_free_auto",
+					"-Wl,-u,_feather_chacha20_poly1305_decrypt",
+					"-Wl,-u,_feather_chacha20_poly1305_decrypt_len",
+					"-Wl,-u,_feather_chacha20_poly1305_encrypt",
+					"-Wl,-u,_feather_crypto_caps",
+					"-Wl,-u,_feather_hmac_sha256",
+					"-Wl,-u,_feather_hmac_sha256_ctx_compute",
+					"-Wl,-u,_feather_hmac_sha256_ctx_init",
+					"-Wl,-u,_feather_hmac_sha256_ctx_size",
+					"-Wl,-u,_feather_hmac_sha256_ctx_wipe",
+					"-Wl,-u,_feather_hmac_sha512",
+					"-Wl,-u,_feather_hmac_sha512_ctx_compute",
+					"-Wl,-u,_feather_hmac_sha512_ctx_init",
+					"-Wl,-u,_feather_hmac_sha512_ctx_size",
+					"-Wl,-u,_feather_hmac_sha512_ctx_wipe",
+					"-Wl,-u,_feather_sha256",
+					"-Wl,-u,_feather_sha512",
+					"-Wl,-u,_feather_x25519_public_key",
+					"-Wl,-u,_feather_x25519_shared_secret",
+				);
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
@@ -645,7 +746,55 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-export_dynamic",
+					"-Wl,-u,_feather_aes_ctr_crypt",
+					"-Wl,-u,_feather_aes_ctr_ctx_crypt",
+					"-Wl,-u,_feather_aes_ctr_ctx_init",
+					"-Wl,-u,_feather_aes_ctr_ctx_set_iv",
+					"-Wl,-u,_feather_aes_ctr_ctx_size",
+					"-Wl,-u,_feather_aes_ctr_ctx_wipe",
+					"-Wl,-u,_feather_aes_ctr_hmac512_etm_decrypt",
+					"-Wl,-u,_feather_aes_ctr_hmac512_etm_encrypt",
+					"-Wl,-u,_feather_aes_ctr_hmac_etm_decrypt",
+					"-Wl,-u,_feather_aes_ctr_hmac_etm_encrypt",
+					"-Wl,-u,_feather_aes_gcm_ctx_size",
+					"-Wl,-u,_feather_aes_gcm_ctx_size_v2",
+					"-Wl,-u,_feather_aes_gcm_decrypt",
+					"-Wl,-u,_feather_aes_gcm_decrypt_ctx",
+					"-Wl,-u,_feather_aes_gcm_decrypt_ctx_v2",
+					"-Wl,-u,_feather_aes_gcm_encrypt",
+					"-Wl,-u,_feather_aes_gcm_encrypt_ctx",
+					"-Wl,-u,_feather_aes_gcm_encrypt_ctx_v2",
+					"-Wl,-u,_feather_aes_gcm_key_init",
+					"-Wl,-u,_feather_aes_gcm_key_init_v2",
+					"-Wl,-u,_feather_buf_alloc",
+					"-Wl,-u,_feather_buf_alloc_wipeable",
+					"-Wl,-u,_feather_buf_free",
+					"-Wl,-u,_feather_buf_wipe_free",
+					"-Wl,-u,_feather_buf_wipe_free_auto",
+					"-Wl,-u,_feather_chacha20_poly1305_decrypt",
+					"-Wl,-u,_feather_chacha20_poly1305_decrypt_len",
+					"-Wl,-u,_feather_chacha20_poly1305_encrypt",
+					"-Wl,-u,_feather_crypto_caps",
+					"-Wl,-u,_feather_hmac_sha256",
+					"-Wl,-u,_feather_hmac_sha256_ctx_compute",
+					"-Wl,-u,_feather_hmac_sha256_ctx_init",
+					"-Wl,-u,_feather_hmac_sha256_ctx_size",
+					"-Wl,-u,_feather_hmac_sha256_ctx_wipe",
+					"-Wl,-u,_feather_hmac_sha512",
+					"-Wl,-u,_feather_hmac_sha512_ctx_compute",
+					"-Wl,-u,_feather_hmac_sha512_ctx_init",
+					"-Wl,-u,_feather_hmac_sha512_ctx_size",
+					"-Wl,-u,_feather_hmac_sha512_ctx_wipe",
+					"-Wl,-u,_feather_sha256",
+					"-Wl,-u,_feather_sha512",
+					"-Wl,-u,_feather_x25519_public_key",
+					"-Wl,-u,_feather_x25519_shared_secret",
+				);
 				PROVISIONING_PROFILE_SPECIFIER = "";
+				STRIP_STYLE = "non-global";
 				SWIFT_VERSION = 5.0;
 			};
 			name = Release;

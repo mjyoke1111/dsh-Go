@@ -32,6 +32,127 @@ import 'session_export_sheet.dart';
 /// to the persistent resizable desktop/tablet split-pane layout.
 const double kDesktopSplitBreakpoint = 900.0;
 
+/// Incremental in-chat search cache that memoizes settled transcript matches
+/// independently from the live streaming tail so streaming ticks scan only
+/// `liveTailItems` in O(liveTail) instead of rescanning the full transcript.
+@visibleForTesting
+class ChatSearchCache {
+  List<ChatItem>? _settledRef;
+  String _settledNormalizedQuery = '';
+  List<({String key, int itemIndex})> _settledMatches = const [];
+
+  List<ChatItem>? _liveRef;
+  String _liveNormalizedQuery = '';
+  int _liveBaseIndex = 0;
+  List<({String key, int itemIndex})> _liveMatches = const [];
+
+  List<({String key, int itemIndex})> _combinedMatches = const [];
+  Set<String> _combinedMatchKeys = const <String>{};
+
+  @visibleForTesting
+  int settledScanCount = 0;
+
+  @visibleForTesting
+  int liveScanCount = 0;
+
+  List<({String key, int itemIndex})> get matches => _combinedMatches;
+
+  Set<String> get matchKeys => _combinedMatchKeys;
+
+  static bool itemMatchesQuery(ChatItem item, String lowerQuery) {
+    return switch (item) {
+      final UserChatItem u => u.text.isNotEmpty && u.text.toLowerCase().contains(lowerQuery),
+      final AssistantChatItem a =>
+        (a.text.isNotEmpty && a.text.toLowerCase().contains(lowerQuery)) ||
+            (a.reasoning.isNotEmpty && a.reasoning.toLowerCase().contains(lowerQuery)),
+      final ToolChatItem t =>
+        (t.name.isNotEmpty && t.name.toLowerCase().contains(lowerQuery)) ||
+            (t.arguments.isNotEmpty && t.arguments.toLowerCase().contains(lowerQuery)) ||
+            (t.resultText.isNotEmpty && t.resultText.toLowerCase().contains(lowerQuery)),
+      final NoticeChatItem n => n.text.isNotEmpty && n.text.toLowerCase().contains(lowerQuery),
+    };
+  }
+
+  void clear() {
+    _settledRef = null;
+    _settledNormalizedQuery = '';
+    _settledMatches = const [];
+    _liveRef = null;
+    _liveNormalizedQuery = '';
+    _liveBaseIndex = 0;
+    _liveMatches = const [];
+    _combinedMatches = const [];
+    _combinedMatchKeys = const <String>{};
+  }
+
+  void sync({
+    required List<ChatItem> settledItems,
+    required List<ChatItem> liveTailItems,
+    required String normalizedQuery,
+  }) {
+    if (normalizedQuery.isEmpty) {
+      clear();
+      return;
+    }
+
+    var changed = false;
+    if (!identical(settledItems, _settledRef) || normalizedQuery != _settledNormalizedQuery) {
+      settledScanCount++;
+      _settledRef = settledItems;
+      _settledNormalizedQuery = normalizedQuery;
+      final out = <({String key, int itemIndex})>[];
+      for (var i = 0; i < settledItems.length; i++) {
+        final item = settledItems[i];
+        if (itemMatchesQuery(item, normalizedQuery)) {
+          out.add((key: item.key, itemIndex: i));
+        }
+      }
+      _settledMatches = out;
+      changed = true;
+    }
+
+    final baseIndex = settledItems.length;
+    if (!identical(liveTailItems, _liveRef) ||
+        normalizedQuery != _liveNormalizedQuery ||
+        baseIndex != _liveBaseIndex) {
+      if (liveTailItems.isNotEmpty) {
+        liveScanCount++;
+        final out = <({String key, int itemIndex})>[];
+        for (var i = 0; i < liveTailItems.length; i++) {
+          final item = liveTailItems[i];
+          if (itemMatchesQuery(item, normalizedQuery)) {
+            out.add((key: item.key, itemIndex: baseIndex + i));
+          }
+        }
+        _liveMatches = out;
+      } else {
+        _liveMatches = const [];
+      }
+      _liveRef = liveTailItems;
+      _liveNormalizedQuery = normalizedQuery;
+      _liveBaseIndex = baseIndex;
+      changed = true;
+    }
+
+    if (!changed) return;
+
+    if (_settledMatches.isEmpty && _liveMatches.isEmpty) {
+      _combinedMatches = const [];
+      _combinedMatchKeys = const <String>{};
+    } else if (_liveMatches.isEmpty) {
+      _combinedMatches = _settledMatches;
+      _combinedMatchKeys = Set<String>.unmodifiable({for (final m in _settledMatches) m.key});
+    } else if (_settledMatches.isEmpty) {
+      _combinedMatches = _liveMatches;
+      _combinedMatchKeys = Set<String>.unmodifiable({for (final m in _liveMatches) m.key});
+    } else {
+      final combined = <({String key, int itemIndex})>[..._settledMatches, ..._liveMatches];
+      _combinedMatches = combined;
+      _combinedMatchKeys = Set<String>.unmodifiable({for (final m in combined) m.key});
+    }
+  }
+}
+
 /// Primary DSH Feather chat workspace — decomposed orchestrator connecting the
 /// app bar, collapsible in-chat search, banners, settled/live sliver message
 /// canvas, pending overlays, and power composer.
@@ -47,10 +168,12 @@ class _ChatPageState extends ConsumerState<ChatPage> {
   static const double _kMaxSidebarWidth = 380.0;
   static const double _kDefaultSidebarWidth = 280.0;
   static const double _kMaxReadingWidth = 860.0;
+  static const Duration _kSearchDebounce = Duration(milliseconds: 120);
 
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocusNode = FocusNode();
+  final ChatSearchCache _searchCache = ChatSearchCache();
 
   bool _sidebarVisible = true;
   double _sidebarWidth = _kDefaultSidebarWidth;
@@ -59,13 +182,10 @@ class _ChatPageState extends ConsumerState<ChatPage> {
 
   bool _searchOpen = false;
   String _searchQuery = '';
+  String? _pendingSearchQuery;
+  Timer? _searchDebounceTimer;
   int _activeMatchCursor = 0;
   int _searchScrollNonce = 0;
-
-  List<ChatItem>? _cachedSearchItems;
-  String _cachedSearchQuery = '';
-  List<({String key, int itemIndex})> _cachedSearchMatches = const [];
-  Set<String> _cachedSearchMatchKeys = const <String>{};
 
   String? _jumpTargetKey;
   int _jumpTargetIndex = -1;
@@ -76,6 +196,7 @@ class _ChatPageState extends ConsumerState<ChatPage> {
 
   @override
   void dispose() {
+    _searchDebounceTimer?.cancel();
     _searchController.dispose();
     _searchFocusNode.dispose();
     super.dispose();
@@ -217,12 +338,12 @@ class _ChatPageState extends ConsumerState<ChatPage> {
   }
 
   void _closeSearch() {
+    _searchDebounceTimer?.cancel();
+    _searchDebounceTimer = null;
+    _pendingSearchQuery = null;
     if (!_searchOpen && _searchQuery.isEmpty) return;
     _searchController.clear();
-    _cachedSearchItems = null;
-    _cachedSearchQuery = '';
-    _cachedSearchMatches = const [];
-    _cachedSearchMatchKeys = const <String>{};
+    _searchCache.clear();
     setState(() {
       _searchOpen = false;
       _searchQuery = '';
@@ -230,7 +351,7 @@ class _ChatPageState extends ConsumerState<ChatPage> {
     });
   }
 
-  void _onSearchQueryChanged(String value) {
+  void _applySearchQuery(String value) {
     setState(() {
       _searchQuery = value;
       _activeMatchCursor = 0;
@@ -238,60 +359,59 @@ class _ChatPageState extends ConsumerState<ChatPage> {
     });
   }
 
+  void _flushPendingSearchQuery() {
+    _searchDebounceTimer = null;
+    final pending = _pendingSearchQuery;
+    _pendingSearchQuery = null;
+    if (!mounted || pending == null || pending == _searchQuery) return;
+    _applySearchQuery(pending);
+  }
+
+  void _onSearchQueryChanged(String value) {
+    if (value.trim().isEmpty) {
+      _searchDebounceTimer?.cancel();
+      _searchDebounceTimer = null;
+      _pendingSearchQuery = null;
+      if (_searchQuery.isNotEmpty) {
+        _applySearchQuery('');
+      }
+      return;
+    }
+    if (_searchDebounceTimer == null) {
+      _pendingSearchQuery = null;
+      _applySearchQuery(value);
+      _searchDebounceTimer = Timer(_kSearchDebounce, _flushPendingSearchQuery);
+      return;
+    }
+    _pendingSearchQuery = value;
+    _searchDebounceTimer!.cancel();
+    _searchDebounceTimer = Timer(_kSearchDebounce, _flushPendingSearchQuery);
+  }
+
   void _stepSearchMatch(int delta, int matchCount) {
-    if (matchCount <= 0) return;
-    setState(() {
-      _activeMatchCursor = (_activeMatchCursor + delta) % matchCount;
-      if (_activeMatchCursor < 0) _activeMatchCursor += matchCount;
-      _searchScrollNonce++;
-    });
-  }
-
-  static bool _itemMatchesQuery(ChatItem item, String lowerQuery) {
-    return switch (item) {
-      final UserChatItem u => u.text.isNotEmpty && u.text.toLowerCase().contains(lowerQuery),
-      final AssistantChatItem a =>
-        (a.text.isNotEmpty && a.text.toLowerCase().contains(lowerQuery)) ||
-            (a.reasoning.isNotEmpty && a.reasoning.toLowerCase().contains(lowerQuery)),
-      final ToolChatItem t =>
-        (t.name.isNotEmpty && t.name.toLowerCase().contains(lowerQuery)) ||
-            (t.arguments.isNotEmpty && t.arguments.toLowerCase().contains(lowerQuery)) ||
-            (t.resultText.isNotEmpty && t.resultText.toLowerCase().contains(lowerQuery)),
-      final NoticeChatItem n => n.text.isNotEmpty && n.text.toLowerCase().contains(lowerQuery),
-    };
-  }
-
-  List<({String key, int itemIndex})> _computeSearchMatches(List<ChatItem> items, String rawQuery) {
-    final query = rawQuery.trim().toLowerCase();
-    if (query.isEmpty) return const [];
-    final matches = <({String key, int itemIndex})>[];
-    for (var i = 0; i < items.length; i++) {
-      final item = items[i];
-      if (_itemMatchesQuery(item, query)) {
-        matches.add((key: item.key, itemIndex: i));
+    var effectiveMatchCount = matchCount;
+    if (_pendingSearchQuery != null) {
+      _searchDebounceTimer?.cancel();
+      _flushPendingSearchQuery();
+      final normalized = _searchOpen ? _searchQuery.trim().toLowerCase() : '';
+      if (normalized.isNotEmpty) {
+        final chat = ref.read(chatProvider);
+        _searchCache.sync(
+          settledItems: chat.settledItems,
+          liveTailItems: chat.liveTailItems,
+          normalizedQuery: normalized,
+        );
+        effectiveMatchCount = _searchCache.matches.length;
+      } else {
+        effectiveMatchCount = 0;
       }
     }
-    return matches;
-  }
-
-  void _syncMemoizedSearchMatches(List<ChatItem> items, String trimmedQuery) {
-    if (trimmedQuery.isEmpty) {
-      _cachedSearchItems = null;
-      _cachedSearchQuery = '';
-      _cachedSearchMatches = const [];
-      _cachedSearchMatchKeys = const <String>{};
-      return;
-    }
-    if (identical(items, _cachedSearchItems) && trimmedQuery == _cachedSearchQuery) {
-      return;
-    }
-    final matches = _computeSearchMatches(items, trimmedQuery);
-    _cachedSearchItems = items;
-    _cachedSearchQuery = trimmedQuery;
-    _cachedSearchMatches = matches;
-    _cachedSearchMatchKeys = matches.isEmpty
-        ? const <String>{}
-        : Set<String>.unmodifiable({for (final m in matches) m.key});
+    if (effectiveMatchCount <= 0) return;
+    setState(() {
+      _activeMatchCursor = (_activeMatchCursor + delta) % effectiveMatchCount;
+      if (_activeMatchCursor < 0) _activeMatchCursor += effectiveMatchCount;
+      _searchScrollNonce++;
+    });
   }
 
   void _onEditUserMessage(UserChatItem item) {
@@ -357,7 +477,7 @@ class _ChatPageState extends ConsumerState<ChatPage> {
     required int searchTotalItems,
     required bool hasTodos,
     required bool hasPendingOverlay,
-    required bool hasTopBanner,
+    required int topBannerCount,
   }) {
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -366,10 +486,12 @@ class _ChatPageState extends ConsumerState<ChatPage> {
             : math.max(0.0, MediaQuery.sizeOf(context).height - MediaQuery.viewInsetsOf(context).bottom);
         final isCompactHeight = availH < 300;
         final textScale = MediaQuery.textScalerOf(context).scale(14.0) / 14.0;
+        final scaleFactor = math.max(1.0, textScale);
+        final editBannerReserve = _editingMessage != null ? (34.0 * scaleFactor) : 0.0;
         final composerReserve = 136.0 + (textScale > 1.0 ? (textScale - 1.0) * 52.0 : 0.0);
-        final tasksHeaderReserve = hasTodos ? (42.0 * math.max(1.0, textScale)) : 0.0;
-        final searchReserve = _searchOpen ? 50.0 : 0.0;
-        final topBannerReserve = hasTopBanner ? 44.0 : 0.0;
+        final tasksHeaderReserve = hasTodos ? (42.0 * scaleFactor) : 0.0;
+        final searchReserve = _searchOpen ? (50.0 * scaleFactor) : 0.0;
+        final topBannerReserve = (topBannerCount * 44.0 * scaleFactor) + editBannerReserve;
         final remainingForOverlays = math.max(
           0.0,
           availH - composerReserve - tasksHeaderReserve - searchReserve - topBannerReserve,
@@ -407,13 +529,17 @@ class _ChatPageState extends ConsumerState<ChatPage> {
           maxPendingHeight = 0.0;
         }
 
+        final paletteRoom = math.max(
+          0.0,
+          remainingForOverlays - maxTasksHeight - maxPendingHeight - 16.0,
+        );
         final maxPaletteHeight = math.max(
           0.0,
           math.min(
             isCompactHeight ? 110.0 : 220.0,
             math.min(
               availH * (isCompactHeight ? 0.26 : 0.32),
-              math.max(36.0, availH - composerReserve - 16.0),
+              paletteRoom,
             ),
           ),
         );
@@ -444,6 +570,7 @@ class _ChatPageState extends ConsumerState<ChatPage> {
                 onEditUserMessage: _onEditUserMessage,
                 onRegenerate: _onRegenerate,
                 onBranchFromItem: (item) => unawaited(_onBranchFromItem(item)),
+                maxContentWidth: constraints.hasBoundedWidth ? constraints.maxWidth : null,
                 searchMatchKeys: matchKeySet,
                 activeSearchMatchKey: activeMatch?.key,
                 activeSearchItemIndex: activeMatch?.itemIndex ?? -1,
@@ -468,6 +595,7 @@ class _ChatPageState extends ConsumerState<ChatPage> {
               onOpenDiagnostics: _openDiagnostics,
               onViewLogs: () => unawaited(showEngineLogsSheet(context, ref)),
               maxPaletteHeight: maxPaletteHeight,
+              compactHeight: isCompactHeight,
             ),
           ],
         );
@@ -493,28 +621,34 @@ class _ChatPageState extends ConsumerState<ChatPage> {
       }
     });
 
-    // Only watch `items` when search is actively open with a non-empty query;
-    // otherwise ChatPage never rebuilds on streaming ticks. Memoized on
-    // `(identical(items), trimmedQuery)` so Prev/Next stepping does 0ms work.
+    // Only watch `(settledItems, liveTailItems)` when search is actively open
+    // with a non-empty query; settled matches stay memoized by list identity so
+    // streaming ticks scan only `liveTailItems` in O(liveTail).
     final trimmedSearch = _searchOpen ? _searchQuery.trim() : '';
-    final searchItems = trimmedSearch.isNotEmpty
-        ? ref.watch(chatProvider.select((s) => s.items))
-        : const <ChatItem>[];
-    _syncMemoizedSearchMatches(searchItems, trimmedSearch);
-    final matches = _cachedSearchMatches;
+    final normalizedSearch = trimmedSearch.toLowerCase();
+    final (settledSearchItems, liveSearchItems) = normalizedSearch.isNotEmpty
+        ? ref.watch(chatProvider.select((s) => (s.settledItems, s.liveTailItems)))
+        : (const <ChatItem>[], const <ChatItem>[]);
+    _searchCache.sync(
+      settledItems: settledSearchItems,
+      liveTailItems: liveSearchItems,
+      normalizedQuery: normalizedSearch,
+    );
+    final matches = _searchCache.matches;
     final matchCount = matches.length;
     final clampedCursor = matchCount == 0 ? 0 : _activeMatchCursor.clamp(0, matchCount - 1);
     final activeMatch = matchCount > 0 ? matches[clampedCursor] : null;
-    final matchKeySet = _cachedSearchMatchKeys;
+    final matchKeySet = _searchCache.matchKeys;
+    final searchTotalItems = settledSearchItems.length + liveSearchItems.length;
 
-    final (hasTodos, hasPendingOverlay, hasTopBanner) = ref.watch(
+    final (hasTodos, hasPendingOverlay, topBannerCount) = ref.watch(
       chatProvider.select(
         (s) => (
           s.todos.isNotEmpty,
           s.pendingApprovals.isNotEmpty || s.pendingQuestions.isNotEmpty,
-          (s.error?.trim().isNotEmpty ?? false) ||
-              (s.commandNotice?.trim().isNotEmpty ?? false) ||
-              s.isCachedPreview,
+          ((s.error?.trim().isNotEmpty ?? false) ? 1 : 0) +
+              ((s.commandNotice?.trim().isNotEmpty ?? false) ? 1 : 0) +
+              (s.isCachedPreview ? 1 : 0),
         ),
       ),
     );
@@ -527,10 +661,10 @@ class _ChatPageState extends ConsumerState<ChatPage> {
       clampedCursor: clampedCursor,
       activeMatch: activeMatch,
       matchKeySet: matchKeySet,
-      searchTotalItems: searchItems.length,
+      searchTotalItems: searchTotalItems,
       hasTodos: hasTodos,
       hasPendingOverlay: hasPendingOverlay,
-      hasTopBanner: hasTopBanner,
+      topBannerCount: topBannerCount,
     );
 
     final shortcuts = <ShortcutActivator, VoidCallback>{

@@ -23,12 +23,18 @@
 #if defined(__aarch64__) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) && !defined(_MSC_VER)
 #  define FEATHER_ARM64_INTRINSICS 1
 #  include <arm_neon.h>
-#  if defined(__clang__)
+#  if defined(__ARM_FEATURE_CRYPTO) || (defined(__ARM_FEATURE_AES) && defined(__ARM_FEATURE_SHA2))
+#    define FEATHER_TARGET_ARM_CRYPTO        __attribute__((noinline))
+#    define FEATHER_TARGET_ARM_CRYPTO_INLINE static inline __attribute__((always_inline))
+#  elif defined(__clang__) && (__clang_major__ >= 12 || defined(__apple_build_version__))
+#    define FEATHER_TARGET_ARM_CRYPTO        __attribute__((target("aes,sha2"), noinline))
+#    define FEATHER_TARGET_ARM_CRYPTO_INLINE static inline __attribute__((target("aes,sha2"), always_inline))
+#  elif defined(__clang__)
 #    define FEATHER_TARGET_ARM_CRYPTO        __attribute__((target("crypto"), noinline))
-#    define FEATHER_TARGET_ARM_CRYPTO_INLINE __attribute__((target("crypto"), always_inline)) static inline
+#    define FEATHER_TARGET_ARM_CRYPTO_INLINE static inline __attribute__((target("crypto"), always_inline))
 #  elif defined(__GNUC__)
 #    define FEATHER_TARGET_ARM_CRYPTO        __attribute__((target("+crypto"), noinline))
-#    define FEATHER_TARGET_ARM_CRYPTO_INLINE __attribute__((target("+crypto"), always_inline)) static inline
+#    define FEATHER_TARGET_ARM_CRYPTO_INLINE static inline __attribute__((target("+crypto"), always_inline))
 #  else
 #    define FEATHER_TARGET_ARM_CRYPTO
 #    define FEATHER_TARGET_ARM_CRYPTO_INLINE static inline
@@ -40,20 +46,30 @@
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 #  define FEATHER_X86_64_INTRINSICS 1
-#  if defined(_MSC_VER)
+#  if defined(_MSC_VER) && !defined(__clang__)
 #    include <immintrin.h>
 #    define FEATHER_TARGET_X86_AES_GCM        __declspec(noinline)
 #    define FEATHER_TARGET_X86_AES_GCM_INLINE static __forceinline
 #    define FEATHER_TARGET_X86_AES            __declspec(noinline)
+#    define FEATHER_TARGET_X86_SSSE3          __declspec(noinline)
+#    define FEATHER_TARGET_X86_SSSE3_INLINE   static __forceinline
+#    define FEATHER_TARGET_X86_AVX2           __declspec(noinline)
+#    define FEATHER_TARGET_X86_AVX2_INLINE    static __forceinline
+#    define FEATHER_TARGET_X86_SHA            __declspec(noinline)
 #    define FEATHER_NOINLINE                  __declspec(noinline)
 #  else
-#    include <cpuid.h>
-#    include <emmintrin.h>
-#    include <tmmintrin.h>
-#    include <wmmintrin.h>
+#    if !defined(_MSC_VER)
+#      include <cpuid.h>
+#    endif
+#    include <immintrin.h>
 #    define FEATHER_TARGET_X86_AES_GCM        __attribute__((target("aes,pclmul,ssse3"), noinline))
-#    define FEATHER_TARGET_X86_AES_GCM_INLINE __attribute__((target("aes,pclmul,ssse3"), always_inline)) static inline
+#    define FEATHER_TARGET_X86_AES_GCM_INLINE static inline __attribute__((target("aes,pclmul,ssse3"), always_inline))
 #    define FEATHER_TARGET_X86_AES            __attribute__((target("aes"), noinline))
+#    define FEATHER_TARGET_X86_SSSE3          __attribute__((target("ssse3"), noinline))
+#    define FEATHER_TARGET_X86_SSSE3_INLINE   static inline __attribute__((target("ssse3"), always_inline))
+#    define FEATHER_TARGET_X86_AVX2           __attribute__((target("avx2"), noinline))
+#    define FEATHER_TARGET_X86_AVX2_INLINE    static inline __attribute__((target("avx2"), always_inline))
+#    define FEATHER_TARGET_X86_SHA            __attribute__((target("sha,sse4.1"), noinline))
 #    ifndef FEATHER_NOINLINE
 #      define FEATHER_NOINLINE __attribute__((noinline))
 #    endif
@@ -158,6 +174,10 @@ static inline uint32_t fc_rotr32(uint32_t x, unsigned n) {
 }
 #endif
 
+static inline uint64_t fc_rotr64(uint64_t x, unsigned n) {
+    return (x >> n) | (x << (64u - n));
+}
+
 static void fc_secure_wipe(void *ptr, size_t len) {
     if (ptr == NULL || len == 0u) {
         return;
@@ -216,19 +236,34 @@ static uint32_t fc_detect_caps_uncached(void) {
 #    elif defined(__APPLE__)
     uint32_t val = 0u;
     size_t sz = sizeof(val);
-    if (sysctlbyname("hw.optional.arm.FEAT_AES", &val, &sz, NULL, 0) == 0 && val != 0u) {
+    if (sysctlbyname("hw.optional.arm.FEAT_AES", &val, &sz, NULL, 0) == 0) {
+        if (val != 0u) caps |= FEATHER_CAP_ARM_AES;
+    }
+#      if defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_CRYPTO)
+    else {
         caps |= FEATHER_CAP_ARM_AES;
     }
+#      endif
     val = 0u;
     sz = sizeof(val);
-    if (sysctlbyname("hw.optional.arm.FEAT_PMULL", &val, &sz, NULL, 0) == 0 && val != 0u) {
+    if (sysctlbyname("hw.optional.arm.FEAT_PMULL", &val, &sz, NULL, 0) == 0) {
+        if (val != 0u) caps |= FEATHER_CAP_ARM_PMULL;
+    }
+#      if defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_CRYPTO)
+    else {
         caps |= FEATHER_CAP_ARM_PMULL;
     }
+#      endif
     val = 0u;
     sz = sizeof(val);
-    if (sysctlbyname("hw.optional.arm.FEAT_SHA256", &val, &sz, NULL, 0) == 0 && val != 0u) {
+    if (sysctlbyname("hw.optional.arm.FEAT_SHA256", &val, &sz, NULL, 0) == 0) {
+        if (val != 0u) caps |= FEATHER_CAP_ARM_SHA2;
+    }
+#      if defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO)
+    else {
         caps |= FEATHER_CAP_ARM_SHA2;
     }
+#      endif
 #    elif defined(_WIN32)
 #      ifndef PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE
 #        define PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE 30
@@ -239,6 +274,7 @@ static uint32_t fc_detect_caps_uncached(void) {
 #    endif
 #  endif
 #elif defined(__x86_64__) || defined(_M_X64)
+    caps |= FEATHER_CAP_X86_SSE2;
     uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
     uint32_t max_leaf = 0u;
 #  if defined(_MSC_VER)
@@ -271,6 +307,7 @@ static uint32_t fc_detect_caps_uncached(void) {
     if ((ecx & (1u << 25)) != 0u) {
         caps |= FEATHER_CAP_X86_AESNI;
     }
+    int has_sse41 = ((ecx & (1u << 19)) != 0u) ? 1 : 0;
 
     int os_avx = 0;
     if ((ecx & (1u << 27)) != 0u && (ecx & (1u << 28)) != 0u) {
@@ -301,7 +338,7 @@ static uint32_t fc_detect_caps_uncached(void) {
         if (os_avx && (ebx7 & (1u << 5)) != 0u) {
             caps |= FEATHER_CAP_X86_AVX2;
         }
-        if ((ebx7 & (1u << 29)) != 0u) {
+        if (has_sse41 && (ebx7 & (1u << 29)) != 0u) {
             caps |= FEATHER_CAP_X86_SHA;
         }
     }
@@ -336,8 +373,20 @@ FEATHER_CRYPTO_API uint32_t feather_crypto_caps(void) {
 }
 
 /* =========================================================================
- * Aligned Buffer Allocator & Secure Free
+ * Aligned Buffer Allocator, Wipeable Header Allocator & Secure Free
  * ========================================================================= */
+
+#define FC_WIPEABLE_MAGIC 0x4657495055424631ULL
+
+typedef union {
+    struct {
+        size_t size;
+        uint64_t magic;
+    } h;
+    uint8_t pad[16];
+} fc_wipeable_hdr_t;
+
+typedef char fc_assert_wipeable_hdr_size[(sizeof(fc_wipeable_hdr_t) == 16u) ? 1 : -1];
 
 FEATHER_CRYPTO_API void *feather_buf_alloc(size_t size) {
     if (size == 0u || size > (SIZE_MAX - 32u)) {
@@ -371,6 +420,36 @@ FEATHER_CRYPTO_API void feather_buf_wipe_free(void *ptr, size_t size) {
     }
     fc_secure_wipe(ptr, size);
     feather_buf_free(ptr);
+}
+
+FEATHER_CRYPTO_EXPORT void *feather_buf_alloc_wipeable(size_t size) {
+    if (size == 0u || size > (SIZE_MAX - 48u)) {
+        return NULL;
+    }
+    void *raw = feather_buf_alloc(size + sizeof(fc_wipeable_hdr_t));
+    if (raw == NULL) {
+        return NULL;
+    }
+    fc_wipeable_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.h.size = size;
+    hdr.h.magic = FC_WIPEABLE_MAGIC;
+    memcpy(raw, &hdr, sizeof(hdr));
+    return (uint8_t *)raw + sizeof(fc_wipeable_hdr_t);
+}
+
+FEATHER_CRYPTO_EXPORT void feather_buf_wipe_free_auto(void *ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+    uint8_t *raw = (uint8_t *)ptr - sizeof(fc_wipeable_hdr_t);
+    fc_wipeable_hdr_t hdr;
+    memcpy(&hdr, raw, sizeof(hdr));
+    if (hdr.h.magic == FC_WIPEABLE_MAGIC) {
+        fc_secure_wipe(ptr, hdr.h.size);
+        fc_secure_wipe(raw, sizeof(fc_wipeable_hdr_t));
+    }
+    feather_buf_free(raw);
 }
 
 /* =========================================================================
@@ -417,7 +496,7 @@ static const uint8_t kAesRcon[10] = {
 };
 
 static inline uint8_t aes_xtime(uint8_t x) {
-    return (uint8_t)((x << 1u) ^ ((x & 0x80u) ? 0x1bu : 0x00u));
+    return (uint8_t)((x << 1u) ^ (uint8_t)((0u - (unsigned)(x >> 7u)) & 0x1bu));
 }
 
 static uint32_t aes_sub_word(uint32_t w) {
@@ -448,7 +527,7 @@ static int32_t aes_expand_key(const uint8_t *key, size_t key_len, uint8_t rk_byt
 
     uint32_t w[60];
     for (uint32_t i = 0u; i < nk; i++) {
-        w[i] = fc_load_be32(key + i * 4u);
+        w[i] = fc_load_be32(key + (size_t)i * 4u);
     }
     uint32_t total_words = 4u * (nr + 1u);
     for (uint32_t i = nk; i < total_words; i++) {
@@ -462,7 +541,7 @@ static int32_t aes_expand_key(const uint8_t *key, size_t key_len, uint8_t rk_byt
     }
 
     for (uint32_t i = 0u; i < total_words; i++) {
-        fc_store_be32(rk_bytes + i * 4u, w[i]);
+        fc_store_be32(rk_bytes + (size_t)i * 4u, w[i]);
     }
     fc_secure_wipe(w, sizeof(w));
     *nr_out = nr;
@@ -483,7 +562,7 @@ static void aes_encrypt_block_sw(const uint8_t *rk, uint32_t nr, const uint8_t i
         t[8]  = kAesSbox[s[8]];  t[9]  = kAesSbox[s[13]]; t[10] = kAesSbox[s[2]];  t[11] = kAesSbox[s[7]];
         t[12] = kAesSbox[s[12]]; t[13] = kAesSbox[s[1]];  t[14] = kAesSbox[s[6]];  t[15] = kAesSbox[s[11]];
 
-        const uint8_t *rkp = rk + r * 16u;
+        const uint8_t *rkp = rk + (size_t)r * 16u;
         for (size_t c = 0u; c < 16u; c += 4u) {
             uint8_t a0 = t[c], a1 = t[c + 1u], a2 = t[c + 2u], a3 = t[c + 3u];
             uint8_t xr = (uint8_t)(a0 ^ a1 ^ a2 ^ a3);
@@ -494,7 +573,7 @@ static void aes_encrypt_block_sw(const uint8_t *rk, uint32_t nr, const uint8_t i
         }
     }
 
-    const uint8_t *last_rk = rk + nr * 16u;
+    const uint8_t *last_rk = rk + (size_t)nr * 16u;
     out[0]  = (uint8_t)(kAesSbox[s[0]]  ^ last_rk[0]);
     out[1]  = (uint8_t)(kAesSbox[s[5]]  ^ last_rk[1]);
     out[2]  = (uint8_t)(kAesSbox[s[10]] ^ last_rk[2]);
@@ -511,13 +590,16 @@ static void aes_encrypt_block_sw(const uint8_t *rk, uint32_t nr, const uint8_t i
     out[13] = (uint8_t)(kAesSbox[s[1]]  ^ last_rk[13]);
     out[14] = (uint8_t)(kAesSbox[s[6]]  ^ last_rk[14]);
     out[15] = (uint8_t)(kAesSbox[s[11]] ^ last_rk[15]);
+    fc_secure_wipe(s, sizeof(s));
 }
 
 /* =========================================================================
- * AES-GCM Context & Portable SW Fallback (4-bit Shoup GHASH)
+ * AES-GCM Context (H..H^8 + Precomputed Reflected & Karatsuba Tables)
+ * & Portable SW Fallback (4-bit Shoup GHASH)
  * ========================================================================= */
 
-#define FC_GCM_MAGIC 0x4647434Du
+#define FC_GCM_MAGIC    0x4647434Du
+#define FC_GCM_V2_MAGIC 0x46474332u
 
 typedef struct {
     uint8_t rk[240];
@@ -526,9 +608,21 @@ typedef struct {
     uint32_t magic;
     uint32_t flags;
     uint32_t reserved;
+} fc_aes_gcm_ctx_v1_t;
+
+typedef struct {
+    uint8_t rk[240];
+    uint8_t h_pow[8][16];
+    uint8_t h_prep[8][16];
+    uint8_t hpx[8][16];
+    uint32_t nr;
+    uint32_t magic;
+    uint32_t flags;
+    uint32_t reserved;
 } fc_aes_gcm_ctx_t;
 
-typedef char fc_assert_gcm_ctx_size[(sizeof(fc_aes_gcm_ctx_t) <= FEATHER_AES_GCM_CTX_SIZE) ? 1 : -1];
+typedef char fc_assert_gcm_v1_ctx_size[(sizeof(fc_aes_gcm_ctx_v1_t) == FEATHER_AES_GCM_CTX_SIZE) ? 1 : -1];
+typedef char fc_assert_gcm_v2_ctx_size[(sizeof(fc_aes_gcm_ctx_t) == FEATHER_AES_GCM_CTX_V2_SIZE) ? 1 : -1];
 
 static const uint16_t kGhashRed4[16] = {
     0x0000u, 0x1c20u, 0x3840u, 0x2460u, 0x7080u, 0x6ca0u, 0x48c0u, 0x54e0u,
@@ -545,16 +639,29 @@ static void ghash_gf128_mul_sw(const uint8_t a[16], const uint8_t b[16], uint8_t
     for (size_t byte_i = 0u; byte_i < 16u; byte_i++) {
         uint8_t byte_val = a[byte_i];
         for (int bit = 7; bit >= 0; bit--) {
-            uint64_t mask = -(uint64_t)((byte_val >> bit) & 1u);
+            uint64_t mask = 0ULL - (uint64_t)((byte_val >> bit) & 1u);
             z_hi ^= v_hi & mask;
             z_lo ^= v_lo & mask;
-            uint64_t lsb = -(v_lo & 1ULL);
+            uint64_t lsb = 0ULL - (v_lo & 1ULL);
             v_lo = (v_lo >> 1u) | (v_hi << 63u);
             v_hi = (v_hi >> 1u) ^ (lsb & 0xE100000000000000ULL);
         }
     }
     fc_store_be64(out, z_hi);
     fc_store_be64(out + 8u, z_lo);
+}
+
+static void ghash_prep_h_entry(const uint8_t h_bytes[16], uint8_t h_prep_out[16], uint8_t hpx_out[16]) {
+    uint64_t h1 = fc_load_be64(h_bytes);
+    uint64_t h0 = fc_load_be64(h_bytes + 8u);
+    uint64_t mask = 0ULL - (h1 >> 63u);
+    uint64_t r1 = ((h1 << 1u) | (h0 >> 63u)) ^ (mask & 0xC200000000000000ULL);
+    uint64_t r0 = (h0 << 1u) ^ (mask & 1ULL);
+    uint64_t rx = r0 ^ r1;
+    fc_store_le64(h_prep_out, r0);
+    fc_store_le64(h_prep_out + 8u, r1);
+    fc_store_le64(hpx_out, rx);
+    fc_store_le64(hpx_out + 8u, rx);
 }
 
 typedef struct {
@@ -572,7 +679,7 @@ static void ghash_build_tbl4(fc_ghash_tbl4_t *tbl, const uint8_t h[16]) {
     for (size_t step = 4u; step >= 1u; step >>= 1u) {
         uint64_t p_hi = tbl->hi[step << 1u];
         uint64_t p_lo = tbl->lo[step << 1u];
-        uint64_t lsb = -(p_lo & 1ULL);
+        uint64_t lsb = 0ULL - (p_lo & 1ULL);
         tbl->lo[step] = (p_lo >> 1u) | (p_hi << 63u);
         tbl->hi[step] = (p_hi >> 1u) ^ (lsb & 0xE100000000000000ULL);
     }
@@ -593,7 +700,7 @@ static void ghash_mul_tbl4(const fc_ghash_tbl4_t *tbl, uint64_t *y_hi, uint64_t 
     for (int w = 0; w < 2; w++) {
         uint64_t word = x[w];
         for (int i = 0; i < 16; i++) {
-            uint64_t nib = (word >> (i * 4)) & 0xFULL;
+            uint64_t nib = (word >> (unsigned)(i * 4)) & 0xFULL;
             uint64_t rem = z_lo & 0xFULL;
             z_lo = (z_lo >> 4u) | (z_hi << 60u);
             z_hi = (z_hi >> 4u) ^ ((uint64_t)kGhashRed4[rem] << 48u);
@@ -622,6 +729,7 @@ static void ghash_update_sw(const fc_ghash_tbl4_t *tbl, uint64_t *y_hi, uint64_t
         *y_hi ^= fc_load_be64(pad);
         *y_lo ^= fc_load_be64(pad + 8u);
         ghash_mul_tbl4(tbl, y_hi, y_lo);
+        fc_secure_wipe(pad, sizeof(pad));
     }
 }
 
@@ -632,7 +740,10 @@ static int32_t aes_gcm_exec_sw(const fc_aes_gcm_ctx_t *ctx, const uint8_t *nonce
     fc_ghash_tbl4_t tbl;
     ghash_build_tbl4(&tbl, ctx->h_pow[0]);
 
-    uint8_t j0[16], s0[16];
+    uint8_t j0[16], s0[16], ctr[16], ks[16], expected[16];
+    memset(ks, 0, sizeof(ks));
+    memset(expected, 0, sizeof(expected));
+
     if (nonce_len == 12u) {
         memcpy(j0, nonce, 12u);
         j0[12] = 0u; j0[13] = 0u; j0[14] = 0u; j0[15] = 1u;
@@ -651,10 +762,10 @@ static int32_t aes_gcm_exec_sw(const fc_aes_gcm_ctx_t *ctx, const uint8_t *nonce
         ghash_update_sw(&tbl, &y_hi, &y_lo, aad, aad_len);
     }
 
-    uint8_t ctr[16];
     memcpy(ctr, j0, 16u);
     uint32_t c32 = fc_load_be32(ctr + 12u) + 1u;
 
+    int32_t rc = FEATHER_CRYPTO_OK;
     if (!encrypt) {
         if (len > 0u) {
             ghash_update_sw(&tbl, &y_hi, &y_lo, in, len);
@@ -663,17 +774,16 @@ static int32_t aes_gcm_exec_sw(const fc_aes_gcm_ctx_t *ctx, const uint8_t *nonce
         y_lo ^= (uint64_t)len * 8ULL;
         ghash_mul_tbl4(&tbl, &y_hi, &y_lo);
 
-        uint8_t expected[16];
         fc_store_be64(expected, y_hi ^ fc_load_be64(s0));
         fc_store_be64(expected + 8u, y_lo ^ fc_load_be64(s0 + 8u));
         if (!fc_ct_memeq(expected, tag_io, 16u)) {
-            return FEATHER_CRYPTO_ERR_AUTH_FAILED;
+            rc = FEATHER_CRYPTO_ERR_AUTH_FAILED;
+            goto cleanup;
         }
     }
 
     size_t off = 0u;
     while (off < len) {
-        uint8_t ks[16];
         fc_store_be32(ctr + 12u, c32);
         c32++;
         aes_encrypt_block_sw(ctx->rk, ctx->nr, ctr, ks);
@@ -691,6 +801,7 @@ static int32_t aes_gcm_exec_sw(const fc_aes_gcm_ctx_t *ctx, const uint8_t *nonce
                 memcpy(pad, out + off, take);
                 y_hi ^= fc_load_be64(pad);
                 y_lo ^= fc_load_be64(pad + 8u);
+                fc_secure_wipe(pad, sizeof(pad));
             }
             ghash_mul_tbl4(&tbl, &y_hi, &y_lo);
         }
@@ -704,11 +815,19 @@ static int32_t aes_gcm_exec_sw(const fc_aes_gcm_ctx_t *ctx, const uint8_t *nonce
         fc_store_be64(tag_io, y_hi ^ fc_load_be64(s0));
         fc_store_be64(tag_io + 8u, y_lo ^ fc_load_be64(s0 + 8u));
     }
-    return FEATHER_CRYPTO_OK;
+
+cleanup:
+    fc_secure_wipe(&tbl, sizeof(tbl));
+    fc_secure_wipe(j0, sizeof(j0));
+    fc_secure_wipe(s0, sizeof(s0));
+    fc_secure_wipe(ctr, sizeof(ctr));
+    fc_secure_wipe(ks, sizeof(ks));
+    fc_secure_wipe(expected, sizeof(expected));
+    return rc;
 }
 
 /* =========================================================================
- * ARMv8 Crypto Extension (AES + PMULL) Hardware Backend
+ * ARMv8 Crypto Extension (8-way Pipelined AES + PMULL) Hardware Backend
  * ========================================================================= */
 
 #if FEATHER_ARM64_INTRINSICS
@@ -716,16 +835,6 @@ static int32_t aes_gcm_exec_sw(const fc_aes_gcm_ctx_t *ctx, const uint8_t *nonce
 FEATHER_TARGET_ARM_CRYPTO_INLINE uint64x2_t arm_bswap128(uint8x16_t v) {
     uint8x16_t r = vrev64q_u8(v);
     return vreinterpretq_u64_u8(vextq_u8(r, r, 8));
-}
-
-FEATHER_TARGET_ARM_CRYPTO_INLINE uint64x2_t arm_ghash_prep_h(const uint8_t h_bytes[16]) {
-    uint64x2_t h = arm_bswap128(vld1q_u8(h_bytes));
-    uint64_t h0 = vgetq_lane_u64(h, 0);
-    uint64_t h1 = vgetq_lane_u64(h, 1);
-    uint64_t mask = -(h1 >> 63u);
-    uint64_t r1 = ((h1 << 1u) | (h0 >> 63u)) ^ (mask & 0xC200000000000000ULL);
-    uint64_t r0 = (h0 << 1u) ^ (mask & 1ULL);
-    return vcombine_u64(vcreate_u64(r0), vcreate_u64(r1));
 }
 
 /* Two-step Montgomery reduction modulo t^128 + t^127 + t^126 + t^121 + 1. */
@@ -738,18 +847,18 @@ FEATHER_TARGET_ARM_CRYPTO_INLINE uint64x2_t arm_ghash_reduce(uint64x2_t w_lo, ui
     return veorq_u64(w_hi, t2);
 }
 
-FEATHER_TARGET_ARM_CRYPTO_INLINE uint64x2_t arm_ghash_mul1(uint64x2_t y, uint64x2_t h) {
-    poly64_t y0 = (poly64_t)vgetq_lane_u64(y, 0);
-    poly64_t y1 = (poly64_t)vgetq_lane_u64(y, 1);
-    poly64_t h0 = (poly64_t)vgetq_lane_u64(h, 0);
-    poly64_t h1 = (poly64_t)vgetq_lane_u64(h, 1);
+#define ARM_PMULL_LO(a_u64, h_p64) \
+    vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64((a_u64)), 0), vgetq_lane_p64((h_p64), 0)))
+#define ARM_PMULL_HI(a_u64, h_p64) \
+    vreinterpretq_u64_p128(vmull_high_p64(vreinterpretq_p64_u64((a_u64)), (h_p64)))
+#define ARM_PMULL_KAR(a_u64, hpx_p64) \
+    vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(veorq_u64((a_u64), vextq_u64((a_u64), (a_u64), 1))), 0), (hpx_p64)))
 
-    uint64x2_t lo = vreinterpretq_u64_p128(vmull_p64(y0, h0));
-    uint64x2_t hi = vreinterpretq_u64_p128(vmull_p64(y1, h1));
-    uint64x2_t mid = vreinterpretq_u64_p128(vmull_p64((poly64_t)((uint64_t)y0 ^ (uint64_t)y1),
-                                                      (poly64_t)((uint64_t)h0 ^ (uint64_t)h1)));
-    mid = veorq_u64(mid, veorq_u64(lo, hi));
-
+FEATHER_TARGET_ARM_CRYPTO_INLINE uint64x2_t arm_ghash_mul1(uint64x2_t y, poly64x2_t h1, poly64_t hpx1) {
+    uint64x2_t lo  = ARM_PMULL_LO(y, h1);
+    uint64x2_t hi  = ARM_PMULL_HI(y, h1);
+    uint64x2_t kar = ARM_PMULL_KAR(y, hpx1);
+    uint64x2_t mid = veorq_u64(kar, veorq_u64(lo, hi));
     uint64x2_t zero = vdupq_n_u64(0ULL);
     return arm_ghash_reduce(veorq_u64(lo, vextq_u64(zero, mid, 1)),
                             veorq_u64(hi, vextq_u64(mid, zero, 1)));
@@ -757,34 +866,24 @@ FEATHER_TARGET_ARM_CRYPTO_INLINE uint64x2_t arm_ghash_mul1(uint64x2_t y, uint64x
 
 FEATHER_TARGET_ARM_CRYPTO_INLINE uint64x2_t arm_ghash_mul4(
     uint64x2_t y, uint64x2_t x0, uint64x2_t x1, uint64x2_t x2, uint64x2_t x3,
-    uint64x2_t h1, uint64x2_t h2, uint64x2_t h3, uint64x2_t h4
+    const poly64x2_t hp[8], const poly64_t hpx[8]
 ) {
     uint64x2_t a0 = veorq_u64(y, x0);
-    uint64_t a0l = vgetq_lane_u64(a0, 0), a0h = vgetq_lane_u64(a0, 1);
-    uint64_t x1l = vgetq_lane_u64(x1, 0), x1h = vgetq_lane_u64(x1, 1);
-    uint64_t x2l = vgetq_lane_u64(x2, 0), x2h = vgetq_lane_u64(x2, 1);
-    uint64_t x3l = vgetq_lane_u64(x3, 0), x3h = vgetq_lane_u64(x3, 1);
+    uint64x2_t lo  = ARM_PMULL_LO(a0, hp[3]);
+    uint64x2_t hi  = ARM_PMULL_HI(a0, hp[3]);
+    uint64x2_t kar = ARM_PMULL_KAR(a0, hpx[3]);
 
-    uint64_t h4l = vgetq_lane_u64(h4, 0), h4h = vgetq_lane_u64(h4, 1);
-    uint64_t h3l = vgetq_lane_u64(h3, 0), h3h = vgetq_lane_u64(h3, 1);
-    uint64_t h2l = vgetq_lane_u64(h2, 0), h2h = vgetq_lane_u64(h2, 1);
-    uint64_t h1l = vgetq_lane_u64(h1, 0), h1h = vgetq_lane_u64(h1, 1);
+    lo  = veorq_u64(lo,  ARM_PMULL_LO(x1, hp[2]));
+    hi  = veorq_u64(hi,  ARM_PMULL_HI(x1, hp[2]));
+    kar = veorq_u64(kar, ARM_PMULL_KAR(x1, hpx[2]));
 
-    uint64x2_t lo  = vreinterpretq_u64_p128(vmull_p64((poly64_t)a0l, (poly64_t)h4l));
-    uint64x2_t hi  = vreinterpretq_u64_p128(vmull_p64((poly64_t)a0h, (poly64_t)h4h));
-    uint64x2_t kar = vreinterpretq_u64_p128(vmull_p64((poly64_t)(a0l ^ a0h), (poly64_t)(h4l ^ h4h)));
+    lo  = veorq_u64(lo,  ARM_PMULL_LO(x2, hp[1]));
+    hi  = veorq_u64(hi,  ARM_PMULL_HI(x2, hp[1]));
+    kar = veorq_u64(kar, ARM_PMULL_KAR(x2, hpx[1]));
 
-    lo  = veorq_u64(lo,  vreinterpretq_u64_p128(vmull_p64((poly64_t)x1l, (poly64_t)h3l)));
-    hi  = veorq_u64(hi,  vreinterpretq_u64_p128(vmull_p64((poly64_t)x1h, (poly64_t)h3h)));
-    kar = veorq_u64(kar, vreinterpretq_u64_p128(vmull_p64((poly64_t)(x1l ^ x1h), (poly64_t)(h3l ^ h3h))));
-
-    lo  = veorq_u64(lo,  vreinterpretq_u64_p128(vmull_p64((poly64_t)x2l, (poly64_t)h2l)));
-    hi  = veorq_u64(hi,  vreinterpretq_u64_p128(vmull_p64((poly64_t)x2h, (poly64_t)h2h)));
-    kar = veorq_u64(kar, vreinterpretq_u64_p128(vmull_p64((poly64_t)(x2l ^ x2h), (poly64_t)(h2l ^ h2h))));
-
-    lo  = veorq_u64(lo,  vreinterpretq_u64_p128(vmull_p64((poly64_t)x3l, (poly64_t)h1l)));
-    hi  = veorq_u64(hi,  vreinterpretq_u64_p128(vmull_p64((poly64_t)x3h, (poly64_t)h1h)));
-    kar = veorq_u64(kar, vreinterpretq_u64_p128(vmull_p64((poly64_t)(x3l ^ x3h), (poly64_t)(h1l ^ h1h))));
+    lo  = veorq_u64(lo,  ARM_PMULL_LO(x3, hp[0]));
+    hi  = veorq_u64(hi,  ARM_PMULL_HI(x3, hp[0]));
+    kar = veorq_u64(kar, ARM_PMULL_KAR(x3, hpx[0]));
 
     uint64x2_t mid = veorq_u64(kar, veorq_u64(lo, hi));
     uint64x2_t zero = vdupq_n_u64(0ULL);
@@ -792,22 +891,85 @@ FEATHER_TARGET_ARM_CRYPTO_INLINE uint64x2_t arm_ghash_mul4(
                             veorq_u64(hi, vextq_u64(mid, zero, 1)));
 }
 
+FEATHER_TARGET_ARM_CRYPTO_INLINE uint64x2_t arm_ghash_mul8(
+    uint64x2_t y,
+    uint64x2_t x0, uint64x2_t x1, uint64x2_t x2, uint64x2_t x3,
+    uint64x2_t x4, uint64x2_t x5, uint64x2_t x6, uint64x2_t x7,
+    const poly64x2_t hp[8], const poly64_t hpx[8]
+) {
+    uint64x2_t a0 = veorq_u64(y, x0);
+    uint64x2_t lo  = ARM_PMULL_LO(a0, hp[7]);
+    uint64x2_t hi  = ARM_PMULL_HI(a0, hp[7]);
+    uint64x2_t kar = ARM_PMULL_KAR(a0, hpx[7]);
+
+    lo  = veorq_u64(lo,  ARM_PMULL_LO(x1, hp[6]));
+    hi  = veorq_u64(hi,  ARM_PMULL_HI(x1, hp[6]));
+    kar = veorq_u64(kar, ARM_PMULL_KAR(x1, hpx[6]));
+
+    lo  = veorq_u64(lo,  ARM_PMULL_LO(x2, hp[5]));
+    hi  = veorq_u64(hi,  ARM_PMULL_HI(x2, hp[5]));
+    kar = veorq_u64(kar, ARM_PMULL_KAR(x2, hpx[5]));
+
+    lo  = veorq_u64(lo,  ARM_PMULL_LO(x3, hp[4]));
+    hi  = veorq_u64(hi,  ARM_PMULL_HI(x3, hp[4]));
+    kar = veorq_u64(kar, ARM_PMULL_KAR(x3, hpx[4]));
+
+    lo  = veorq_u64(lo,  ARM_PMULL_LO(x4, hp[3]));
+    hi  = veorq_u64(hi,  ARM_PMULL_HI(x4, hp[3]));
+    kar = veorq_u64(kar, ARM_PMULL_KAR(x4, hpx[3]));
+
+    lo  = veorq_u64(lo,  ARM_PMULL_LO(x5, hp[2]));
+    hi  = veorq_u64(hi,  ARM_PMULL_HI(x5, hp[2]));
+    kar = veorq_u64(kar, ARM_PMULL_KAR(x5, hpx[2]));
+
+    lo  = veorq_u64(lo,  ARM_PMULL_LO(x6, hp[1]));
+    hi  = veorq_u64(hi,  ARM_PMULL_HI(x6, hp[1]));
+    kar = veorq_u64(kar, ARM_PMULL_KAR(x6, hpx[1]));
+
+    lo  = veorq_u64(lo,  ARM_PMULL_LO(x7, hp[0]));
+    hi  = veorq_u64(hi,  ARM_PMULL_HI(x7, hp[0]));
+    kar = veorq_u64(kar, ARM_PMULL_KAR(x7, hpx[0]));
+
+    uint64x2_t mid = veorq_u64(kar, veorq_u64(lo, hi));
+    uint64x2_t zero = vdupq_n_u64(0ULL);
+    return arm_ghash_reduce(veorq_u64(lo, vextq_u64(zero, mid, 1)),
+                            veorq_u64(hi, vextq_u64(mid, zero, 1)));
+}
+
+#undef ARM_PMULL_LO
+#undef ARM_PMULL_HI
+#undef ARM_PMULL_KAR
+
 FEATHER_TARGET_ARM_CRYPTO_INLINE uint64x2_t arm_ghash_bytes(
-    uint64x2_t y, uint64x2_t h1, uint64x2_t h2, uint64x2_t h3, uint64x2_t h4,
+    uint64x2_t y, const poly64x2_t hp[8], const poly64_t hpx[8],
     const uint8_t *data, size_t len
 ) {
-    while (len >= 64u) {
-        y = arm_ghash_mul4(y,
-                           arm_bswap128(vld1q_u8(data)),
+    while (len >= 128u) {
+        y = arm_ghash_mul8(y,
+                           arm_bswap128(vld1q_u8(data + 0u)),
                            arm_bswap128(vld1q_u8(data + 16u)),
                            arm_bswap128(vld1q_u8(data + 32u)),
                            arm_bswap128(vld1q_u8(data + 48u)),
-                           h1, h2, h3, h4);
+                           arm_bswap128(vld1q_u8(data + 64u)),
+                           arm_bswap128(vld1q_u8(data + 80u)),
+                           arm_bswap128(vld1q_u8(data + 96u)),
+                           arm_bswap128(vld1q_u8(data + 112u)),
+                           hp, hpx);
+        data += 128u;
+        len -= 128u;
+    }
+    while (len >= 64u) {
+        y = arm_ghash_mul4(y,
+                           arm_bswap128(vld1q_u8(data + 0u)),
+                           arm_bswap128(vld1q_u8(data + 16u)),
+                           arm_bswap128(vld1q_u8(data + 32u)),
+                           arm_bswap128(vld1q_u8(data + 48u)),
+                           hp, hpx);
         data += 64u;
         len -= 64u;
     }
     while (len >= 16u) {
-        y = arm_ghash_mul1(veorq_u64(y, arm_bswap128(vld1q_u8(data))), h1);
+        y = arm_ghash_mul1(veorq_u64(y, arm_bswap128(vld1q_u8(data))), hp[0], hpx[0]);
         data += 16u;
         len -= 16u;
     }
@@ -815,7 +977,8 @@ FEATHER_TARGET_ARM_CRYPTO_INLINE uint64x2_t arm_ghash_bytes(
         uint8_t pad[16];
         memset(pad, 0, sizeof(pad));
         memcpy(pad, data, len);
-        y = arm_ghash_mul1(veorq_u64(y, arm_bswap128(vld1q_u8(pad))), h1);
+        y = arm_ghash_mul1(veorq_u64(y, arm_bswap128(vld1q_u8(pad))), hp[0], hpx[0]);
+        fc_secure_wipe(pad, sizeof(pad));
     }
     return y;
 }
@@ -847,8 +1010,49 @@ FEATHER_TARGET_ARM_CRYPTO_INLINE void arm_aes_enc4(
     *s3 = veorq_u8(vaeseq_u8(b3, k_pen), k_end);
 }
 
+FEATHER_TARGET_ARM_CRYPTO_INLINE void arm_aes_enc8(
+    const uint8x16_t *rk, uint32_t nr,
+    uint8x16_t *s0, uint8x16_t *s1, uint8x16_t *s2, uint8x16_t *s3,
+    uint8x16_t *s4, uint8x16_t *s5, uint8x16_t *s6, uint8x16_t *s7
+) {
+    uint8x16_t b0 = *s0, b1 = *s1, b2 = *s2, b3 = *s3;
+    uint8x16_t b4 = *s4, b5 = *s5, b6 = *s6, b7 = *s7;
+    for (uint32_t r = 0u; r < nr - 1u; r++) {
+        uint8x16_t k = rk[r];
+        b0 = vaesmcq_u8(vaeseq_u8(b0, k));
+        b1 = vaesmcq_u8(vaeseq_u8(b1, k));
+        b2 = vaesmcq_u8(vaeseq_u8(b2, k));
+        b3 = vaesmcq_u8(vaeseq_u8(b3, k));
+        b4 = vaesmcq_u8(vaeseq_u8(b4, k));
+        b5 = vaesmcq_u8(vaeseq_u8(b5, k));
+        b6 = vaesmcq_u8(vaeseq_u8(b6, k));
+        b7 = vaesmcq_u8(vaeseq_u8(b7, k));
+    }
+    uint8x16_t k_pen = rk[nr - 1u];
+    uint8x16_t k_end = rk[nr];
+    *s0 = veorq_u8(vaeseq_u8(b0, k_pen), k_end);
+    *s1 = veorq_u8(vaeseq_u8(b1, k_pen), k_end);
+    *s2 = veorq_u8(vaeseq_u8(b2, k_pen), k_end);
+    *s3 = veorq_u8(vaeseq_u8(b3, k_pen), k_end);
+    *s4 = veorq_u8(vaeseq_u8(b4, k_pen), k_end);
+    *s5 = veorq_u8(vaeseq_u8(b5, k_pen), k_end);
+    *s6 = veorq_u8(vaeseq_u8(b6, k_pen), k_end);
+    *s7 = veorq_u8(vaeseq_u8(b7, k_pen), k_end);
+}
+
 FEATHER_TARGET_ARM_CRYPTO_INLINE uint8x16_t arm_set_gcm_ctr(uint8x16_t base, uint32_t c32) {
     return vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(c32), vreinterpretq_u32_u8(base), 3));
+}
+
+FEATHER_TARGET_ARM_CRYPTO
+static void arm_aes_encrypt_block_single(const uint8_t rk_bytes[240], uint32_t nr,
+                                         const uint8_t in[16], uint8_t out[16]) {
+    uint8x16_t rk[15];
+    for (uint32_t r = 0u; r <= nr; r++) {
+        rk[r] = vld1q_u8(rk_bytes + (size_t)r * 16u);
+    }
+    vst1q_u8(out, arm_aes_enc1(rk, nr, vld1q_u8(in)));
+    fc_secure_wipe(rk, sizeof(rk));
 }
 
 FEATHER_TARGET_ARM_CRYPTO
@@ -860,22 +1064,28 @@ static int32_t arm_aes_gcm_exec_ctx(const fc_aes_gcm_ctx_t *ctx,
     uint8x16_t rk[15];
     uint32_t nr = ctx->nr;
     for (uint32_t r = 0u; r <= nr; r++) {
-        rk[r] = vld1q_u8(ctx->rk + r * 16u);
+        rk[r] = vld1q_u8(ctx->rk + (size_t)r * 16u);
     }
 
-    uint64x2_t h1 = arm_ghash_prep_h(ctx->h_pow[0]);
-    uint64x2_t h2 = arm_ghash_prep_h(ctx->h_pow[1]);
-    uint64x2_t h3 = arm_ghash_prep_h(ctx->h_pow[2]);
-    uint64x2_t h4 = arm_ghash_prep_h(ctx->h_pow[3]);
+    poly64x2_t hp[8];
+    poly64_t hpx[8];
+    for (int i = 0; i < 8; i++) {
+        hp[i] = vreinterpretq_p64_u8(vld1q_u8(ctx->h_prep[i]));
+        hpx[i] = (poly64_t)fc_load_le64(ctx->hpx[i]);
+    }
 
-    uint8_t j0_bytes[16];
+    uint8_t j0_bytes[16], expected[16], ks_bytes[16], pad[16];
+    memset(expected, 0, sizeof(expected));
+    memset(ks_bytes, 0, sizeof(ks_bytes));
+    memset(pad, 0, sizeof(pad));
+
     if (nonce_len == 12u) {
         memcpy(j0_bytes, nonce, 12u);
         j0_bytes[12] = 0u; j0_bytes[13] = 0u; j0_bytes[14] = 0u; j0_bytes[15] = 1u;
     } else {
-        uint64x2_t jy = arm_ghash_bytes(vdupq_n_u64(0ULL), h1, h2, h3, h4, nonce, nonce_len);
+        uint64x2_t jy = arm_ghash_bytes(vdupq_n_u64(0ULL), hp, hpx, nonce, nonce_len);
         uint64x2_t jlen = vcombine_u64(vcreate_u64((uint64_t)nonce_len * 8ULL), vcreate_u64(0ULL));
-        jy = arm_ghash_mul1(veorq_u64(jy, jlen), h1);
+        jy = arm_ghash_mul1(veorq_u64(jy, jlen), hp[0], hpx[0]);
         vst1q_u8(j0_bytes, vreinterpretq_u8_u64(arm_bswap128(vreinterpretq_u8_u64(jy))));
     }
 
@@ -885,27 +1095,64 @@ static int32_t arm_aes_gcm_exec_ctx(const fc_aes_gcm_ctx_t *ctx,
 
     uint64x2_t y = vdupq_n_u64(0ULL);
     if (aad_len > 0u) {
-        y = arm_ghash_bytes(y, h1, h2, h3, h4, aad, aad_len);
+        y = arm_ghash_bytes(y, hp, hpx, aad, aad_len);
     }
 
+    int32_t rc = FEATHER_CRYPTO_OK;
     if (!encrypt) {
         /* Authenticate ciphertext completely BEFORE modifying out. */
         if (len > 0u) {
-            y = arm_ghash_bytes(y, h1, h2, h3, h4, in, len);
+            y = arm_ghash_bytes(y, hp, hpx, in, len);
         }
         uint64x2_t len_blk = vcombine_u64(vcreate_u64((uint64_t)len * 8ULL),
                                           vcreate_u64((uint64_t)aad_len * 8ULL));
-        y = arm_ghash_mul1(veorq_u64(y, len_blk), h1);
+        y = arm_ghash_mul1(veorq_u64(y, len_blk), hp[0], hpx[0]);
 
-        uint8_t expected[16];
         vst1q_u8(expected, veorq_u8(vreinterpretq_u8_u64(arm_bswap128(vreinterpretq_u8_u64(y))), s0));
         if (!fc_ct_memeq(expected, tag_io, 16u)) {
-            return FEATHER_CRYPTO_ERR_AUTH_FAILED;
+            rc = FEATHER_CRYPTO_ERR_AUTH_FAILED;
+            goto cleanup;
         }
     }
 
     size_t off = 0u;
     if (encrypt) {
+        while (off + 128u <= len) {
+            uint8x16_t k0 = arm_set_gcm_ctr(j0, c32);
+            uint8x16_t k1 = arm_set_gcm_ctr(j0, c32 + 1u);
+            uint8x16_t k2 = arm_set_gcm_ctr(j0, c32 + 2u);
+            uint8x16_t k3 = arm_set_gcm_ctr(j0, c32 + 3u);
+            uint8x16_t k4 = arm_set_gcm_ctr(j0, c32 + 4u);
+            uint8x16_t k5 = arm_set_gcm_ctr(j0, c32 + 5u);
+            uint8x16_t k6 = arm_set_gcm_ctr(j0, c32 + 6u);
+            uint8x16_t k7 = arm_set_gcm_ctr(j0, c32 + 7u);
+            c32 += 8u;
+            arm_aes_enc8(rk, nr, &k0, &k1, &k2, &k3, &k4, &k5, &k6, &k7);
+
+            uint8x16_t c0 = veorq_u8(vld1q_u8(in + off + 0u),   k0);
+            uint8x16_t c1 = veorq_u8(vld1q_u8(in + off + 16u),  k1);
+            uint8x16_t c2 = veorq_u8(vld1q_u8(in + off + 32u),  k2);
+            uint8x16_t c3 = veorq_u8(vld1q_u8(in + off + 48u),  k3);
+            uint8x16_t c4 = veorq_u8(vld1q_u8(in + off + 64u),  k4);
+            uint8x16_t c5 = veorq_u8(vld1q_u8(in + off + 80u),  k5);
+            uint8x16_t c6 = veorq_u8(vld1q_u8(in + off + 96u),  k6);
+            uint8x16_t c7 = veorq_u8(vld1q_u8(in + off + 112u), k7);
+
+            vst1q_u8(out + off + 0u,   c0);
+            vst1q_u8(out + off + 16u,  c1);
+            vst1q_u8(out + off + 32u,  c2);
+            vst1q_u8(out + off + 48u,  c3);
+            vst1q_u8(out + off + 64u,  c4);
+            vst1q_u8(out + off + 80u,  c5);
+            vst1q_u8(out + off + 96u,  c6);
+            vst1q_u8(out + off + 112u, c7);
+
+            y = arm_ghash_mul8(y,
+                               arm_bswap128(c0), arm_bswap128(c1), arm_bswap128(c2), arm_bswap128(c3),
+                               arm_bswap128(c4), arm_bswap128(c5), arm_bswap128(c6), arm_bswap128(c7),
+                               hp, hpx);
+            off += 128u;
+        }
         while (off + 64u <= len) {
             uint8x16_t k0 = arm_set_gcm_ctr(j0, c32);
             uint8x16_t k1 = arm_set_gcm_ctr(j0, c32 + 1u);
@@ -914,21 +1161,43 @@ static int32_t arm_aes_gcm_exec_ctx(const fc_aes_gcm_ctx_t *ctx,
             c32 += 4u;
             arm_aes_enc4(rk, nr, &k0, &k1, &k2, &k3);
 
-            uint8x16_t c0 = veorq_u8(vld1q_u8(in + off), k0);
+            uint8x16_t c0 = veorq_u8(vld1q_u8(in + off + 0u),  k0);
             uint8x16_t c1 = veorq_u8(vld1q_u8(in + off + 16u), k1);
             uint8x16_t c2 = veorq_u8(vld1q_u8(in + off + 32u), k2);
             uint8x16_t c3 = veorq_u8(vld1q_u8(in + off + 48u), k3);
 
-            vst1q_u8(out + off, c0);
+            vst1q_u8(out + off + 0u,  c0);
             vst1q_u8(out + off + 16u, c1);
             vst1q_u8(out + off + 32u, c2);
             vst1q_u8(out + off + 48u, c3);
 
             y = arm_ghash_mul4(y, arm_bswap128(c0), arm_bswap128(c1), arm_bswap128(c2), arm_bswap128(c3),
-                               h1, h2, h3, h4);
+                               hp, hpx);
             off += 64u;
         }
     } else {
+        while (off + 128u <= len) {
+            uint8x16_t k0 = arm_set_gcm_ctr(j0, c32);
+            uint8x16_t k1 = arm_set_gcm_ctr(j0, c32 + 1u);
+            uint8x16_t k2 = arm_set_gcm_ctr(j0, c32 + 2u);
+            uint8x16_t k3 = arm_set_gcm_ctr(j0, c32 + 3u);
+            uint8x16_t k4 = arm_set_gcm_ctr(j0, c32 + 4u);
+            uint8x16_t k5 = arm_set_gcm_ctr(j0, c32 + 5u);
+            uint8x16_t k6 = arm_set_gcm_ctr(j0, c32 + 6u);
+            uint8x16_t k7 = arm_set_gcm_ctr(j0, c32 + 7u);
+            c32 += 8u;
+            arm_aes_enc8(rk, nr, &k0, &k1, &k2, &k3, &k4, &k5, &k6, &k7);
+
+            vst1q_u8(out + off + 0u,   veorq_u8(vld1q_u8(in + off + 0u),   k0));
+            vst1q_u8(out + off + 16u,  veorq_u8(vld1q_u8(in + off + 16u),  k1));
+            vst1q_u8(out + off + 32u,  veorq_u8(vld1q_u8(in + off + 32u),  k2));
+            vst1q_u8(out + off + 48u,  veorq_u8(vld1q_u8(in + off + 48u),  k3));
+            vst1q_u8(out + off + 64u,  veorq_u8(vld1q_u8(in + off + 64u),  k4));
+            vst1q_u8(out + off + 80u,  veorq_u8(vld1q_u8(in + off + 80u),  k5));
+            vst1q_u8(out + off + 96u,  veorq_u8(vld1q_u8(in + off + 96u),  k6));
+            vst1q_u8(out + off + 112u, veorq_u8(vld1q_u8(in + off + 112u), k7));
+            off += 128u;
+        }
         while (off + 64u <= len) {
             uint8x16_t k0 = arm_set_gcm_ctr(j0, c32);
             uint8x16_t k1 = arm_set_gcm_ctr(j0, c32 + 1u);
@@ -937,7 +1206,7 @@ static int32_t arm_aes_gcm_exec_ctx(const fc_aes_gcm_ctx_t *ctx,
             c32 += 4u;
             arm_aes_enc4(rk, nr, &k0, &k1, &k2, &k3);
 
-            vst1q_u8(out + off,       veorq_u8(vld1q_u8(in + off), k0));
+            vst1q_u8(out + off + 0u,  veorq_u8(vld1q_u8(in + off + 0u),  k0));
             vst1q_u8(out + off + 16u, veorq_u8(vld1q_u8(in + off + 16u), k1));
             vst1q_u8(out + off + 32u, veorq_u8(vld1q_u8(in + off + 32u), k2));
             vst1q_u8(out + off + 48u, veorq_u8(vld1q_u8(in + off + 48u), k3));
@@ -951,14 +1220,12 @@ static int32_t arm_aes_gcm_exec_ctx(const fc_aes_gcm_ctx_t *ctx,
         uint8x16_t blk = veorq_u8(vld1q_u8(in + off), ks);
         vst1q_u8(out + off, blk);
         if (encrypt) {
-            y = arm_ghash_mul1(veorq_u64(y, arm_bswap128(blk)), h1);
+            y = arm_ghash_mul1(veorq_u64(y, arm_bswap128(blk)), hp[0], hpx[0]);
         }
         off += 16u;
     }
 
     if (off < len) {
-        uint8_t ks_bytes[16];
-        uint8_t pad[16];
         size_t rem = len - off;
         vst1q_u8(ks_bytes, arm_aes_enc1(rk, nr, arm_set_gcm_ctr(j0, c32)));
         memset(pad, 0, sizeof(pad));
@@ -968,17 +1235,24 @@ static int32_t arm_aes_gcm_exec_ctx(const fc_aes_gcm_ctx_t *ctx,
             pad[i] = b;
         }
         if (encrypt) {
-            y = arm_ghash_mul1(veorq_u64(y, arm_bswap128(vld1q_u8(pad))), h1);
+            y = arm_ghash_mul1(veorq_u64(y, arm_bswap128(vld1q_u8(pad))), hp[0], hpx[0]);
         }
     }
 
     if (encrypt) {
         uint64x2_t len_blk = vcombine_u64(vcreate_u64((uint64_t)len * 8ULL),
                                           vcreate_u64((uint64_t)aad_len * 8ULL));
-        y = arm_ghash_mul1(veorq_u64(y, len_blk), h1);
+        y = arm_ghash_mul1(veorq_u64(y, len_blk), hp[0], hpx[0]);
         vst1q_u8(tag_io, veorq_u8(vreinterpretq_u8_u64(arm_bswap128(vreinterpretq_u8_u64(y))), s0));
     }
-    return FEATHER_CRYPTO_OK;
+
+cleanup:
+    fc_secure_wipe(rk, sizeof(rk));
+    fc_secure_wipe(j0_bytes, sizeof(j0_bytes));
+    fc_secure_wipe(expected, sizeof(expected));
+    fc_secure_wipe(ks_bytes, sizeof(ks_bytes));
+    fc_secure_wipe(pad, sizeof(pad));
+    return rc;
 }
 
 FEATHER_TARGET_ARM_CRYPTO_INLINE uint8x16_t arm_ctr128_vec(uint64_t hi, uint64_t lo) {
@@ -991,25 +1265,43 @@ static void arm_aes_ctr_crypt(const uint8_t rk_bytes[240], uint32_t nr,
                               uint8_t iv_inout[16], const uint8_t *in, size_t len, uint8_t *out) {
     uint8x16_t rk[15];
     for (uint32_t r = 0u; r <= nr; r++) {
-        rk[r] = vld1q_u8(rk_bytes + r * 16u);
+        rk[r] = vld1q_u8(rk_bytes + (size_t)r * 16u);
     }
 
     uint64_t hi = fc_load_be64(iv_inout);
     uint64_t lo = fc_load_be64(iv_inout + 8u);
     size_t off = 0u;
 
+    while (off + 128u <= len) {
+        uint8x16_t k0 = arm_ctr128_vec(hi, lo); lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
+        uint8x16_t k1 = arm_ctr128_vec(hi, lo); lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
+        uint8x16_t k2 = arm_ctr128_vec(hi, lo); lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
+        uint8x16_t k3 = arm_ctr128_vec(hi, lo); lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
+        uint8x16_t k4 = arm_ctr128_vec(hi, lo); lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
+        uint8x16_t k5 = arm_ctr128_vec(hi, lo); lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
+        uint8x16_t k6 = arm_ctr128_vec(hi, lo); lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
+        uint8x16_t k7 = arm_ctr128_vec(hi, lo); lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
+
+        arm_aes_enc8(rk, nr, &k0, &k1, &k2, &k3, &k4, &k5, &k6, &k7);
+        vst1q_u8(out + off + 0u,   veorq_u8(vld1q_u8(in + off + 0u),   k0));
+        vst1q_u8(out + off + 16u,  veorq_u8(vld1q_u8(in + off + 16u),  k1));
+        vst1q_u8(out + off + 32u,  veorq_u8(vld1q_u8(in + off + 32u),  k2));
+        vst1q_u8(out + off + 48u,  veorq_u8(vld1q_u8(in + off + 48u),  k3));
+        vst1q_u8(out + off + 64u,  veorq_u8(vld1q_u8(in + off + 64u),  k4));
+        vst1q_u8(out + off + 80u,  veorq_u8(vld1q_u8(in + off + 80u),  k5));
+        vst1q_u8(out + off + 96u,  veorq_u8(vld1q_u8(in + off + 96u),  k6));
+        vst1q_u8(out + off + 112u, veorq_u8(vld1q_u8(in + off + 112u), k7));
+        off += 128u;
+    }
+
     while (off + 64u <= len) {
-        uint8x16_t k0 = arm_ctr128_vec(hi, lo);
-        lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
-        uint8x16_t k1 = arm_ctr128_vec(hi, lo);
-        lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
-        uint8x16_t k2 = arm_ctr128_vec(hi, lo);
-        lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
-        uint8x16_t k3 = arm_ctr128_vec(hi, lo);
-        lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
+        uint8x16_t k0 = arm_ctr128_vec(hi, lo); lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
+        uint8x16_t k1 = arm_ctr128_vec(hi, lo); lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
+        uint8x16_t k2 = arm_ctr128_vec(hi, lo); lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
+        uint8x16_t k3 = arm_ctr128_vec(hi, lo); lo += 1ULL; if (lo == 0ULL) hi += 1ULL;
 
         arm_aes_enc4(rk, nr, &k0, &k1, &k2, &k3);
-        vst1q_u8(out + off,       veorq_u8(vld1q_u8(in + off), k0));
+        vst1q_u8(out + off + 0u,  veorq_u8(vld1q_u8(in + off + 0u),  k0));
         vst1q_u8(out + off + 16u, veorq_u8(vld1q_u8(in + off + 16u), k1));
         vst1q_u8(out + off + 32u, veorq_u8(vld1q_u8(in + off + 32u), k2));
         vst1q_u8(out + off + 48u, veorq_u8(vld1q_u8(in + off + 48u), k3));
@@ -1031,16 +1323,18 @@ static void arm_aes_ctr_crypt(const uint8_t rk_bytes[240], uint32_t nr,
         for (size_t i = 0u; i < rem; i++) {
             out[off + i] = (uint8_t)(in[off + i] ^ ks[i]);
         }
+        fc_secure_wipe(ks, sizeof(ks));
     }
 
     fc_store_be64(iv_inout, hi);
     fc_store_be64(iv_inout + 8u, lo);
+    fc_secure_wipe(rk, sizeof(rk));
 }
 
 #endif /* FEATHER_ARM64_INTRINSICS */
 
 /* =========================================================================
- * x86_64 Hardware Backend (AES-NI + PCLMULQDQ + SSSE3)
+ * x86_64 Hardware Backend (8-way Pipelined AES-NI + PCLMULQDQ + SSSE3)
  * ========================================================================= */
 
 #if FEATHER_X86_64_INTRINSICS
@@ -1048,15 +1342,6 @@ static void arm_aes_ctr_crypt(const uint8_t rk_bytes[240], uint32_t nr,
 FEATHER_TARGET_X86_AES_GCM_INLINE __m128i x86_bswap128(__m128i v) {
     const __m128i mask = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
     return _mm_shuffle_epi8(v, mask);
-}
-
-FEATHER_TARGET_X86_AES_GCM_INLINE __m128i x86_ghash_prep_h(const uint8_t h_bytes[16]) {
-    uint64_t h1 = fc_load_be64(h_bytes);
-    uint64_t h0 = fc_load_be64(h_bytes + 8u);
-    uint64_t mask = -(h1 >> 63u);
-    uint64_t r1 = ((h1 << 1u) | (h0 >> 63u)) ^ (mask & 0xC200000000000000ULL);
-    uint64_t r0 = (h0 << 1u) ^ (mask & 1ULL);
-    return _mm_set_epi64x((long long)r1, (long long)r0);
 }
 
 FEATHER_TARGET_X86_AES_GCM_INLINE __m128i x86_ghash_reduce(__m128i w_lo, __m128i w_hi) {
@@ -1068,48 +1353,84 @@ FEATHER_TARGET_X86_AES_GCM_INLINE __m128i x86_ghash_reduce(__m128i w_lo, __m128i
     return _mm_xor_si128(w_hi, t2);
 }
 
-FEATHER_TARGET_X86_AES_GCM_INLINE __m128i x86_ghash_mul1(__m128i y, __m128i h) {
+FEATHER_TARGET_X86_AES_GCM_INLINE __m128i x86_ghash_mul1(__m128i y, __m128i h, __m128i hpx) {
     __m128i lo = _mm_clmulepi64_si128(y, h, 0x00);
     __m128i hi = _mm_clmulepi64_si128(y, h, 0x11);
     __m128i yx = _mm_xor_si128(y, _mm_shuffle_epi32(y, 0x4E));
-    __m128i hx = _mm_xor_si128(h, _mm_shuffle_epi32(h, 0x4E));
-    __m128i mid = _mm_xor_si128(_mm_clmulepi64_si128(yx, hx, 0x00), _mm_xor_si128(lo, hi));
+    __m128i mid = _mm_xor_si128(_mm_clmulepi64_si128(yx, hpx, 0x00), _mm_xor_si128(lo, hi));
     return x86_ghash_reduce(_mm_xor_si128(lo, _mm_slli_si128(mid, 8)),
                             _mm_xor_si128(hi, _mm_srli_si128(mid, 8)));
 }
 
+#define X86_GHASH_ACC(x_var, hp_k, hpx_k) do { \
+    lo  = _mm_xor_si128(lo,  _mm_clmulepi64_si128((x_var), (hp_k), 0x00)); \
+    hi  = _mm_xor_si128(hi,  _mm_clmulepi64_si128((x_var), (hp_k), 0x11)); \
+    kar = _mm_xor_si128(kar, _mm_clmulepi64_si128(_mm_xor_si128((x_var), _mm_shuffle_epi32((x_var), 0x4E)), (hpx_k), 0x00)); \
+} while (0)
+
 FEATHER_TARGET_X86_AES_GCM_INLINE __m128i x86_ghash_mul4(
     __m128i y, __m128i x0, __m128i x1, __m128i x2, __m128i x3,
-    const __m128i hp[4], const __m128i hpx[4]
+    const __m128i hp[8], const __m128i hpx[8]
 ) {
     __m128i a0 = _mm_xor_si128(y, x0);
     __m128i lo  = _mm_clmulepi64_si128(a0, hp[3], 0x00);
     __m128i hi  = _mm_clmulepi64_si128(a0, hp[3], 0x11);
     __m128i kar = _mm_clmulepi64_si128(_mm_xor_si128(a0, _mm_shuffle_epi32(a0, 0x4E)), hpx[3], 0x00);
 
-    lo  = _mm_xor_si128(lo,  _mm_clmulepi64_si128(x1, hp[2], 0x00));
-    hi  = _mm_xor_si128(hi,  _mm_clmulepi64_si128(x1, hp[2], 0x11));
-    kar = _mm_xor_si128(kar, _mm_clmulepi64_si128(_mm_xor_si128(x1, _mm_shuffle_epi32(x1, 0x4E)), hpx[2], 0x00));
-
-    lo  = _mm_xor_si128(lo,  _mm_clmulepi64_si128(x2, hp[1], 0x00));
-    hi  = _mm_xor_si128(hi,  _mm_clmulepi64_si128(x2, hp[1], 0x11));
-    kar = _mm_xor_si128(kar, _mm_clmulepi64_si128(_mm_xor_si128(x2, _mm_shuffle_epi32(x2, 0x4E)), hpx[1], 0x00));
-
-    lo  = _mm_xor_si128(lo,  _mm_clmulepi64_si128(x3, hp[0], 0x00));
-    hi  = _mm_xor_si128(hi,  _mm_clmulepi64_si128(x3, hp[0], 0x11));
-    kar = _mm_xor_si128(kar, _mm_clmulepi64_si128(_mm_xor_si128(x3, _mm_shuffle_epi32(x3, 0x4E)), hpx[0], 0x00));
+    X86_GHASH_ACC(x1, hp[2], hpx[2]);
+    X86_GHASH_ACC(x2, hp[1], hpx[1]);
+    X86_GHASH_ACC(x3, hp[0], hpx[0]);
 
     __m128i mid = _mm_xor_si128(kar, _mm_xor_si128(lo, hi));
     return x86_ghash_reduce(_mm_xor_si128(lo, _mm_slli_si128(mid, 8)),
                             _mm_xor_si128(hi, _mm_srli_si128(mid, 8)));
 }
 
+FEATHER_TARGET_X86_AES_GCM_INLINE __m128i x86_ghash_mul8(
+    __m128i y,
+    __m128i x0, __m128i x1, __m128i x2, __m128i x3,
+    __m128i x4, __m128i x5, __m128i x6, __m128i x7,
+    const __m128i hp[8], const __m128i hpx[8]
+) {
+    __m128i a0 = _mm_xor_si128(y, x0);
+    __m128i lo  = _mm_clmulepi64_si128(a0, hp[7], 0x00);
+    __m128i hi  = _mm_clmulepi64_si128(a0, hp[7], 0x11);
+    __m128i kar = _mm_clmulepi64_si128(_mm_xor_si128(a0, _mm_shuffle_epi32(a0, 0x4E)), hpx[7], 0x00);
+
+    X86_GHASH_ACC(x1, hp[6], hpx[6]);
+    X86_GHASH_ACC(x2, hp[5], hpx[5]);
+    X86_GHASH_ACC(x3, hp[4], hpx[4]);
+    X86_GHASH_ACC(x4, hp[3], hpx[3]);
+    X86_GHASH_ACC(x5, hp[2], hpx[2]);
+    X86_GHASH_ACC(x6, hp[1], hpx[1]);
+    X86_GHASH_ACC(x7, hp[0], hpx[0]);
+
+    __m128i mid = _mm_xor_si128(kar, _mm_xor_si128(lo, hi));
+    return x86_ghash_reduce(_mm_xor_si128(lo, _mm_slli_si128(mid, 8)),
+                            _mm_xor_si128(hi, _mm_srli_si128(mid, 8)));
+}
+
+#undef X86_GHASH_ACC
+
 FEATHER_TARGET_X86_AES_GCM_INLINE __m128i x86_ghash_bytes(
-    __m128i y, const __m128i hp[4], const __m128i hpx[4],
+    __m128i y, const __m128i hp[8], const __m128i hpx[8],
     const uint8_t *data, size_t len
 ) {
+    while (len >= 128u) {
+        __m128i x0 = x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)(data + 0u)));
+        __m128i x1 = x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)(data + 16u)));
+        __m128i x2 = x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)(data + 32u)));
+        __m128i x3 = x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)(data + 48u)));
+        __m128i x4 = x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)(data + 64u)));
+        __m128i x5 = x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)(data + 80u)));
+        __m128i x6 = x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)(data + 96u)));
+        __m128i x7 = x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)(data + 112u)));
+        y = x86_ghash_mul8(y, x0, x1, x2, x3, x4, x5, x6, x7, hp, hpx);
+        data += 128u;
+        len -= 128u;
+    }
     while (len >= 64u) {
-        __m128i x0 = x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)(data)));
+        __m128i x0 = x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)(data + 0u)));
         __m128i x1 = x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)(data + 16u)));
         __m128i x2 = x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)(data + 32u)));
         __m128i x3 = x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)(data + 48u)));
@@ -1119,7 +1440,7 @@ FEATHER_TARGET_X86_AES_GCM_INLINE __m128i x86_ghash_bytes(
     }
     while (len >= 16u) {
         __m128i x = x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)data));
-        y = x86_ghash_mul1(_mm_xor_si128(y, x), hp[0]);
+        y = x86_ghash_mul1(_mm_xor_si128(y, x), hp[0], hpx[0]);
         data += 16u;
         len -= 16u;
     }
@@ -1128,7 +1449,8 @@ FEATHER_TARGET_X86_AES_GCM_INLINE __m128i x86_ghash_bytes(
         memset(pad, 0, sizeof(pad));
         memcpy(pad, data, len);
         __m128i x = x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)pad));
-        y = x86_ghash_mul1(_mm_xor_si128(y, x), hp[0]);
+        y = x86_ghash_mul1(_mm_xor_si128(y, x), hp[0], hpx[0]);
+        fc_secure_wipe(pad, sizeof(pad));
     }
     return y;
 }
@@ -1160,11 +1482,49 @@ FEATHER_TARGET_X86_AES_GCM_INLINE __m128i x86_ghash_bytes(
     (s3) = _mm_aesenclast_si128(_b3, _kend); \
 } while (0)
 
-static inline __m128i x86_set_gcm_ctr(const uint8_t j0_bytes[16], uint32_t c32) {
-    uint8_t b[16];
-    memcpy(b, j0_bytes, 12u);
-    fc_store_be32(b + 12u, c32);
-    return _mm_loadu_si128((const __m128i *)(const void *)b);
+#define X86_AES_ENC8(rk, nr, s0, s1, s2, s3, s4, s5, s6, s7) do { \
+    __m128i _k0 = (rk)[0]; \
+    __m128i _b0 = _mm_xor_si128((s0), _k0); \
+    __m128i _b1 = _mm_xor_si128((s1), _k0); \
+    __m128i _b2 = _mm_xor_si128((s2), _k0); \
+    __m128i _b3 = _mm_xor_si128((s3), _k0); \
+    __m128i _b4 = _mm_xor_si128((s4), _k0); \
+    __m128i _b5 = _mm_xor_si128((s5), _k0); \
+    __m128i _b6 = _mm_xor_si128((s6), _k0); \
+    __m128i _b7 = _mm_xor_si128((s7), _k0); \
+    for (uint32_t _r = 1u; _r < (nr); _r++) { \
+        __m128i _k = (rk)[_r]; \
+        _b0 = _mm_aesenc_si128(_b0, _k); \
+        _b1 = _mm_aesenc_si128(_b1, _k); \
+        _b2 = _mm_aesenc_si128(_b2, _k); \
+        _b3 = _mm_aesenc_si128(_b3, _k); \
+        _b4 = _mm_aesenc_si128(_b4, _k); \
+        _b5 = _mm_aesenc_si128(_b5, _k); \
+        _b6 = _mm_aesenc_si128(_b6, _k); \
+        _b7 = _mm_aesenc_si128(_b7, _k); \
+    } \
+    __m128i _kend = (rk)[(nr)]; \
+    (s0) = _mm_aesenclast_si128(_b0, _kend); \
+    (s1) = _mm_aesenclast_si128(_b1, _kend); \
+    (s2) = _mm_aesenclast_si128(_b2, _kend); \
+    (s3) = _mm_aesenclast_si128(_b3, _kend); \
+    (s4) = _mm_aesenclast_si128(_b4, _kend); \
+    (s5) = _mm_aesenclast_si128(_b5, _kend); \
+    (s6) = _mm_aesenclast_si128(_b6, _kend); \
+    (s7) = _mm_aesenclast_si128(_b7, _kend); \
+} while (0)
+
+FEATHER_TARGET_X86_AES
+static void x86_aes_encrypt_block_single(const uint8_t rk_bytes[240], uint32_t nr,
+                                         const uint8_t in[16], uint8_t out[16]) {
+    __m128i rk[15];
+    for (uint32_t r = 0u; r <= nr; r++) {
+        rk[r] = _mm_loadu_si128((const __m128i *)(const void *)(rk_bytes + (size_t)r * 16u));
+    }
+    __m128i s = _mm_loadu_si128((const __m128i *)(const void *)in);
+    X86_AES_ENC1(rk, nr, s);
+    _mm_storeu_si128((__m128i *)(void *)out, s);
+    fc_secure_wipe(rk, sizeof(rk));
 }
 
 FEATHER_TARGET_X86_AES_GCM
@@ -1176,64 +1536,111 @@ static int32_t x86_aes_gcm_exec_ctx(const fc_aes_gcm_ctx_t *ctx,
     __m128i rk[15];
     uint32_t nr = ctx->nr;
     for (uint32_t r = 0u; r <= nr; r++) {
-        rk[r] = _mm_loadu_si128((const __m128i *)(const void *)(ctx->rk + r * 16u));
+        rk[r] = _mm_loadu_si128((const __m128i *)(const void *)(ctx->rk + (size_t)r * 16u));
     }
 
-    __m128i hp[4], hpx[4];
-    for (int i = 0; i < 4; i++) {
-        hp[i] = x86_ghash_prep_h(ctx->h_pow[i]);
-        hpx[i] = _mm_xor_si128(hp[i], _mm_shuffle_epi32(hp[i], 0x4E));
+    __m128i hp[8], hpx[8];
+    for (int i = 0; i < 8; i++) {
+        hp[i] = _mm_loadu_si128((const __m128i *)(const void *)ctx->h_prep[i]);
+        hpx[i] = _mm_loadu_si128((const __m128i *)(const void *)ctx->hpx[i]);
     }
 
-    uint8_t j0_bytes[16];
+    uint8_t j0_bytes[16], expected[16], ks_bytes[16], pad[16];
+    memset(expected, 0, sizeof(expected));
+    memset(ks_bytes, 0, sizeof(ks_bytes));
+    memset(pad, 0, sizeof(pad));
+
     if (nonce_len == 12u) {
         memcpy(j0_bytes, nonce, 12u);
         j0_bytes[12] = 0u; j0_bytes[13] = 0u; j0_bytes[14] = 0u; j0_bytes[15] = 1u;
     } else {
         __m128i jy = x86_ghash_bytes(_mm_setzero_si128(), hp, hpx, nonce, nonce_len);
         __m128i jlen = _mm_set_epi64x(0LL, (long long)((uint64_t)nonce_len * 8ULL));
-        jy = x86_ghash_mul1(_mm_xor_si128(jy, jlen), hp[0]);
+        jy = x86_ghash_mul1(_mm_xor_si128(jy, jlen), hp[0], hpx[0]);
         _mm_storeu_si128((__m128i *)(void *)j0_bytes, x86_bswap128(jy));
     }
 
-    __m128i s0 = _mm_loadu_si128((const __m128i *)(const void *)j0_bytes);
+    __m128i j0_vec = _mm_loadu_si128((const __m128i *)(const void *)j0_bytes);
+    __m128i s0 = j0_vec;
     X86_AES_ENC1(rk, nr, s0);
-    uint32_t c32 = fc_load_be32(j0_bytes + 12u) + 1u;
+
+    /* Keep lane 3 counter in LE for single-instruction 32-bit increment + pshufb. */
+    const __m128i ctr_swap = _mm_set_epi8(12, 13, 14, 15, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+    const __m128i ctr_one  = _mm_set_epi32(1, 0, 0, 0);
+    __m128i ctr_le = _mm_add_epi32(_mm_shuffle_epi8(j0_vec, ctr_swap), ctr_one);
 
     __m128i y = _mm_setzero_si128();
     if (aad_len > 0u) {
         y = x86_ghash_bytes(y, hp, hpx, aad, aad_len);
     }
 
+    int32_t rc = FEATHER_CRYPTO_OK;
     if (!encrypt) {
         if (len > 0u) {
             y = x86_ghash_bytes(y, hp, hpx, in, len);
         }
         __m128i len_blk = _mm_set_epi64x((long long)((uint64_t)aad_len * 8ULL), (long long)((uint64_t)len * 8ULL));
-        y = x86_ghash_mul1(_mm_xor_si128(y, len_blk), hp[0]);
+        y = x86_ghash_mul1(_mm_xor_si128(y, len_blk), hp[0], hpx[0]);
 
-        uint8_t expected[16];
         _mm_storeu_si128((__m128i *)(void *)expected, _mm_xor_si128(x86_bswap128(y), s0));
         if (!fc_ct_memeq(expected, tag_io, 16u)) {
-            return FEATHER_CRYPTO_ERR_AUTH_FAILED;
+            rc = FEATHER_CRYPTO_ERR_AUTH_FAILED;
+            goto cleanup;
         }
     }
 
     size_t off = 0u;
+    while (off + 128u <= len) {
+        __m128i k0 = _mm_shuffle_epi8(ctr_le, ctr_swap); ctr_le = _mm_add_epi32(ctr_le, ctr_one);
+        __m128i k1 = _mm_shuffle_epi8(ctr_le, ctr_swap); ctr_le = _mm_add_epi32(ctr_le, ctr_one);
+        __m128i k2 = _mm_shuffle_epi8(ctr_le, ctr_swap); ctr_le = _mm_add_epi32(ctr_le, ctr_one);
+        __m128i k3 = _mm_shuffle_epi8(ctr_le, ctr_swap); ctr_le = _mm_add_epi32(ctr_le, ctr_one);
+        __m128i k4 = _mm_shuffle_epi8(ctr_le, ctr_swap); ctr_le = _mm_add_epi32(ctr_le, ctr_one);
+        __m128i k5 = _mm_shuffle_epi8(ctr_le, ctr_swap); ctr_le = _mm_add_epi32(ctr_le, ctr_one);
+        __m128i k6 = _mm_shuffle_epi8(ctr_le, ctr_swap); ctr_le = _mm_add_epi32(ctr_le, ctr_one);
+        __m128i k7 = _mm_shuffle_epi8(ctr_le, ctr_swap); ctr_le = _mm_add_epi32(ctr_le, ctr_one);
+        X86_AES_ENC8(rk, nr, k0, k1, k2, k3, k4, k5, k6, k7);
+
+        __m128i c0 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 0u)),   k0);
+        __m128i c1 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 16u)),  k1);
+        __m128i c2 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 32u)),  k2);
+        __m128i c3 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 48u)),  k3);
+        __m128i c4 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 64u)),  k4);
+        __m128i c5 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 80u)),  k5);
+        __m128i c6 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 96u)),  k6);
+        __m128i c7 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 112u)), k7);
+
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 0u),   c0);
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 16u),  c1);
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 32u),  c2);
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 48u),  c3);
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 64u),  c4);
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 80u),  c5);
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 96u),  c6);
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 112u), c7);
+
+        if (encrypt) {
+            y = x86_ghash_mul8(y,
+                               x86_bswap128(c0), x86_bswap128(c1), x86_bswap128(c2), x86_bswap128(c3),
+                               x86_bswap128(c4), x86_bswap128(c5), x86_bswap128(c6), x86_bswap128(c7),
+                               hp, hpx);
+        }
+        off += 128u;
+    }
+
     while (off + 64u <= len) {
-        __m128i k0 = x86_set_gcm_ctr(j0_bytes, c32);
-        __m128i k1 = x86_set_gcm_ctr(j0_bytes, c32 + 1u);
-        __m128i k2 = x86_set_gcm_ctr(j0_bytes, c32 + 2u);
-        __m128i k3 = x86_set_gcm_ctr(j0_bytes, c32 + 3u);
-        c32 += 4u;
+        __m128i k0 = _mm_shuffle_epi8(ctr_le, ctr_swap); ctr_le = _mm_add_epi32(ctr_le, ctr_one);
+        __m128i k1 = _mm_shuffle_epi8(ctr_le, ctr_swap); ctr_le = _mm_add_epi32(ctr_le, ctr_one);
+        __m128i k2 = _mm_shuffle_epi8(ctr_le, ctr_swap); ctr_le = _mm_add_epi32(ctr_le, ctr_one);
+        __m128i k3 = _mm_shuffle_epi8(ctr_le, ctr_swap); ctr_le = _mm_add_epi32(ctr_le, ctr_one);
         X86_AES_ENC4(rk, nr, k0, k1, k2, k3);
 
-        __m128i c0 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off)), k0);
+        __m128i c0 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 0u)),  k0);
         __m128i c1 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 16u)), k1);
         __m128i c2 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 32u)), k2);
         __m128i c3 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 48u)), k3);
 
-        _mm_storeu_si128((__m128i *)(void *)(out + off), c0);
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 0u),  c0);
         _mm_storeu_si128((__m128i *)(void *)(out + off + 16u), c1);
         _mm_storeu_si128((__m128i *)(void *)(out + off + 32u), c2);
         _mm_storeu_si128((__m128i *)(void *)(out + off + 48u), c3);
@@ -1245,21 +1652,20 @@ static int32_t x86_aes_gcm_exec_ctx(const fc_aes_gcm_ctx_t *ctx,
     }
 
     while (off + 16u <= len) {
-        __m128i ks = x86_set_gcm_ctr(j0_bytes, c32);
+        __m128i ks = _mm_shuffle_epi8(ctr_le, ctr_swap);
+        ctr_le = _mm_add_epi32(ctr_le, ctr_one);
         X86_AES_ENC1(rk, nr, ks);
-        c32++;
         __m128i cb = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off)), ks);
         _mm_storeu_si128((__m128i *)(void *)(out + off), cb);
         if (encrypt) {
-            y = x86_ghash_mul1(_mm_xor_si128(y, x86_bswap128(cb)), hp[0]);
+            y = x86_ghash_mul1(_mm_xor_si128(y, x86_bswap128(cb)), hp[0], hpx[0]);
         }
         off += 16u;
     }
 
     if (off < len) {
-        uint8_t ks_bytes[16], pad[16];
         size_t rem = len - off;
-        __m128i ks = x86_set_gcm_ctr(j0_bytes, c32);
+        __m128i ks = _mm_shuffle_epi8(ctr_le, ctr_swap);
         X86_AES_ENC1(rk, nr, ks);
         _mm_storeu_si128((__m128i *)(void *)ks_bytes, ks);
         memset(pad, 0, sizeof(pad));
@@ -1269,16 +1675,23 @@ static int32_t x86_aes_gcm_exec_ctx(const fc_aes_gcm_ctx_t *ctx,
             pad[i] = b;
         }
         if (encrypt) {
-            y = x86_ghash_mul1(_mm_xor_si128(y, x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)pad))), hp[0]);
+            y = x86_ghash_mul1(_mm_xor_si128(y, x86_bswap128(_mm_loadu_si128((const __m128i *)(const void *)pad))), hp[0], hpx[0]);
         }
     }
 
     if (encrypt) {
         __m128i len_blk = _mm_set_epi64x((long long)((uint64_t)aad_len * 8ULL), (long long)((uint64_t)len * 8ULL));
-        y = x86_ghash_mul1(_mm_xor_si128(y, len_blk), hp[0]);
+        y = x86_ghash_mul1(_mm_xor_si128(y, len_blk), hp[0], hpx[0]);
         _mm_storeu_si128((__m128i *)(void *)tag_io, _mm_xor_si128(x86_bswap128(y), s0));
     }
-    return FEATHER_CRYPTO_OK;
+
+cleanup:
+    fc_secure_wipe(rk, sizeof(rk));
+    fc_secure_wipe(j0_bytes, sizeof(j0_bytes));
+    fc_secure_wipe(expected, sizeof(expected));
+    fc_secure_wipe(ks_bytes, sizeof(ks_bytes));
+    fc_secure_wipe(pad, sizeof(pad));
+    return rc;
 }
 
 FEATHER_TARGET_X86_AES
@@ -1286,28 +1699,65 @@ static void x86_aes_ctr_crypt(const uint8_t rk_bytes[240], uint32_t nr,
                               uint8_t iv_inout[16], const uint8_t *in, size_t len, uint8_t *out) {
     __m128i rk[15];
     for (uint32_t r = 0u; r <= nr; r++) {
-        rk[r] = _mm_loadu_si128((const __m128i *)(const void *)(rk_bytes + r * 16u));
+        rk[r] = _mm_loadu_si128((const __m128i *)(const void *)(rk_bytes + (size_t)r * 16u));
     }
 
     uint64_t hi = fc_load_be64(iv_inout);
     uint64_t lo = fc_load_be64(iv_inout + 8u);
     size_t off = 0u;
+    uint8_t cbuf[128];
+    uint8_t ks_bytes[16];
+    memset(ks_bytes, 0, sizeof(ks_bytes));
 
-    while (off + 64u <= len) {
-        uint8_t cbuf[64];
-        for (int b = 0; b < 4; b++) {
-            fc_store_be64(cbuf + b * 16, hi);
-            fc_store_be64(cbuf + b * 16 + 8, lo);
+    while (off + 128u <= len) {
+        for (size_t b = 0u; b < 8u; b++) {
+            fc_store_be64(cbuf + b * 16u, hi);
+            fc_store_be64(cbuf + b * 16u + 8u, lo);
             lo += 1ULL;
             if (lo == 0ULL) hi += 1ULL;
         }
-        __m128i k0 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf));
-        __m128i k1 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf + 16));
-        __m128i k2 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf + 32));
-        __m128i k3 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf + 48));
+        __m128i k0 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf + 0u));
+        __m128i k1 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf + 16u));
+        __m128i k2 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf + 32u));
+        __m128i k3 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf + 48u));
+        __m128i k4 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf + 64u));
+        __m128i k5 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf + 80u));
+        __m128i k6 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf + 96u));
+        __m128i k7 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf + 112u));
+        X86_AES_ENC8(rk, nr, k0, k1, k2, k3, k4, k5, k6, k7);
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 0u),
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 0u)), k0));
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 16u),
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 16u)), k1));
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 32u),
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 32u)), k2));
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 48u),
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 48u)), k3));
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 64u),
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 64u)), k4));
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 80u),
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 80u)), k5));
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 96u),
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 96u)), k6));
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 112u),
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 112u)), k7));
+        off += 128u;
+    }
+
+    while (off + 64u <= len) {
+        for (size_t b = 0u; b < 4u; b++) {
+            fc_store_be64(cbuf + b * 16u, hi);
+            fc_store_be64(cbuf + b * 16u + 8u, lo);
+            lo += 1ULL;
+            if (lo == 0ULL) hi += 1ULL;
+        }
+        __m128i k0 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf + 0u));
+        __m128i k1 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf + 16u));
+        __m128i k2 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf + 32u));
+        __m128i k3 = _mm_loadu_si128((const __m128i *)(const void *)(cbuf + 48u));
         X86_AES_ENC4(rk, nr, k0, k1, k2, k3);
-        _mm_storeu_si128((__m128i *)(void *)(out + off),
-                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off)), k0));
+        _mm_storeu_si128((__m128i *)(void *)(out + off + 0u),
+                         _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 0u)), k0));
         _mm_storeu_si128((__m128i *)(void *)(out + off + 16u),
                          _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + off + 16u)), k1));
         _mm_storeu_si128((__m128i *)(void *)(out + off + 32u),
@@ -1318,9 +1768,8 @@ static void x86_aes_ctr_crypt(const uint8_t rk_bytes[240], uint32_t nr,
     }
 
     while (off + 16u <= len) {
-        uint8_t cbuf[16];
         fc_store_be64(cbuf, hi);
-        fc_store_be64(cbuf + 8, lo);
+        fc_store_be64(cbuf + 8u, lo);
         lo += 1ULL;
         if (lo == 0ULL) hi += 1ULL;
         __m128i ks = _mm_loadu_si128((const __m128i *)(const void *)cbuf);
@@ -1331,10 +1780,9 @@ static void x86_aes_ctr_crypt(const uint8_t rk_bytes[240], uint32_t nr,
     }
 
     if (off < len) {
-        uint8_t cbuf[16], ks_bytes[16];
         size_t rem = len - off;
         fc_store_be64(cbuf, hi);
-        fc_store_be64(cbuf + 8, lo);
+        fc_store_be64(cbuf + 8u, lo);
         lo += 1ULL;
         if (lo == 0ULL) hi += 1ULL;
         __m128i ks = _mm_loadu_si128((const __m128i *)(const void *)cbuf);
@@ -1347,18 +1795,125 @@ static void x86_aes_ctr_crypt(const uint8_t rk_bytes[240], uint32_t nr,
 
     fc_store_be64(iv_inout, hi);
     fc_store_be64(iv_inout + 8u, lo);
+    fc_secure_wipe(rk, sizeof(rk));
+    fc_secure_wipe(cbuf, sizeof(cbuf));
+    fc_secure_wipe(ks_bytes, sizeof(ks_bytes));
 }
 
 #undef X86_AES_ENC1
 #undef X86_AES_ENC4
+#undef X86_AES_ENC8
 
 #endif /* FEATHER_X86_64_INTRINSICS */
 
 /* =========================================================================
- * Public AES-GCM & AES-CTR Entry Points
+ * Public AES-GCM (v1 Legacy 320B ABI & v2 8-Way 640B ABI) & Pre-Keyed AES-CTR
  * ========================================================================= */
 
+static void fc_aes_encrypt_block_dispatch(const uint8_t rk[240], uint32_t nr,
+                                          const uint8_t in[16], uint8_t out[16]) {
+    uint32_t caps = feather_crypto_caps();
+#if FEATHER_ARM64_INTRINSICS
+    if ((caps & FEATHER_CAP_ARM_AES) != 0u) {
+        arm_aes_encrypt_block_single(rk, nr, in, out);
+        return;
+    }
+#elif FEATHER_X86_64_INTRINSICS
+    if ((caps & FEATHER_CAP_X86_AESNI) != 0u) {
+        x86_aes_encrypt_block_single(rk, nr, in, out);
+        return;
+    }
+#else
+    (void)caps;
+#endif
+    aes_encrypt_block_sw(rk, nr, in, out);
+}
+
+static int32_t fc_aes_gcm_validate_args(
+    const void *ctx_buf,
+    const uint8_t *nonce, size_t nonce_len,
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *in, size_t len,
+    uint8_t *out, uint8_t *tag_io
+) {
+    if (ctx_buf == NULL || nonce == NULL || nonce_len == 0u || tag_io == NULL) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    if ((aad_len > 0u && aad == NULL) || (len > 0u && (in == NULL || out == NULL))) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    /* NIST SP 800-38D limits: P <= 2^39 - 256 bits, A <= 2^64 - 1 bits, IV <= 2^64 - 1 bits. */
+    if ((uint64_t)len > 0xFFFFFFFE0ULL ||
+        (uint64_t)aad_len > 0x1FFFFFFFFFFFFFFFULL ||
+        (uint64_t)nonce_len > 0x1FFFFFFFFFFFFFFFULL) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    return FEATHER_CRYPTO_OK;
+}
+
+static int32_t fc_aes_gcm_exec_v2(
+    const fc_aes_gcm_ctx_t *ctx,
+    uint32_t caps,
+    const uint8_t *nonce, size_t nonce_len,
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *in, size_t len,
+    uint8_t *out, uint8_t *tag_io, int encrypt
+) {
+#if FEATHER_ARM64_INTRINSICS
+    if ((caps & (FEATHER_CAP_ARM_AES | FEATHER_CAP_ARM_PMULL)) ==
+        (FEATHER_CAP_ARM_AES | FEATHER_CAP_ARM_PMULL)) {
+        return arm_aes_gcm_exec_ctx(ctx, nonce, nonce_len, aad, aad_len, in, len, out, tag_io, encrypt);
+    }
+#elif FEATHER_X86_64_INTRINSICS
+    if ((caps & (FEATHER_CAP_X86_AESNI | FEATHER_CAP_X86_PCLMUL | FEATHER_CAP_X86_SSSE3)) ==
+        (FEATHER_CAP_X86_AESNI | FEATHER_CAP_X86_PCLMUL | FEATHER_CAP_X86_SSSE3)) {
+        return x86_aes_gcm_exec_ctx(ctx, nonce, nonce_len, aad, aad_len, in, len, out, tag_io, encrypt);
+    }
+#else
+    (void)caps;
+#endif
+    return aes_gcm_exec_sw(ctx, nonce, nonce_len, aad, aad_len, in, len, out, tag_io, encrypt);
+}
+
+FEATHER_CRYPTO_EXPORT size_t feather_aes_gcm_ctx_size(void) {
+    return sizeof(fc_aes_gcm_ctx_v1_t);
+}
+
 FEATHER_CRYPTO_API int32_t feather_aes_gcm_key_init(
+    void *ctx_buf,
+    const uint8_t *key,
+    size_t key_len
+) {
+    if (ctx_buf == NULL || key == NULL) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    fc_aes_gcm_ctx_v1_t local;
+    memset(&local, 0, sizeof(local));
+
+    int32_t rc = aes_expand_key(key, key_len, local.rk, &local.nr);
+    if (rc != FEATHER_CRYPTO_OK) {
+        fc_secure_wipe(&local, sizeof(local));
+        return rc;
+    }
+
+    uint8_t zero[16];
+    memset(zero, 0, sizeof(zero));
+    fc_aes_encrypt_block_dispatch(local.rk, local.nr, zero, local.h_pow[0]);
+    for (int i = 1; i < 4; i++) {
+        ghash_gf128_mul_sw(local.h_pow[i - 1], local.h_pow[0], local.h_pow[i]);
+    }
+    local.magic = FC_GCM_MAGIC;
+
+    memcpy(ctx_buf, &local, sizeof(local));
+    fc_secure_wipe(&local, sizeof(local));
+    return FEATHER_CRYPTO_OK;
+}
+
+FEATHER_CRYPTO_EXPORT size_t feather_aes_gcm_ctx_size_v2(void) {
+    return sizeof(fc_aes_gcm_ctx_t);
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_gcm_key_init_v2(
     void *ctx_buf,
     const uint8_t *key,
     size_t key_len
@@ -1371,74 +1926,100 @@ FEATHER_CRYPTO_API int32_t feather_aes_gcm_key_init(
 
     int32_t rc = aes_expand_key(key, key_len, local.rk, &local.nr);
     if (rc != FEATHER_CRYPTO_OK) {
+        fc_secure_wipe(&local, sizeof(local));
         return rc;
     }
 
     uint8_t zero[16];
     memset(zero, 0, sizeof(zero));
-    aes_encrypt_block_sw(local.rk, local.nr, zero, local.h_pow[0]);
-    ghash_gf128_mul_sw(local.h_pow[0], local.h_pow[0], local.h_pow[1]);
-    ghash_gf128_mul_sw(local.h_pow[1], local.h_pow[0], local.h_pow[2]);
-    ghash_gf128_mul_sw(local.h_pow[2], local.h_pow[0], local.h_pow[3]);
-    local.magic = FC_GCM_MAGIC;
+    fc_aes_encrypt_block_dispatch(local.rk, local.nr, zero, local.h_pow[0]);
+    for (int i = 1; i < 8; i++) {
+        ghash_gf128_mul_sw(local.h_pow[i - 1], local.h_pow[0], local.h_pow[i]);
+    }
+    for (int i = 0; i < 8; i++) {
+        ghash_prep_h_entry(local.h_pow[i], local.h_prep[i], local.hpx[i]);
+    }
+    local.magic = FC_GCM_V2_MAGIC;
 
     memcpy(ctx_buf, &local, sizeof(local));
     fc_secure_wipe(&local, sizeof(local));
     return FEATHER_CRYPTO_OK;
 }
 
-static int32_t fc_aes_gcm_dispatch(
+static int32_t fc_aes_gcm_dispatch_v1(
     const void *ctx_buf,
     const uint8_t *nonce, size_t nonce_len,
     const uint8_t *aad, size_t aad_len,
     const uint8_t *in, size_t len,
     uint8_t *out, uint8_t *tag_io, int encrypt
 ) {
-    if (ctx_buf == NULL || nonce == NULL || nonce_len == 0u || tag_io == NULL) {
+    int32_t rc = fc_aes_gcm_validate_args(ctx_buf, nonce, nonce_len, aad, aad_len, in, len, out, tag_io);
+    if (rc != FEATHER_CRYPTO_OK) {
+        return rc;
+    }
+
+    fc_aes_gcm_ctx_v1_t local_v1;
+    memcpy(&local_v1, ctx_buf, sizeof(local_v1));
+    if (local_v1.magic != FC_GCM_MAGIC ||
+        (local_v1.nr != 10u && local_v1.nr != 12u && local_v1.nr != 14u)) {
+        fc_secure_wipe(&local_v1, sizeof(local_v1));
         return FEATHER_CRYPTO_ERR_INVALID_ARG;
     }
-    if ((aad_len > 0u && aad == NULL) || (len > 0u && (in == NULL || out == NULL))) {
-        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+
+    fc_aes_gcm_ctx_t local_v2;
+    memset(&local_v2, 0, sizeof(local_v2));
+    memcpy(local_v2.rk, local_v1.rk, sizeof(local_v2.rk));
+    memcpy(local_v2.h_pow, local_v1.h_pow, sizeof(local_v1.h_pow));
+    local_v2.nr = local_v1.nr;
+    local_v2.magic = FC_GCM_V2_MAGIC;
+
+    uint32_t caps = feather_crypto_caps();
+    int use_hw = 0;
+#if FEATHER_ARM64_INTRINSICS
+    use_hw = ((caps & (FEATHER_CAP_ARM_AES | FEATHER_CAP_ARM_PMULL)) ==
+              (FEATHER_CAP_ARM_AES | FEATHER_CAP_ARM_PMULL));
+#elif FEATHER_X86_64_INTRINSICS
+    use_hw = ((caps & (FEATHER_CAP_X86_AESNI | FEATHER_CAP_X86_PCLMUL | FEATHER_CAP_X86_SSSE3)) ==
+              (FEATHER_CAP_X86_AESNI | FEATHER_CAP_X86_PCLMUL | FEATHER_CAP_X86_SSSE3));
+#endif
+    if (use_hw) {
+        for (int i = 4; i < 8; i++) {
+            ghash_gf128_mul_sw(local_v2.h_pow[i - 1], local_v2.h_pow[0], local_v2.h_pow[i]);
+        }
+        for (int i = 0; i < 8; i++) {
+            ghash_prep_h_entry(local_v2.h_pow[i], local_v2.h_prep[i], local_v2.hpx[i]);
+        }
     }
-    /* NIST SP 800-38D limits: P <= 2^39 - 256 bits, A <= 2^64 - 1 bits. */
-    if ((uint64_t)len > 0xFFFFFFFE0ULL || (uint64_t)aad_len > 0x1FFFFFFFFFFFFFFFULL) {
-        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+
+    rc = fc_aes_gcm_exec_v2(&local_v2, caps, nonce, nonce_len, aad, aad_len, in, len, out, tag_io, encrypt);
+    fc_secure_wipe(&local_v2, sizeof(local_v2));
+    fc_secure_wipe(&local_v1, sizeof(local_v1));
+    return rc;
+}
+
+static int32_t fc_aes_gcm_dispatch_v2(
+    const void *ctx_buf,
+    const uint8_t *nonce, size_t nonce_len,
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *in, size_t len,
+    uint8_t *out, uint8_t *tag_io, int encrypt
+) {
+    int32_t rc = fc_aes_gcm_validate_args(ctx_buf, nonce, nonce_len, aad, aad_len, in, len, out, tag_io);
+    if (rc != FEATHER_CRYPTO_OK) {
+        return rc;
     }
 
     fc_aes_gcm_ctx_t local_copy;
-    const fc_aes_gcm_ctx_t *ctx;
-    if ((((uintptr_t)ctx_buf) & 15u) == 0u) {
-        ctx = (const fc_aes_gcm_ctx_t *)ctx_buf;
-    } else {
-        memcpy(&local_copy, ctx_buf, sizeof(local_copy));
-        ctx = &local_copy;
-    }
-    if (ctx->magic != FC_GCM_MAGIC || (ctx->nr != 10u && ctx->nr != 12u && ctx->nr != 14u)) {
-        if (ctx == &local_copy) fc_secure_wipe(&local_copy, sizeof(local_copy));
+    memcpy(&local_copy, ctx_buf, sizeof(local_copy));
+    if (local_copy.magic != FC_GCM_V2_MAGIC ||
+        (local_copy.nr != 10u && local_copy.nr != 12u && local_copy.nr != 14u)) {
+        fc_secure_wipe(&local_copy, sizeof(local_copy));
         return FEATHER_CRYPTO_ERR_INVALID_ARG;
     }
 
-    int32_t rc;
-    uint32_t caps = feather_crypto_caps();
-#if FEATHER_ARM64_INTRINSICS
-    if ((caps & (FEATHER_CAP_ARM_AES | FEATHER_CAP_ARM_PMULL)) == (FEATHER_CAP_ARM_AES | FEATHER_CAP_ARM_PMULL)) {
-        rc = arm_aes_gcm_exec_ctx(ctx, nonce, nonce_len, aad, aad_len, in, len, out, tag_io, encrypt);
-    } else
-#elif FEATHER_X86_64_INTRINSICS
-    if ((caps & (FEATHER_CAP_X86_AESNI | FEATHER_CAP_X86_PCLMUL | FEATHER_CAP_X86_SSSE3)) ==
-        (FEATHER_CAP_X86_AESNI | FEATHER_CAP_X86_PCLMUL | FEATHER_CAP_X86_SSSE3)) {
-        rc = x86_aes_gcm_exec_ctx(ctx, nonce, nonce_len, aad, aad_len, in, len, out, tag_io, encrypt);
-    } else
-#else
-    (void)caps;
-#endif
-    {
-        rc = aes_gcm_exec_sw(ctx, nonce, nonce_len, aad, aad_len, in, len, out, tag_io, encrypt);
-    }
-
-    if (ctx == &local_copy) {
-        fc_secure_wipe(&local_copy, sizeof(local_copy));
-    }
+    rc = fc_aes_gcm_exec_v2(&local_copy, feather_crypto_caps(), nonce, nonce_len,
+                            aad, aad_len, in, len, out, tag_io, encrypt);
+    fc_secure_wipe(&local_copy, sizeof(local_copy));
     return rc;
 }
 
@@ -1453,7 +2034,7 @@ FEATHER_CRYPTO_API int32_t feather_aes_gcm_encrypt_ctx(
     uint8_t *ct_out,
     uint8_t *tag_out
 ) {
-    return fc_aes_gcm_dispatch(ctx_buf, nonce, nonce_len, aad, aad_len, pt, pt_len, ct_out, tag_out, 1);
+    return fc_aes_gcm_dispatch_v1(ctx_buf, nonce, nonce_len, aad, aad_len, pt, pt_len, ct_out, tag_out, 1);
 }
 
 FEATHER_CRYPTO_API int32_t feather_aes_gcm_decrypt_ctx(
@@ -1467,7 +2048,35 @@ FEATHER_CRYPTO_API int32_t feather_aes_gcm_decrypt_ctx(
     const uint8_t *tag_in,
     uint8_t *pt_out
 ) {
-    return fc_aes_gcm_dispatch(ctx_buf, nonce, nonce_len, aad, aad_len, ct, ct_len, pt_out, (uint8_t *)tag_in, 0);
+    return fc_aes_gcm_dispatch_v1(ctx_buf, nonce, nonce_len, aad, aad_len, ct, ct_len, pt_out, (uint8_t *)tag_in, 0);
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_gcm_encrypt_ctx_v2(
+    const void *ctx_buf,
+    const uint8_t *nonce,
+    size_t nonce_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    const uint8_t *pt,
+    size_t pt_len,
+    uint8_t *ct_out,
+    uint8_t *tag_out
+) {
+    return fc_aes_gcm_dispatch_v2(ctx_buf, nonce, nonce_len, aad, aad_len, pt, pt_len, ct_out, tag_out, 1);
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_gcm_decrypt_ctx_v2(
+    const void *ctx_buf,
+    const uint8_t *nonce,
+    size_t nonce_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    const uint8_t *ct,
+    size_t ct_len,
+    const uint8_t *tag_in,
+    uint8_t *pt_out
+) {
+    return fc_aes_gcm_dispatch_v2(ctx_buf, nonce, nonce_len, aad, aad_len, ct, ct_len, pt_out, (uint8_t *)tag_in, 0);
 }
 
 FEATHER_CRYPTO_API int32_t feather_aes_gcm_encrypt(
@@ -1483,11 +2092,11 @@ FEATHER_CRYPTO_API int32_t feather_aes_gcm_encrypt(
     uint8_t *tag_out
 ) {
     fc_aes_gcm_ctx_t ctx;
-    int32_t rc = feather_aes_gcm_key_init(&ctx, key, key_len);
+    int32_t rc = feather_aes_gcm_key_init_v2(&ctx, key, key_len);
     if (rc != FEATHER_CRYPTO_OK) {
         return rc;
     }
-    rc = fc_aes_gcm_dispatch(&ctx, nonce, nonce_len, aad, aad_len, pt, pt_len, ct_out, tag_out, 1);
+    rc = fc_aes_gcm_dispatch_v2(&ctx, nonce, nonce_len, aad, aad_len, pt, pt_len, ct_out, tag_out, 1);
     fc_secure_wipe(&ctx, sizeof(ctx));
     return rc;
 }
@@ -1505,11 +2114,11 @@ FEATHER_CRYPTO_API int32_t feather_aes_gcm_decrypt(
     uint8_t *pt_out
 ) {
     fc_aes_gcm_ctx_t ctx;
-    int32_t rc = feather_aes_gcm_key_init(&ctx, key, key_len);
+    int32_t rc = feather_aes_gcm_key_init_v2(&ctx, key, key_len);
     if (rc != FEATHER_CRYPTO_OK) {
         return rc;
     }
-    rc = fc_aes_gcm_dispatch(&ctx, nonce, nonce_len, aad, aad_len, ct, ct_len, pt_out, (uint8_t *)tag_in, 0);
+    rc = fc_aes_gcm_dispatch_v2(&ctx, nonce, nonce_len, aad, aad_len, ct, ct_len, pt_out, (uint8_t *)tag_in, 0);
     fc_secure_wipe(&ctx, sizeof(ctx));
     return rc;
 }
@@ -1520,8 +2129,9 @@ static void aes_ctr_crypt_sw(const uint8_t rk[240], uint32_t nr,
     uint64_t hi = fc_load_be64(iv_inout);
     uint64_t lo = fc_load_be64(iv_inout + 8u);
     size_t off = 0u;
+    uint8_t cbuf[16], ks[16];
+    memset(ks, 0, sizeof(ks));
     while (off < len) {
-        uint8_t cbuf[16], ks[16];
         fc_store_be64(cbuf, hi);
         fc_store_be64(cbuf + 8u, lo);
         lo += 1ULL;
@@ -1535,6 +2145,28 @@ static void aes_ctr_crypt_sw(const uint8_t rk[240], uint32_t nr,
     }
     fc_store_be64(iv_inout, hi);
     fc_store_be64(iv_inout + 8u, lo);
+    fc_secure_wipe(cbuf, sizeof(cbuf));
+    fc_secure_wipe(ks, sizeof(ks));
+}
+
+static void fc_aes_ctr_blocks_dispatch(const uint8_t rk[240], uint32_t nr,
+                                       uint8_t iv_inout[16], const uint8_t *in, size_t len, uint8_t *out) {
+    if (len == 0u) return;
+    uint32_t caps = feather_crypto_caps();
+#if FEATHER_ARM64_INTRINSICS
+    if ((caps & FEATHER_CAP_ARM_AES) != 0u) {
+        arm_aes_ctr_crypt(rk, nr, iv_inout, in, len, out);
+        return;
+    }
+#elif FEATHER_X86_64_INTRINSICS
+    if ((caps & FEATHER_CAP_X86_AESNI) != 0u) {
+        x86_aes_ctr_crypt(rk, nr, iv_inout, in, len, out);
+        return;
+    }
+#else
+    (void)caps;
+#endif
+    aes_ctr_crypt_sw(rk, nr, iv_inout, in, len, out);
 }
 
 FEATHER_CRYPTO_API int32_t feather_aes_ctr_crypt(
@@ -1557,29 +2189,159 @@ FEATHER_CRYPTO_API int32_t feather_aes_ctr_crypt(
     if (rc != FEATHER_CRYPTO_OK) {
         return rc;
     }
+    if (len > 0u) {
+        fc_aes_ctr_blocks_dispatch(rk, nr, iv_inout, in, len, out);
+    }
+    fc_secure_wipe(rk, sizeof(rk));
+    return FEATHER_CRYPTO_OK;
+}
+
+#define FC_CTR_MAGIC 0x46435452u
+
+typedef struct {
+    uint8_t rk[240];
+    uint8_t iv[16];
+    uint8_t ks[16];
+    uint32_t nr;
+    uint32_t ks_used;
+    uint32_t magic;
+    uint32_t reserved[5];
+} fc_aes_ctr_ctx_t;
+
+typedef char fc_assert_ctr_ctx_size[(sizeof(fc_aes_ctr_ctx_t) == FEATHER_AES_CTR_CTX_SIZE) ? 1 : -1];
+
+FEATHER_CRYPTO_EXPORT size_t feather_aes_ctr_ctx_size(void) {
+    return sizeof(fc_aes_ctr_ctx_t);
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_ctr_ctx_init(
+    void *ctx_buf,
+    const uint8_t *key,
+    size_t key_len,
+    const uint8_t iv[16]
+) {
+    if (ctx_buf == NULL || key == NULL || iv == NULL) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    fc_aes_ctr_ctx_t local;
+    memset(&local, 0, sizeof(local));
+    int32_t rc = aes_expand_key(key, key_len, local.rk, &local.nr);
+    if (rc != FEATHER_CRYPTO_OK) {
+        fc_secure_wipe(&local, sizeof(local));
+        return rc;
+    }
+    memcpy(local.iv, iv, 16u);
+    local.ks_used = 0u;
+    local.magic = FC_CTR_MAGIC;
+    memcpy(ctx_buf, &local, sizeof(local));
+    fc_secure_wipe(&local, sizeof(local));
+    return FEATHER_CRYPTO_OK;
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_ctr_ctx_set_iv(
+    void *ctx_buf,
+    const uint8_t iv[16]
+) {
+    if (ctx_buf == NULL || iv == NULL) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    fc_aes_ctr_ctx_t local;
+    memcpy(&local, ctx_buf, sizeof(local));
+    if (local.magic != FC_CTR_MAGIC || (local.nr != 10u && local.nr != 12u && local.nr != 14u)) {
+        fc_secure_wipe(&local, sizeof(local));
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    memcpy(local.iv, iv, 16u);
+    fc_secure_wipe(local.ks, sizeof(local.ks));
+    local.ks_used = 0u;
+    memcpy(ctx_buf, &local, sizeof(local));
+    fc_secure_wipe(&local, sizeof(local));
+    return FEATHER_CRYPTO_OK;
+}
+
+static int32_t fc_aes_ctr_ctx_crypt_internal(fc_aes_ctr_ctx_t *ctx,
+                                             const uint8_t *in, size_t len, uint8_t *out) {
+    if (ctx->magic != FC_CTR_MAGIC ||
+        (ctx->nr != 10u && ctx->nr != 12u && ctx->nr != 14u) ||
+        ctx->ks_used > 16u) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
     if (len == 0u) {
-        fc_secure_wipe(rk, sizeof(rk));
         return FEATHER_CRYPTO_OK;
     }
 
-    uint32_t caps = feather_crypto_caps();
-#if FEATHER_ARM64_INTRINSICS
-    if ((caps & FEATHER_CAP_ARM_AES) != 0u) {
-        arm_aes_ctr_crypt(rk, nr, iv_inout, in, len, out);
-    } else
-#elif FEATHER_X86_64_INTRINSICS
-    if ((caps & FEATHER_CAP_X86_AESNI) != 0u) {
-        x86_aes_ctr_crypt(rk, nr, iv_inout, in, len, out);
-    } else
-#else
-    (void)caps;
-#endif
-    {
-        aes_ctr_crypt_sw(rk, nr, iv_inout, in, len, out);
+    size_t off = 0u;
+    /* Consume any buffered partial-block keystream first. */
+    if (ctx->ks_used > 0u && ctx->ks_used < 16u) {
+        size_t avail = 16u - (size_t)ctx->ks_used;
+        size_t take = (len < avail) ? len : avail;
+        for (size_t i = 0u; i < take; i++) {
+            out[i] = (uint8_t)(in[i] ^ ctx->ks[(size_t)ctx->ks_used + i]);
+        }
+        ctx->ks_used = (uint32_t)(ctx->ks_used + (uint32_t)take);
+        if (ctx->ks_used == 16u) {
+            fc_secure_wipe(ctx->ks, sizeof(ctx->ks));
+            ctx->ks_used = 0u;
+        }
+        off += take;
+        if (off == len) {
+            return FEATHER_CRYPTO_OK;
+        }
     }
 
-    fc_secure_wipe(rk, sizeof(rk));
+    size_t rem_total = len - off;
+    size_t full_bytes = rem_total & ~(size_t)15u;
+    if (full_bytes > 0u) {
+        fc_aes_ctr_blocks_dispatch(ctx->rk, ctx->nr, ctx->iv, in + off, full_bytes, out + off);
+        off += full_bytes;
+    }
+
+    if (off < len) {
+        size_t tail = len - off;
+        fc_aes_encrypt_block_dispatch(ctx->rk, ctx->nr, ctx->iv, ctx->ks);
+        uint64_t hi = fc_load_be64(ctx->iv);
+        uint64_t lo = fc_load_be64(ctx->iv + 8u);
+        lo += 1ULL;
+        if (lo == 0ULL) hi += 1ULL;
+        fc_store_be64(ctx->iv, hi);
+        fc_store_be64(ctx->iv + 8u, lo);
+
+        for (size_t i = 0u; i < tail; i++) {
+            out[off + i] = (uint8_t)(in[off + i] ^ ctx->ks[i]);
+        }
+        ctx->ks_used = (uint32_t)tail;
+    }
+
     return FEATHER_CRYPTO_OK;
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_ctr_ctx_crypt(
+    void *ctx_buf,
+    const uint8_t *in,
+    size_t len,
+    uint8_t *out
+) {
+    if (ctx_buf == NULL) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    if (len > 0u && (in == NULL || out == NULL)) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    fc_aes_ctr_ctx_t local;
+    memcpy(&local, ctx_buf, sizeof(local));
+    int32_t rc = fc_aes_ctr_ctx_crypt_internal(&local, in, len, out);
+    if (rc == FEATHER_CRYPTO_OK) {
+        memcpy(ctx_buf, &local, sizeof(local));
+    }
+    fc_secure_wipe(&local, sizeof(local));
+    return rc;
+}
+
+FEATHER_CRYPTO_EXPORT void feather_aes_ctr_ctx_wipe(void *ctx_buf) {
+    if (ctx_buf == NULL) {
+        return;
+    }
+    fc_secure_wipe(ctx_buf, sizeof(fc_aes_ctr_ctx_t));
 }
 
 /* =========================================================================
@@ -1601,8 +2363,8 @@ static void chacha20_init_state(uint32_t st[16], const uint8_t key32[32], uint64
     st[1]  = 0x3320646eu;
     st[2]  = 0x79622d32u;
     st[3]  = 0x6b206574u;
-    for (int i = 0; i < 8; i++) {
-        st[4 + i] = fc_load_le32(key32 + (size_t)i * 4u);
+    for (size_t i = 0u; i < 8u; i++) {
+        st[4u + i] = fc_load_le32(key32 + i * 4u);
     }
     st[12] = (uint32_t)(counter & 0xFFFFFFFFULL);
     st[13] = (uint32_t)(counter >> 32u);
@@ -1610,7 +2372,6 @@ static void chacha20_init_state(uint32_t st[16], const uint8_t key32[32], uint64
     st[15] = fc_load_le32(nonce8 + 4u);
 }
 
-FEATHER_COLD_OPT
 static void chacha20_block_sw(const uint32_t st[16], uint8_t out[64]) {
     uint32_t x[16];
     memcpy(x, st, sizeof(x));
@@ -1625,9 +2386,10 @@ static void chacha20_block_sw(const uint32_t st[16], uint8_t out[64]) {
         CHACHA_QR(x[2], x[7], x[8],  x[13]);
         CHACHA_QR(x[3], x[4], x[9],  x[14]);
     }
-    for (int i = 0; i < 16; i++) {
-        fc_store_le32(out + i * 4, x[i] + st[i]);
+    for (size_t i = 0u; i < 16u; i++) {
+        fc_store_le32(out + i * 4u, x[i] + st[i]);
     }
+    fc_secure_wipe(x, sizeof(x));
 }
 
 #if FEATHER_ARM64_INTRINSICS
@@ -1683,10 +2445,6 @@ static size_t chacha20_xor_neon4(const uint32_t init[16], uint64_t *counter_io,
     uint64_t ctr = *counter_io;
     size_t off = 0u;
 
-    /*
-     * Only the 16 working state vectors x0..x15 + tbl8 stay live across the
-     * 10 double-rounds (17 of 32 NEON registers), avoiding register spills.
-     */
     while (off + 256u <= len) {
         uint32_t c_lo[4] = {
             (uint32_t)(ctr), (uint32_t)(ctr + 1ULL),
@@ -1754,13 +2512,6 @@ static inline __m128i sse2_rotl32(__m128i v, int n) {
     return _mm_or_si128(_mm_slli_epi32(v, n), _mm_srli_epi32(v, 32 - n));
 }
 
-#define SSE2_QR(a, b, c, d) do { \
-    (a) = _mm_add_epi32((a), (b)); (d) = sse2_rotl32(_mm_xor_si128((d), (a)), 16); \
-    (c) = _mm_add_epi32((c), (d)); (b) = sse2_rotl32(_mm_xor_si128((b), (c)), 12); \
-    (a) = _mm_add_epi32((a), (b)); (d) = sse2_rotl32(_mm_xor_si128((d), (a)), 8);  \
-    (c) = _mm_add_epi32((c), (d)); (b) = sse2_rotl32(_mm_xor_si128((b), (c)), 7);  \
-} while (0)
-
 static inline void sse2_xor_transpose4(__m128i r0, __m128i r1, __m128i r2, __m128i r3,
                                        const uint8_t *in, uint8_t *out, size_t col_off) {
     __m128i t0 = _mm_unpacklo_epi32(r0, r1);
@@ -1782,6 +2533,13 @@ static inline void sse2_xor_transpose4(__m128i r0, __m128i r1, __m128i r2, __m12
     _mm_storeu_si128((__m128i *)(void *)(out + col_off + 192u),
                      _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + col_off + 192u)), b3));
 }
+
+#define SSE2_QR(a, b, c, d) do { \
+    (a) = _mm_add_epi32((a), (b)); (d) = sse2_rotl32(_mm_xor_si128((d), (a)), 16); \
+    (c) = _mm_add_epi32((c), (d)); (b) = sse2_rotl32(_mm_xor_si128((b), (c)), 12); \
+    (a) = _mm_add_epi32((a), (b)); (d) = sse2_rotl32(_mm_xor_si128((d), (a)), 8);  \
+    (c) = _mm_add_epi32((c), (d)); (b) = sse2_rotl32(_mm_xor_si128((b), (c)), 7);  \
+} while (0)
 
 FEATHER_NOINLINE
 static size_t chacha20_xor_sse2_4(const uint32_t init[16], uint64_t *counter_io,
@@ -1852,6 +2610,224 @@ static size_t chacha20_xor_sse2_4(const uint32_t init[16], uint64_t *counter_io,
 }
 
 #undef SSE2_QR
+
+#define SSSE3_QR(a, b, c, d, r16, r8) do { \
+    (a) = _mm_add_epi32((a), (b)); (d) = _mm_shuffle_epi8(_mm_xor_si128((d), (a)), (r16)); \
+    (c) = _mm_add_epi32((c), (d)); (b) = sse2_rotl32(_mm_xor_si128((b), (c)), 12);         \
+    (a) = _mm_add_epi32((a), (b)); (d) = _mm_shuffle_epi8(_mm_xor_si128((d), (a)), (r8));  \
+    (c) = _mm_add_epi32((c), (d)); (b) = sse2_rotl32(_mm_xor_si128((b), (c)), 7);          \
+} while (0)
+
+FEATHER_TARGET_X86_SSSE3
+static size_t chacha20_xor_ssse3_4(const uint32_t init[16], uint64_t *counter_io,
+                                   const uint8_t *in, size_t len, uint8_t *out) {
+    const __m128i rot16 = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+    const __m128i rot8  = _mm_setr_epi8(3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14);
+    uint64_t ctr = *counter_io;
+    size_t off = 0u;
+
+    while (off + 256u <= len) {
+        __m128i i12 = _mm_set_epi32((int)(uint32_t)(ctr + 3ULL), (int)(uint32_t)(ctr + 2ULL),
+                                    (int)(uint32_t)(ctr + 1ULL), (int)(uint32_t)(ctr));
+        __m128i i13 = _mm_set_epi32((int)(uint32_t)((ctr + 3ULL) >> 32u), (int)(uint32_t)((ctr + 2ULL) >> 32u),
+                                    (int)(uint32_t)((ctr + 1ULL) >> 32u), (int)(uint32_t)(ctr >> 32u));
+        ctr += 4ULL;
+
+        __m128i x0  = _mm_set1_epi32((int)init[0]);
+        __m128i x1  = _mm_set1_epi32((int)init[1]);
+        __m128i x2  = _mm_set1_epi32((int)init[2]);
+        __m128i x3  = _mm_set1_epi32((int)init[3]);
+        __m128i x4  = _mm_set1_epi32((int)init[4]);
+        __m128i x5  = _mm_set1_epi32((int)init[5]);
+        __m128i x6  = _mm_set1_epi32((int)init[6]);
+        __m128i x7  = _mm_set1_epi32((int)init[7]);
+        __m128i x8  = _mm_set1_epi32((int)init[8]);
+        __m128i x9  = _mm_set1_epi32((int)init[9]);
+        __m128i x10 = _mm_set1_epi32((int)init[10]);
+        __m128i x11 = _mm_set1_epi32((int)init[11]);
+        __m128i x12 = i12;
+        __m128i x13 = i13;
+        __m128i x14 = _mm_set1_epi32((int)init[14]);
+        __m128i x15 = _mm_set1_epi32((int)init[15]);
+
+        for (int r = 0; r < 10; r++) {
+            SSSE3_QR(x0, x4, x8,  x12, rot16, rot8);
+            SSSE3_QR(x1, x5, x9,  x13, rot16, rot8);
+            SSSE3_QR(x2, x6, x10, x14, rot16, rot8);
+            SSSE3_QR(x3, x7, x11, x15, rot16, rot8);
+            SSSE3_QR(x0, x5, x10, x15, rot16, rot8);
+            SSSE3_QR(x1, x6, x11, x12, rot16, rot8);
+            SSSE3_QR(x2, x7, x8,  x13, rot16, rot8);
+            SSSE3_QR(x3, x4, x9,  x14, rot16, rot8);
+        }
+
+        sse2_xor_transpose4(_mm_add_epi32(x0, _mm_set1_epi32((int)init[0])),
+                            _mm_add_epi32(x1, _mm_set1_epi32((int)init[1])),
+                            _mm_add_epi32(x2, _mm_set1_epi32((int)init[2])),
+                            _mm_add_epi32(x3, _mm_set1_epi32((int)init[3])),
+                            in + off, out + off, 0u);
+        sse2_xor_transpose4(_mm_add_epi32(x4, _mm_set1_epi32((int)init[4])),
+                            _mm_add_epi32(x5, _mm_set1_epi32((int)init[5])),
+                            _mm_add_epi32(x6, _mm_set1_epi32((int)init[6])),
+                            _mm_add_epi32(x7, _mm_set1_epi32((int)init[7])),
+                            in + off, out + off, 16u);
+        sse2_xor_transpose4(_mm_add_epi32(x8, _mm_set1_epi32((int)init[8])),
+                            _mm_add_epi32(x9, _mm_set1_epi32((int)init[9])),
+                            _mm_add_epi32(x10, _mm_set1_epi32((int)init[10])),
+                            _mm_add_epi32(x11, _mm_set1_epi32((int)init[11])),
+                            in + off, out + off, 32u);
+        sse2_xor_transpose4(_mm_add_epi32(x12, i12),
+                            _mm_add_epi32(x13, i13),
+                            _mm_add_epi32(x14, _mm_set1_epi32((int)init[14])),
+                            _mm_add_epi32(x15, _mm_set1_epi32((int)init[15])),
+                            in + off, out + off, 48u);
+        off += 256u;
+    }
+
+    *counter_io = ctr;
+    return off;
+}
+
+#undef SSSE3_QR
+
+FEATHER_TARGET_X86_AVX2_INLINE __m256i avx2_rotl32(__m256i v, int n) {
+    return _mm256_or_si256(_mm256_slli_epi32(v, n), _mm256_srli_epi32(v, 32 - n));
+}
+
+FEATHER_TARGET_X86_AVX2_INLINE void avx2_xor_transpose8(
+    __m256i r0, __m256i r1, __m256i r2, __m256i r3,
+    const uint8_t *in, uint8_t *out, size_t col_off
+) {
+    __m256i t0 = _mm256_unpacklo_epi32(r0, r1);
+    __m256i t1 = _mm256_unpackhi_epi32(r0, r1);
+    __m256i t2 = _mm256_unpacklo_epi32(r2, r3);
+    __m256i t3 = _mm256_unpackhi_epi32(r2, r3);
+
+    __m256i b0 = _mm256_unpacklo_epi64(t0, t2);
+    __m256i b1 = _mm256_unpackhi_epi64(t0, t2);
+    __m256i b2 = _mm256_unpacklo_epi64(t1, t3);
+    __m256i b3 = _mm256_unpackhi_epi64(t1, t3);
+
+    _mm_storeu_si128((__m128i *)(void *)(out + col_off + 0u),
+                     _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + col_off + 0u)),
+                                   _mm256_castsi256_si128(b0)));
+    _mm_storeu_si128((__m128i *)(void *)(out + col_off + 64u),
+                     _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + col_off + 64u)),
+                                   _mm256_castsi256_si128(b1)));
+    _mm_storeu_si128((__m128i *)(void *)(out + col_off + 128u),
+                     _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + col_off + 128u)),
+                                   _mm256_castsi256_si128(b2)));
+    _mm_storeu_si128((__m128i *)(void *)(out + col_off + 192u),
+                     _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + col_off + 192u)),
+                                   _mm256_castsi256_si128(b3)));
+
+    _mm_storeu_si128((__m128i *)(void *)(out + col_off + 256u),
+                     _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + col_off + 256u)),
+                                   _mm256_extracti128_si256(b0, 1)));
+    _mm_storeu_si128((__m128i *)(void *)(out + col_off + 320u),
+                     _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + col_off + 320u)),
+                                   _mm256_extracti128_si256(b1, 1)));
+    _mm_storeu_si128((__m128i *)(void *)(out + col_off + 384u),
+                     _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + col_off + 384u)),
+                                   _mm256_extracti128_si256(b2, 1)));
+    _mm_storeu_si128((__m128i *)(void *)(out + col_off + 448u),
+                     _mm_xor_si128(_mm_loadu_si128((const __m128i *)(const void *)(in + col_off + 448u)),
+                                   _mm256_extracti128_si256(b3, 1)));
+}
+
+#define AVX2_QR(a, b, c, d, r16, r8) do { \
+    (a) = _mm256_add_epi32((a), (b)); (d) = _mm256_shuffle_epi8(_mm256_xor_si256((d), (a)), (r16)); \
+    (c) = _mm256_add_epi32((c), (d)); (b) = avx2_rotl32(_mm256_xor_si256((b), (c)), 12);            \
+    (a) = _mm256_add_epi32((a), (b)); (d) = _mm256_shuffle_epi8(_mm256_xor_si256((d), (a)), (r8));  \
+    (c) = _mm256_add_epi32((c), (d)); (b) = avx2_rotl32(_mm256_xor_si256((b), (c)), 7);             \
+} while (0)
+
+FEATHER_TARGET_X86_AVX2
+static size_t chacha20_xor_avx2_8(const uint32_t init[16], uint64_t *counter_io,
+                                  const uint8_t *in, size_t len, uint8_t *out) {
+    const __m256i rot16 = _mm256_setr_epi8(
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13
+    );
+    const __m256i rot8 = _mm256_setr_epi8(
+        3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14,
+        3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14
+    );
+    uint64_t ctr = *counter_io;
+    size_t off = 0u;
+
+    while (off + 512u <= len) {
+        __m256i i12 = _mm256_setr_epi32(
+            (int)(uint32_t)(ctr + 0ULL), (int)(uint32_t)(ctr + 1ULL),
+            (int)(uint32_t)(ctr + 2ULL), (int)(uint32_t)(ctr + 3ULL),
+            (int)(uint32_t)(ctr + 4ULL), (int)(uint32_t)(ctr + 5ULL),
+            (int)(uint32_t)(ctr + 6ULL), (int)(uint32_t)(ctr + 7ULL)
+        );
+        __m256i i13 = _mm256_setr_epi32(
+            (int)(uint32_t)((ctr + 0ULL) >> 32u), (int)(uint32_t)((ctr + 1ULL) >> 32u),
+            (int)(uint32_t)((ctr + 2ULL) >> 32u), (int)(uint32_t)((ctr + 3ULL) >> 32u),
+            (int)(uint32_t)((ctr + 4ULL) >> 32u), (int)(uint32_t)((ctr + 5ULL) >> 32u),
+            (int)(uint32_t)((ctr + 6ULL) >> 32u), (int)(uint32_t)((ctr + 7ULL) >> 32u)
+        );
+        ctr += 8ULL;
+
+        __m256i x0  = _mm256_set1_epi32((int)init[0]);
+        __m256i x1  = _mm256_set1_epi32((int)init[1]);
+        __m256i x2  = _mm256_set1_epi32((int)init[2]);
+        __m256i x3  = _mm256_set1_epi32((int)init[3]);
+        __m256i x4  = _mm256_set1_epi32((int)init[4]);
+        __m256i x5  = _mm256_set1_epi32((int)init[5]);
+        __m256i x6  = _mm256_set1_epi32((int)init[6]);
+        __m256i x7  = _mm256_set1_epi32((int)init[7]);
+        __m256i x8  = _mm256_set1_epi32((int)init[8]);
+        __m256i x9  = _mm256_set1_epi32((int)init[9]);
+        __m256i x10 = _mm256_set1_epi32((int)init[10]);
+        __m256i x11 = _mm256_set1_epi32((int)init[11]);
+        __m256i x12 = i12;
+        __m256i x13 = i13;
+        __m256i x14 = _mm256_set1_epi32((int)init[14]);
+        __m256i x15 = _mm256_set1_epi32((int)init[15]);
+
+        for (int r = 0; r < 10; r++) {
+            AVX2_QR(x0, x4, x8,  x12, rot16, rot8);
+            AVX2_QR(x1, x5, x9,  x13, rot16, rot8);
+            AVX2_QR(x2, x6, x10, x14, rot16, rot8);
+            AVX2_QR(x3, x7, x11, x15, rot16, rot8);
+            AVX2_QR(x0, x5, x10, x15, rot16, rot8);
+            AVX2_QR(x1, x6, x11, x12, rot16, rot8);
+            AVX2_QR(x2, x7, x8,  x13, rot16, rot8);
+            AVX2_QR(x3, x4, x9,  x14, rot16, rot8);
+        }
+
+        avx2_xor_transpose8(_mm256_add_epi32(x0, _mm256_set1_epi32((int)init[0])),
+                            _mm256_add_epi32(x1, _mm256_set1_epi32((int)init[1])),
+                            _mm256_add_epi32(x2, _mm256_set1_epi32((int)init[2])),
+                            _mm256_add_epi32(x3, _mm256_set1_epi32((int)init[3])),
+                            in + off, out + off, 0u);
+        avx2_xor_transpose8(_mm256_add_epi32(x4, _mm256_set1_epi32((int)init[4])),
+                            _mm256_add_epi32(x5, _mm256_set1_epi32((int)init[5])),
+                            _mm256_add_epi32(x6, _mm256_set1_epi32((int)init[6])),
+                            _mm256_add_epi32(x7, _mm256_set1_epi32((int)init[7])),
+                            in + off, out + off, 16u);
+        avx2_xor_transpose8(_mm256_add_epi32(x8, _mm256_set1_epi32((int)init[8])),
+                            _mm256_add_epi32(x9, _mm256_set1_epi32((int)init[9])),
+                            _mm256_add_epi32(x10, _mm256_set1_epi32((int)init[10])),
+                            _mm256_add_epi32(x11, _mm256_set1_epi32((int)init[11])),
+                            in + off, out + off, 32u);
+        avx2_xor_transpose8(_mm256_add_epi32(x12, i12),
+                            _mm256_add_epi32(x13, i13),
+                            _mm256_add_epi32(x14, _mm256_set1_epi32((int)init[14])),
+                            _mm256_add_epi32(x15, _mm256_set1_epi32((int)init[15])),
+                            in + off, out + off, 48u);
+        off += 512u;
+    }
+
+    *counter_io = ctr;
+    _mm256_zeroupper();
+    return off;
+}
+
+#undef AVX2_QR
 #endif /* FEATHER_X86_64_INTRINSICS */
 
 static void chacha20_xor_stream(const uint8_t key32[32], uint64_t seq, uint64_t counter,
@@ -1860,21 +2836,30 @@ static void chacha20_xor_stream(const uint8_t key32[32], uint64_t seq, uint64_t 
         return;
     }
     uint32_t st[16];
+    uint8_t ks[64];
+    memset(ks, 0, sizeof(ks));
     chacha20_init_state(st, key32, seq, counter);
     size_t off = 0u;
+    uint32_t caps = feather_crypto_caps();
 
 #if FEATHER_ARM64_INTRINSICS
-    if (len >= 256u && (feather_crypto_caps() & FEATHER_CAP_ARM_NEON) != 0u) {
+    if (len >= 256u && (caps & FEATHER_CAP_ARM_NEON) != 0u) {
         off = chacha20_xor_neon4(st, &counter, in, len, out);
     }
 #elif FEATHER_X86_64_INTRINSICS
-    if (len >= 256u) {
-        off = chacha20_xor_sse2_4(st, &counter, in, len, out);
+    if (len - off >= 512u && (caps & FEATHER_CAP_X86_AVX2) != 0u) {
+        off += chacha20_xor_avx2_8(st, &counter, in + off, len - off, out + off);
     }
+    if (len - off >= 256u && (caps & FEATHER_CAP_X86_SSSE3) != 0u) {
+        off += chacha20_xor_ssse3_4(st, &counter, in + off, len - off, out + off);
+    } else if (len - off >= 256u && (caps & FEATHER_CAP_X86_SSE2) != 0u) {
+        off += chacha20_xor_sse2_4(st, &counter, in + off, len - off, out + off);
+    }
+#else
+    (void)caps;
 #endif
 
     while (off < len) {
-        uint8_t ks[64];
         st[12] = (uint32_t)(counter & 0xFFFFFFFFULL);
         st[13] = (uint32_t)(counter >> 32u);
         counter += 1ULL;
@@ -1886,13 +2871,14 @@ static void chacha20_xor_stream(const uint8_t key32[32], uint64_t seq, uint64_t 
         off += take;
     }
     fc_secure_wipe(st, sizeof(st));
+    fc_secure_wipe(ks, sizeof(ks));
 }
 
 /* =========================================================================
- * Poly1305 (64-bit __uint128_t + Portable 32-bit Donna Radix-2^26 Fallback)
+ * Poly1305 (64-bit __uint128_t / MSVC _umul128 + Portable 32-bit Fallback)
  * ========================================================================= */
 
-#if !defined(__SIZEOF_INT128__) || defined(FEATHER_CRYPTO_TEST_HOOKS)
+#if (!defined(__SIZEOF_INT128__) && !(defined(_MSC_VER) && defined(_M_X64))) || defined(FEATHER_CRYPTO_TEST_HOOKS)
 static void poly1305_mac_32(const uint8_t key32[32], const uint8_t *msg, size_t len, uint8_t tag[16]) {
     uint32_t r0 = (fc_load_le32(key32 + 0u))        & 0x3ffffffu;
     uint32_t r1 = (fc_load_le32(key32 + 3u) >> 2u)  & 0x3ffff03u;
@@ -1902,9 +2888,10 @@ static void poly1305_mac_32(const uint8_t key32[32], const uint8_t *msg, size_t 
 
     uint32_t s1 = r1 * 5u, s2 = r2 * 5u, s3 = r3 * 5u, s4 = r4 * 5u;
     uint32_t h0 = 0u, h1 = 0u, h2 = 0u, h3 = 0u, h4 = 0u;
+    uint8_t block[16];
+    memset(block, 0, sizeof(block));
 
     while (len > 0u) {
-        uint8_t block[16];
         const uint8_t *bp;
         uint32_t hibit;
         if (len >= 16u) {
@@ -1977,6 +2964,7 @@ static void poly1305_mac_32(const uint8_t key32[32], const uint8_t *msg, size_t 
     fc_store_le32(tag + 4u,  h1);
     fc_store_le32(tag + 8u,  h2);
     fc_store_le32(tag + 12u, h3);
+    fc_secure_wipe(block, sizeof(block));
 }
 #endif
 
@@ -1990,9 +2978,10 @@ static void poly1305_mac_64(const uint8_t key32[32], const uint8_t *msg, size_t 
     uint64_t s1 = r1 + (r1 >> 2u);
 
     uint64_t h0 = 0ULL, h1 = 0ULL, h2 = 0ULL;
+    uint8_t block[16];
+    memset(block, 0, sizeof(block));
 
     while (len > 0u) {
-        uint8_t block[16];
         uint64_t m0, m1, hibit;
         if (len >= 16u) {
             m0 = fc_load_le64(msg);
@@ -2046,7 +3035,7 @@ static void poly1305_mac_64(const uint8_t key32[32], const uint8_t *msg, size_t 
     fc_u128 g0 = (fc_u128)h0 + 5ULL;
     fc_u128 g1 = (fc_u128)h1 + (uint64_t)(g0 >> 64u);
     uint64_t g2 = h2 + (uint64_t)(g1 >> 64u);
-    uint64_t mask = -(g2 >> 2u);
+    uint64_t mask = 0ULL - (g2 >> 2u);
     h0 = (h0 & ~mask) | ((uint64_t)g0 & mask);
     h1 = (h1 & ~mask) | ((uint64_t)g1 & mask);
 
@@ -2056,11 +3045,94 @@ static void poly1305_mac_64(const uint8_t key32[32], const uint8_t *msg, size_t 
     uint64_t f1 = h1 + pad1 + (uint64_t)(f0 >> 64u);
     fc_store_le64(tag + 0u, (uint64_t)f0);
     fc_store_le64(tag + 8u, f1);
+    fc_secure_wipe(block, sizeof(block));
+}
+#elif defined(_MSC_VER) && defined(_M_X64)
+static inline void fc_msvc_muladd128(uint64_t a, uint64_t b, uint64_t *lo, uint64_t *hi) {
+    uint64_t p_hi = 0ULL;
+    uint64_t p_lo = _umul128(a, b, &p_hi);
+    unsigned char c = _addcarry_u64(0, *lo, p_lo, lo);
+    (void)_addcarry_u64(c, *hi, p_hi, hi);
+}
+
+FEATHER_NOINLINE
+static void poly1305_mac_64(const uint8_t key32[32], const uint8_t *msg, size_t len, uint8_t tag[16]) {
+    uint64_t r0 = fc_load_le64(key32 + 0u) & 0x0ffffffc0fffffffULL;
+    uint64_t r1 = fc_load_le64(key32 + 8u) & 0x0ffffffc0ffffffcULL;
+    uint64_t s1 = r1 + (r1 >> 2u);
+
+    uint64_t h0 = 0ULL, h1 = 0ULL, h2 = 0ULL;
+    uint8_t block[16];
+    memset(block, 0, sizeof(block));
+
+    while (len > 0u) {
+        uint64_t m0, m1, hibit;
+        if (len >= 16u) {
+            m0 = fc_load_le64(msg);
+            m1 = fc_load_le64(msg + 8u);
+            hibit = 1ULL;
+            msg += 16u;
+            len -= 16u;
+        } else {
+            memset(block, 0, sizeof(block));
+            memcpy(block, msg, len);
+            block[len] = 1u;
+            m0 = fc_load_le64(block);
+            m1 = fc_load_le64(block + 8u);
+            hibit = 0ULL;
+            len = 0u;
+        }
+
+        unsigned char c = _addcarry_u64(0, h0, m0, &h0);
+        c = _addcarry_u64(c, h1, m1, &h1);
+        h2 += hibit + (uint64_t)c;
+
+        uint64_t d0_lo = 0ULL, d0_hi = 0ULL;
+        uint64_t d1_lo = 0ULL, d1_hi = 0ULL;
+        fc_msvc_muladd128(h0, r0, &d0_lo, &d0_hi);
+        fc_msvc_muladd128(h1, s1, &d0_lo, &d0_hi);
+
+        fc_msvc_muladd128(h0, r1, &d1_lo, &d1_hi);
+        fc_msvc_muladd128(h1, r0, &d1_lo, &d1_hi);
+        fc_msvc_muladd128(h2, s1, &d1_lo, &d1_hi);
+        uint64_t d2 = h2 * r0;
+
+        h0 = d0_lo;
+        c = _addcarry_u64(0, d1_lo, d0_hi, &h1);
+        d2 += d1_hi + (uint64_t)c;
+
+        uint64_t carry = (d2 >> 2u) * 5ULL;
+        h2 = d2 & 3ULL;
+        c = _addcarry_u64(0, h0, carry, &h0);
+        c = _addcarry_u64(c, h1, 0ULL, &h1);
+        h2 += (uint64_t)c;
+    }
+
+    uint64_t carry = (h2 >> 2u) * 5ULL;
+    h2 &= 3ULL;
+    unsigned char c = _addcarry_u64(0, h0, carry, &h0);
+    c = _addcarry_u64(c, h1, 0ULL, &h1);
+    h2 += (uint64_t)c;
+
+    uint64_t g0 = 0ULL, g1 = 0ULL;
+    c = _addcarry_u64(0, h0, 5ULL, &g0);
+    c = _addcarry_u64(c, h1, 0ULL, &g1);
+    uint64_t g2 = h2 + (uint64_t)c;
+    uint64_t mask = 0ULL - (g2 >> 2u);
+    h0 = (h0 & ~mask) | (g0 & mask);
+    h1 = (h1 & ~mask) | (g1 & mask);
+
+    uint64_t f0 = 0ULL, f1 = 0ULL;
+    c = _addcarry_u64(0, h0, fc_load_le64(key32 + 16u), &f0);
+    (void)_addcarry_u64(c, h1, fc_load_le64(key32 + 24u), &f1);
+    fc_store_le64(tag + 0u, f0);
+    fc_store_le64(tag + 8u, f1);
+    fc_secure_wipe(block, sizeof(block));
 }
 #endif
 
 static void poly1305_mac(const uint8_t key32[32], const uint8_t *msg, size_t len, uint8_t tag[16]) {
-#if defined(__SIZEOF_INT128__)
+#if defined(__SIZEOF_INT128__) || (defined(_MSC_VER) && defined(_M_X64))
     poly1305_mac_64(key32, msg, len, tag);
 #else
     poly1305_mac_32(key32, msg, len, tag);
@@ -2070,6 +3142,9 @@ static void poly1305_mac(const uint8_t key32[32], const uint8_t *msg, size_t len
 #ifdef FEATHER_CRYPTO_TEST_HOOKS
 void feather_crypto_test_poly1305_32(const uint8_t key32[32], const uint8_t *msg, size_t len, uint8_t tag[16]) {
     poly1305_mac_32(key32, msg, len, tag);
+}
+void feather_crypto_test_poly1305_default(const uint8_t key32[32], const uint8_t *msg, size_t len, uint8_t tag[16]) {
+    poly1305_mac(key32, msg, len, tag);
 }
 #endif
 
@@ -2127,6 +3202,7 @@ FEATHER_CRYPTO_API int32_t feather_chacha20_poly1305_decrypt(
     poly1305_mac(blk, ct_tag, ct_len, expected_tag);
 
     int ok = fc_ct_memeq(expected_tag, ct_tag + ct_len, 16u);
+    fc_secure_wipe(expected_tag, sizeof(expected_tag));
     if (!ok) {
         fc_secure_wipe(st, sizeof(st));
         fc_secure_wipe(blk, sizeof(blk));
@@ -2166,11 +3242,12 @@ FEATHER_CRYPTO_API uint32_t feather_chacha20_poly1305_decrypt_len(
     uint32_t result = fc_load_be32(dec);
     fc_secure_wipe(st, sizeof(st));
     fc_secure_wipe(blk, sizeof(blk));
+    fc_secure_wipe(dec, sizeof(dec));
     return result;
 }
 
 /* =========================================================================
- * SHA-256 (Standalone Self-Contained + ARMv8 HW Dispatch) & HMAC-SHA256
+ * SHA-256 (Standalone: ARMv8 SHA2 / x86_64 SHA-NI / Fast SW) & SHA-512
  * ========================================================================= */
 
 #if defined(FEATHER_CRYPTO_STANDALONE) && FEATHER_CRYPTO_STANDALONE
@@ -2201,35 +3278,38 @@ typedef struct {
     size_t block_len;
 } fc_sha256_ctx_t;
 
-FEATHER_COLD_OPT
-static void fc_sha256_compress_sw(uint32_t state[8], const uint8_t block[64]) {
+static void fc_sha256_compress_sw(uint32_t state[8], const uint8_t *p, size_t nblocks) {
     uint32_t w[64];
-    for (size_t i = 0u; i < 16u; i++) {
-        w[i] = fc_load_be32(block + i * 4u);
+    while (nblocks-- > 0u) {
+        for (size_t i = 0u; i < 16u; i++) {
+            w[i] = fc_load_be32(p + i * 4u);
+        }
+        for (size_t i = 16u; i < 64u; i++) {
+            uint32_t s0 = fc_rotr32(w[i - 15u], 7u) ^ fc_rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
+            uint32_t s1 = fc_rotr32(w[i - 2u], 17u) ^ fc_rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
+            w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+        }
+
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+
+        for (size_t i = 0u; i < 64u; i++) {
+            uint32_t S1 = fc_rotr32(e, 6u) ^ fc_rotr32(e, 11u) ^ fc_rotr32(e, 25u);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = h + S1 + ch + kFcSha256K[i] + w[i];
+            uint32_t S0 = fc_rotr32(a, 2u) ^ fc_rotr32(a, 13u) ^ fc_rotr32(a, 22u);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+        p += 64u;
     }
-    for (size_t i = 16u; i < 64u; i++) {
-        uint32_t s0 = fc_rotr32(w[i - 15u], 7u) ^ fc_rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
-        uint32_t s1 = fc_rotr32(w[i - 2u], 17u) ^ fc_rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
-        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
-    }
-
-    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
-    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
-
-    for (size_t i = 0u; i < 64u; i++) {
-        uint32_t S1 = fc_rotr32(e, 6u) ^ fc_rotr32(e, 11u) ^ fc_rotr32(e, 25u);
-        uint32_t ch = (e & f) ^ ((~e) & g);
-        uint32_t t1 = h + S1 + ch + kFcSha256K[i] + w[i];
-        uint32_t S0 = fc_rotr32(a, 2u) ^ fc_rotr32(a, 13u) ^ fc_rotr32(a, 22u);
-        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = S0 + maj;
-
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
-    }
-
-    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
-    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    fc_secure_wipe(w, sizeof(w));
 }
 
 #if FEATHER_ARM64_INTRINSICS
@@ -2292,6 +3372,134 @@ static void fc_sha256_compress_arm64(uint32_t state[8], const uint8_t *p, size_t
 }
 #endif
 
+#if FEATHER_X86_64_INTRINSICS
+FEATHER_TARGET_X86_SHA
+static void fc_sha256_compress_x86_sha(uint32_t state[8], const uint8_t *p, size_t nblocks) {
+    const __m128i shuf_mask = _mm_setr_epi8(
+        3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12
+    );
+
+    /* Pack state into SHA-NI layout: state0=[F,E,B,A], state1=[H,G,D,C] (lane0..lane3). */
+    __m128i tmp    = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(const void *)&state[0]), 0xB1);
+    __m128i state1 = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(const void *)&state[4]), 0x1B);
+    __m128i state0 = _mm_alignr_epi8(tmp, state1, 8);
+    state1         = _mm_blend_epi16(state1, tmp, 0xF0);
+
+    while (nblocks-- > 0u) {
+        __m128i abef_save = state0;
+        __m128i cdgh_save = state1;
+
+        __m128i msg0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + 0u)),  shuf_mask);
+        __m128i msg1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + 16u)), shuf_mask);
+        __m128i msg2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + 32u)), shuf_mask);
+        __m128i msg3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + 48u)), shuf_mask);
+        p += 64u;
+
+        __m128i msg;
+
+#define FC_X86_SHA_R4(m_var, ki) do { \
+        msg = _mm_add_epi32((m_var), _mm_loadu_si128((const __m128i *)(const void *)&kFcSha256K[(ki)])); \
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg); \
+        msg = _mm_shuffle_epi32(msg, 0x0E); \
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg); \
+    } while (0)
+
+        /* Rounds 0..15 */
+        FC_X86_SHA_R4(msg0, 0u);
+        FC_X86_SHA_R4(msg1, 4u);
+        msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+        FC_X86_SHA_R4(msg2, 8u);
+        msg1 = _mm_sha256msg1_epu32(msg1, msg2);
+        FC_X86_SHA_R4(msg3, 12u);
+        tmp  = _mm_alignr_epi8(msg3, msg2, 4);
+        msg0 = _mm_add_epi32(msg0, tmp);
+        msg0 = _mm_sha256msg2_epu32(msg0, msg3);
+        msg2 = _mm_sha256msg1_epu32(msg2, msg3);
+
+        /* Rounds 16..31 */
+        FC_X86_SHA_R4(msg0, 16u);
+        tmp  = _mm_alignr_epi8(msg0, msg3, 4);
+        msg1 = _mm_add_epi32(msg1, tmp);
+        msg1 = _mm_sha256msg2_epu32(msg1, msg0);
+        msg3 = _mm_sha256msg1_epu32(msg3, msg0);
+
+        FC_X86_SHA_R4(msg1, 20u);
+        tmp  = _mm_alignr_epi8(msg1, msg0, 4);
+        msg2 = _mm_add_epi32(msg2, tmp);
+        msg2 = _mm_sha256msg2_epu32(msg2, msg1);
+        msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+
+        FC_X86_SHA_R4(msg2, 24u);
+        tmp  = _mm_alignr_epi8(msg2, msg1, 4);
+        msg3 = _mm_add_epi32(msg3, tmp);
+        msg3 = _mm_sha256msg2_epu32(msg3, msg2);
+        msg1 = _mm_sha256msg1_epu32(msg1, msg2);
+
+        FC_X86_SHA_R4(msg3, 28u);
+        tmp  = _mm_alignr_epi8(msg3, msg2, 4);
+        msg0 = _mm_add_epi32(msg0, tmp);
+        msg0 = _mm_sha256msg2_epu32(msg0, msg3);
+        msg2 = _mm_sha256msg1_epu32(msg2, msg3);
+
+        /* Rounds 32..47 */
+        FC_X86_SHA_R4(msg0, 32u);
+        tmp  = _mm_alignr_epi8(msg0, msg3, 4);
+        msg1 = _mm_add_epi32(msg1, tmp);
+        msg1 = _mm_sha256msg2_epu32(msg1, msg0);
+        msg3 = _mm_sha256msg1_epu32(msg3, msg0);
+
+        FC_X86_SHA_R4(msg1, 36u);
+        tmp  = _mm_alignr_epi8(msg1, msg0, 4);
+        msg2 = _mm_add_epi32(msg2, tmp);
+        msg2 = _mm_sha256msg2_epu32(msg2, msg1);
+        msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+
+        FC_X86_SHA_R4(msg2, 40u);
+        tmp  = _mm_alignr_epi8(msg2, msg1, 4);
+        msg3 = _mm_add_epi32(msg3, tmp);
+        msg3 = _mm_sha256msg2_epu32(msg3, msg2);
+        msg1 = _mm_sha256msg1_epu32(msg1, msg2);
+
+        FC_X86_SHA_R4(msg3, 44u);
+        tmp  = _mm_alignr_epi8(msg3, msg2, 4);
+        msg0 = _mm_add_epi32(msg0, tmp);
+        msg0 = _mm_sha256msg2_epu32(msg0, msg3);
+        msg2 = _mm_sha256msg1_epu32(msg2, msg3);
+
+        /* Rounds 48..63 */
+        FC_X86_SHA_R4(msg0, 48u);
+        tmp  = _mm_alignr_epi8(msg0, msg3, 4);
+        msg1 = _mm_add_epi32(msg1, tmp);
+        msg1 = _mm_sha256msg2_epu32(msg1, msg0);
+        msg3 = _mm_sha256msg1_epu32(msg3, msg0);
+
+        FC_X86_SHA_R4(msg1, 52u);
+        tmp  = _mm_alignr_epi8(msg1, msg0, 4);
+        msg2 = _mm_add_epi32(msg2, tmp);
+        msg2 = _mm_sha256msg2_epu32(msg2, msg1);
+
+        FC_X86_SHA_R4(msg2, 56u);
+        tmp  = _mm_alignr_epi8(msg2, msg1, 4);
+        msg3 = _mm_add_epi32(msg3, tmp);
+        msg3 = _mm_sha256msg2_epu32(msg3, msg2);
+
+        FC_X86_SHA_R4(msg3, 60u);
+
+#undef FC_X86_SHA_R4
+
+        state0 = _mm_add_epi32(state0, abef_save);
+        state1 = _mm_add_epi32(state1, cdgh_save);
+    }
+
+    tmp    = _mm_shuffle_epi32(state0, 0x1B);
+    state1 = _mm_shuffle_epi32(state1, 0xB1);
+    state0 = _mm_blend_epi16(tmp, state1, 0xF0);
+    state1 = _mm_alignr_epi8(state1, tmp, 8);
+    _mm_storeu_si128((__m128i *)(void *)&state[0], state0);
+    _mm_storeu_si128((__m128i *)(void *)&state[4], state1);
+}
+#endif
+
 static void fc_sha256_compress_blocks(uint32_t state[8], const uint8_t *p, size_t nblocks) {
     if (nblocks == 0u) return;
 #if FEATHER_ARM64_INTRINSICS
@@ -2299,11 +3507,13 @@ static void fc_sha256_compress_blocks(uint32_t state[8], const uint8_t *p, size_
         fc_sha256_compress_arm64(state, p, nblocks);
         return;
     }
-#endif
-    while (nblocks-- > 0u) {
-        fc_sha256_compress_sw(state, p);
-        p += 64u;
+#elif FEATHER_X86_64_INTRINSICS
+    if ((feather_crypto_caps() & FEATHER_CAP_X86_SHA) != 0u) {
+        fc_sha256_compress_x86_sha(state, p, nblocks);
+        return;
     }
+#endif
+    fc_sha256_compress_sw(state, p, nblocks);
 }
 
 static void fc_sha256_init(fc_sha256_ctx_t *ctx) {
@@ -2374,32 +3584,224 @@ typedef feather_sha256_ctx_t fc_sha256_ctx_t;
 
 #endif /* FEATHER_CRYPTO_STANDALONE */
 
-FEATHER_CRYPTO_API int32_t feather_hmac_sha256(
-    const uint8_t *key,
-    size_t key_len,
-    const uint8_t *prefix,
-    size_t prefix_len,
+FEATHER_CRYPTO_EXPORT int32_t feather_sha256(
     const uint8_t *data,
-    size_t data_len,
-    uint8_t mac_out[32]
+    size_t len,
+    uint8_t digest_out[32]
 ) {
-    if (mac_out == NULL) {
+    if (digest_out == NULL || (len > 0u && data == NULL)) {
         return FEATHER_CRYPTO_ERR_INVALID_ARG;
     }
-    if ((key_len > 0u && key == NULL) ||
-        (prefix_len > 0u && prefix == NULL) ||
-        (data_len > 0u && data == NULL)) {
-        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    fc_sha256_ctx_t ctx;
+    fc_sha256_init(&ctx);
+    if (len > 0u) {
+        fc_sha256_update(&ctx, data, len);
+    }
+    fc_sha256_final(&ctx, digest_out);
+    fc_secure_wipe(&ctx, sizeof(ctx));
+    return FEATHER_CRYPTO_OK;
+}
+
+/* FIPS 180-4 SHA-512 (Fast 64-bit C11) */
+
+static const uint64_t kFcSha512K[80] = {
+    0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+    0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+    0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+    0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+    0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+    0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+    0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+    0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+    0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+    0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+    0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+    0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+    0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+    0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+    0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+    0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+    0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+    0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+    0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+    0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
+};
+
+typedef struct {
+    uint64_t state[8];
+    uint64_t total_lo;
+    uint64_t total_hi;
+    uint8_t block[128];
+    size_t block_len;
+} fc_sha512_ctx_t;
+
+static void fc_sha512_compress_blocks(uint64_t state[8], const uint8_t *p, size_t nblocks) {
+    uint64_t w[80];
+    while (nblocks-- > 0u) {
+        for (size_t i = 0u; i < 16u; i++) {
+            w[i] = fc_load_be64(p + i * 8u);
+        }
+        for (size_t i = 16u; i < 80u; i++) {
+            uint64_t s0 = fc_rotr64(w[i - 15u], 1u) ^ fc_rotr64(w[i - 15u], 8u) ^ (w[i - 15u] >> 7u);
+            uint64_t s1 = fc_rotr64(w[i - 2u], 19u) ^ fc_rotr64(w[i - 2u], 61u) ^ (w[i - 2u] >> 6u);
+            w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+        }
+
+        uint64_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint64_t e = state[4], f = state[5], g = state[6], h = state[7];
+
+        for (size_t i = 0u; i < 80u; i++) {
+            uint64_t S1 = fc_rotr64(e, 14u) ^ fc_rotr64(e, 18u) ^ fc_rotr64(e, 41u);
+            uint64_t ch = (e & f) ^ ((~e) & g);
+            uint64_t t1 = h + S1 + ch + kFcSha512K[i] + w[i];
+            uint64_t S0 = fc_rotr64(a, 28u) ^ fc_rotr64(a, 34u) ^ fc_rotr64(a, 39u);
+            uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint64_t t2 = S0 + maj;
+
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+        p += 128u;
+    }
+    fc_secure_wipe(w, sizeof(w));
+}
+
+static void fc_sha512_init(fc_sha512_ctx_t *ctx) {
+    ctx->state[0] = 0x6a09e667f3bcc908ULL; ctx->state[1] = 0xbb67ae8584caa73bULL;
+    ctx->state[2] = 0x3c6ef372fe94f82bULL; ctx->state[3] = 0xa54ff53a5f1d36f1ULL;
+    ctx->state[4] = 0x510e527fade682d1ULL; ctx->state[5] = 0x9b05688c2b3e6c1fULL;
+    ctx->state[6] = 0x1f83d9abfb41bd6bULL; ctx->state[7] = 0x5be0cd19137e2179ULL;
+    ctx->total_lo = 0ULL;
+    ctx->total_hi = 0ULL;
+    ctx->block_len = 0u;
+}
+
+static void fc_sha512_update(fc_sha512_ctx_t *ctx, const void *data, size_t len) {
+    if (data == NULL || len == 0u) return;
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t prev_lo = ctx->total_lo;
+    ctx->total_lo += (uint64_t)len;
+    if (ctx->total_lo < prev_lo) {
+        ctx->total_hi += 1ULL;
     }
 
-    uint8_t k_block[64], ipad[64], opad[64], inner_digest[32];
-    fc_sha256_ctx_t ctx;
+    if (ctx->block_len > 0u) {
+        size_t need = 128u - ctx->block_len;
+        if (len < need) {
+            memcpy(ctx->block + ctx->block_len, p, len);
+            ctx->block_len += len;
+            return;
+        }
+        memcpy(ctx->block + ctx->block_len, p, need);
+        fc_sha512_compress_blocks(ctx->state, ctx->block, 1u);
+        ctx->block_len = 0u;
+        p += need;
+        len -= need;
+    }
+    if (len >= 128u) {
+        size_t nblocks = len / 128u;
+        fc_sha512_compress_blocks(ctx->state, p, nblocks);
+        p += nblocks * 128u;
+        len -= nblocks * 128u;
+    }
+    if (len > 0u) {
+        memcpy(ctx->block, p, len);
+        ctx->block_len = len;
+    }
+}
+
+static void fc_sha512_final(fc_sha512_ctx_t *ctx, uint8_t digest_out[64]) {
+    uint64_t bit_lo = ctx->total_lo << 3u;
+    uint64_t bit_hi = (ctx->total_hi << 3u) | (ctx->total_lo >> 61u);
+
+    ctx->block[ctx->block_len++] = 0x80u;
+    if (ctx->block_len > 112u) {
+        if (ctx->block_len < 128u) {
+            memset(ctx->block + ctx->block_len, 0, 128u - ctx->block_len);
+        }
+        fc_sha512_compress_blocks(ctx->state, ctx->block, 1u);
+        ctx->block_len = 0u;
+    }
+    if (ctx->block_len < 112u) {
+        memset(ctx->block + ctx->block_len, 0, 112u - ctx->block_len);
+    }
+    fc_store_be64(ctx->block + 112u, bit_hi);
+    fc_store_be64(ctx->block + 120u, bit_lo);
+    fc_sha512_compress_blocks(ctx->state, ctx->block, 1u);
+
+    for (size_t i = 0u; i < 8u; i++) {
+        fc_store_be64(digest_out + i * 8u, ctx->state[i]);
+    }
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_sha512(
+    const uint8_t *data,
+    size_t len,
+    uint8_t digest_out[64]
+) {
+    if (digest_out == NULL || (len > 0u && data == NULL)) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    fc_sha512_ctx_t ctx;
+    fc_sha512_init(&ctx);
+    if (len > 0u) {
+        fc_sha512_update(&ctx, data, len);
+    }
+    fc_sha512_final(&ctx, digest_out);
+    fc_secure_wipe(&ctx, sizeof(ctx));
+    return FEATHER_CRYPTO_OK;
+}
+
+/* =========================================================================
+ * Pre-Keyed HMAC-SHA256 & HMAC-SHA512 (Midstate-Cached) + One-Shot Wrappers
+ * ========================================================================= */
+
+#define FC_HMAC256_MAGIC 0x46483235u
+#define FC_HMAC512_MAGIC 0x46483531u
+
+typedef struct {
+    uint32_t inner_state[8];
+    uint32_t outer_state[8];
+    uint32_t magic;
+    uint32_t reserved[3];
+} fc_hmac_sha256_ctx_t;
+
+typedef struct {
+    uint64_t inner_state[8];
+    uint64_t outer_state[8];
+    uint32_t magic;
+    uint32_t reserved[3];
+} fc_hmac_sha512_ctx_t;
+
+typedef char fc_assert_hmac256_ctx_size[(sizeof(fc_hmac_sha256_ctx_t) == FEATHER_HMAC_SHA256_CTX_SIZE) ? 1 : -1];
+typedef char fc_assert_hmac512_ctx_size[(sizeof(fc_hmac_sha512_ctx_t) == FEATHER_HMAC_SHA512_CTX_SIZE) ? 1 : -1];
+
+FEATHER_CRYPTO_EXPORT size_t feather_hmac_sha256_ctx_size(void) {
+    return sizeof(fc_hmac_sha256_ctx_t);
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_hmac_sha256_ctx_init(
+    void *ctx_buf,
+    const uint8_t *key,
+    size_t key_len
+) {
+    if (ctx_buf == NULL || (key_len > 0u && key == NULL)) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    uint8_t k_block[64], ipad[64], opad[64];
+    fc_sha256_ctx_t sha;
+    fc_hmac_sha256_ctx_t local;
 
     memset(k_block, 0, sizeof(k_block));
+    memset(&local, 0, sizeof(local));
+
     if (key_len > 64u) {
-        fc_sha256_init(&ctx);
-        fc_sha256_update(&ctx, key, key_len);
-        fc_sha256_final(&ctx, k_block);
+        fc_sha256_init(&sha);
+        fc_sha256_update(&sha, key, key_len);
+        fc_sha256_final(&sha, k_block);
     } else if (key_len > 0u) {
         memcpy(k_block, key, key_len);
     }
@@ -2409,25 +3811,907 @@ FEATHER_CRYPTO_API int32_t feather_hmac_sha256(
         opad[i] = (uint8_t)(k_block[i] ^ 0x5cu);
     }
 
-    fc_sha256_init(&ctx);
-    fc_sha256_update(&ctx, ipad, 64u);
-    if (prefix_len > 0u) {
-        fc_sha256_update(&ctx, prefix, prefix_len);
-    }
-    if (data_len > 0u) {
-        fc_sha256_update(&ctx, data, data_len);
-    }
-    fc_sha256_final(&ctx, inner_digest);
+    fc_sha256_init(&sha);
+    fc_sha256_update(&sha, ipad, 64u);
+    memcpy(local.inner_state, sha.state, sizeof(local.inner_state));
 
-    fc_sha256_init(&ctx);
-    fc_sha256_update(&ctx, opad, 64u);
-    fc_sha256_update(&ctx, inner_digest, 32u);
-    fc_sha256_final(&ctx, mac_out);
+    fc_sha256_init(&sha);
+    fc_sha256_update(&sha, opad, 64u);
+    memcpy(local.outer_state, sha.state, sizeof(local.outer_state));
+
+    local.magic = FC_HMAC256_MAGIC;
+    memcpy(ctx_buf, &local, sizeof(local));
 
     fc_secure_wipe(k_block, sizeof(k_block));
     fc_secure_wipe(ipad, sizeof(ipad));
     fc_secure_wipe(opad, sizeof(opad));
+    fc_secure_wipe(&sha, sizeof(sha));
+    fc_secure_wipe(&local, sizeof(local));
+    return FEATHER_CRYPTO_OK;
+}
+
+static int32_t fc_hmac_sha256_compute_internal(
+    const fc_hmac_sha256_ctx_t *hctx,
+    const uint8_t *prefix,
+    size_t prefix_len,
+    const uint8_t *data,
+    size_t data_len,
+    uint8_t mac_out[32]
+) {
+    if (hctx->magic != FC_HMAC256_MAGIC) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+
+    fc_sha256_ctx_t sha;
+    uint8_t inner_digest[32];
+
+    memcpy(sha.state, hctx->inner_state, sizeof(sha.state));
+    sha.total_bytes = 64ULL;
+    sha.block_len = 0u;
+    if (prefix_len > 0u) {
+        fc_sha256_update(&sha, prefix, prefix_len);
+    }
+    if (data_len > 0u) {
+        fc_sha256_update(&sha, data, data_len);
+    }
+    fc_sha256_final(&sha, inner_digest);
+
+    memcpy(sha.state, hctx->outer_state, sizeof(sha.state));
+    sha.total_bytes = 64ULL;
+    sha.block_len = 0u;
+    fc_sha256_update(&sha, inner_digest, 32u);
+    fc_sha256_final(&sha, mac_out);
+
+    fc_secure_wipe(&sha, sizeof(sha));
     fc_secure_wipe(inner_digest, sizeof(inner_digest));
+    return FEATHER_CRYPTO_OK;
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_hmac_sha256_ctx_compute(
+    const void *ctx_buf,
+    const uint8_t *prefix,
+    size_t prefix_len,
+    const uint8_t *data,
+    size_t data_len,
+    uint8_t mac_out[32]
+) {
+    if (ctx_buf == NULL || mac_out == NULL ||
+        (prefix_len > 0u && prefix == NULL) ||
+        (data_len > 0u && data == NULL)) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    fc_hmac_sha256_ctx_t local;
+    memcpy(&local, ctx_buf, sizeof(local));
+    int32_t rc = fc_hmac_sha256_compute_internal(&local, prefix, prefix_len, data, data_len, mac_out);
+    fc_secure_wipe(&local, sizeof(local));
+    return rc;
+}
+
+FEATHER_CRYPTO_EXPORT void feather_hmac_sha256_ctx_wipe(void *ctx_buf) {
+    if (ctx_buf == NULL) {
+        return;
+    }
+    fc_secure_wipe(ctx_buf, sizeof(fc_hmac_sha256_ctx_t));
+}
+
+FEATHER_CRYPTO_API int32_t feather_hmac_sha256(
+    const uint8_t *key,
+    size_t key_len,
+    const uint8_t *prefix,
+    size_t prefix_len,
+    const uint8_t *data,
+    size_t data_len,
+    uint8_t mac_out[32]
+) {
+    if (mac_out == NULL ||
+        (key_len > 0u && key == NULL) ||
+        (prefix_len > 0u && prefix == NULL) ||
+        (data_len > 0u && data == NULL)) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    fc_hmac_sha256_ctx_t ctx;
+    int32_t rc = feather_hmac_sha256_ctx_init(&ctx, key, key_len);
+    if (rc == FEATHER_CRYPTO_OK) {
+        rc = fc_hmac_sha256_compute_internal(&ctx, prefix, prefix_len, data, data_len, mac_out);
+    }
     fc_secure_wipe(&ctx, sizeof(ctx));
+    return rc;
+}
+
+FEATHER_CRYPTO_EXPORT size_t feather_hmac_sha512_ctx_size(void) {
+    return sizeof(fc_hmac_sha512_ctx_t);
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_hmac_sha512_ctx_init(
+    void *ctx_buf,
+    const uint8_t *key,
+    size_t key_len
+) {
+    if (ctx_buf == NULL || (key_len > 0u && key == NULL)) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    uint8_t k_block[128], ipad[128], opad[128];
+    fc_sha512_ctx_t sha;
+    fc_hmac_sha512_ctx_t local;
+
+    memset(k_block, 0, sizeof(k_block));
+    memset(&local, 0, sizeof(local));
+
+    if (key_len > 128u) {
+        fc_sha512_init(&sha);
+        fc_sha512_update(&sha, key, key_len);
+        fc_sha512_final(&sha, k_block);
+    } else if (key_len > 0u) {
+        memcpy(k_block, key, key_len);
+    }
+
+    for (size_t i = 0u; i < 128u; i++) {
+        ipad[i] = (uint8_t)(k_block[i] ^ 0x36u);
+        opad[i] = (uint8_t)(k_block[i] ^ 0x5cu);
+    }
+
+    fc_sha512_init(&sha);
+    fc_sha512_update(&sha, ipad, 128u);
+    memcpy(local.inner_state, sha.state, sizeof(local.inner_state));
+
+    fc_sha512_init(&sha);
+    fc_sha512_update(&sha, opad, 128u);
+    memcpy(local.outer_state, sha.state, sizeof(local.outer_state));
+
+    local.magic = FC_HMAC512_MAGIC;
+    memcpy(ctx_buf, &local, sizeof(local));
+
+    fc_secure_wipe(k_block, sizeof(k_block));
+    fc_secure_wipe(ipad, sizeof(ipad));
+    fc_secure_wipe(opad, sizeof(opad));
+    fc_secure_wipe(&sha, sizeof(sha));
+    fc_secure_wipe(&local, sizeof(local));
+    return FEATHER_CRYPTO_OK;
+}
+
+static int32_t fc_hmac_sha512_compute_internal(
+    const fc_hmac_sha512_ctx_t *hctx,
+    const uint8_t *prefix,
+    size_t prefix_len,
+    const uint8_t *data,
+    size_t data_len,
+    uint8_t mac_out[64]
+) {
+    if (hctx->magic != FC_HMAC512_MAGIC) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+
+    fc_sha512_ctx_t sha;
+    uint8_t inner_digest[64];
+
+    memcpy(sha.state, hctx->inner_state, sizeof(sha.state));
+    sha.total_lo = 128ULL;
+    sha.total_hi = 0ULL;
+    sha.block_len = 0u;
+    if (prefix_len > 0u) {
+        fc_sha512_update(&sha, prefix, prefix_len);
+    }
+    if (data_len > 0u) {
+        fc_sha512_update(&sha, data, data_len);
+    }
+    fc_sha512_final(&sha, inner_digest);
+
+    memcpy(sha.state, hctx->outer_state, sizeof(sha.state));
+    sha.total_lo = 128ULL;
+    sha.total_hi = 0ULL;
+    sha.block_len = 0u;
+    fc_sha512_update(&sha, inner_digest, 64u);
+    fc_sha512_final(&sha, mac_out);
+
+    fc_secure_wipe(&sha, sizeof(sha));
+    fc_secure_wipe(inner_digest, sizeof(inner_digest));
+    return FEATHER_CRYPTO_OK;
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_hmac_sha512_ctx_compute(
+    const void *ctx_buf,
+    const uint8_t *prefix,
+    size_t prefix_len,
+    const uint8_t *data,
+    size_t data_len,
+    uint8_t mac_out[64]
+) {
+    if (ctx_buf == NULL || mac_out == NULL ||
+        (prefix_len > 0u && prefix == NULL) ||
+        (data_len > 0u && data == NULL)) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    fc_hmac_sha512_ctx_t local;
+    memcpy(&local, ctx_buf, sizeof(local));
+    int32_t rc = fc_hmac_sha512_compute_internal(&local, prefix, prefix_len, data, data_len, mac_out);
+    fc_secure_wipe(&local, sizeof(local));
+    return rc;
+}
+
+FEATHER_CRYPTO_EXPORT void feather_hmac_sha512_ctx_wipe(void *ctx_buf) {
+    if (ctx_buf == NULL) {
+        return;
+    }
+    fc_secure_wipe(ctx_buf, sizeof(fc_hmac_sha512_ctx_t));
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_hmac_sha512(
+    const uint8_t *key,
+    size_t key_len,
+    const uint8_t *prefix,
+    size_t prefix_len,
+    const uint8_t *data,
+    size_t data_len,
+    uint8_t mac_out[64]
+) {
+    if (mac_out == NULL ||
+        (key_len > 0u && key == NULL) ||
+        (prefix_len > 0u && prefix == NULL) ||
+        (data_len > 0u && data == NULL)) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    fc_hmac_sha512_ctx_t ctx;
+    int32_t rc = feather_hmac_sha512_ctx_init(&ctx, key, key_len);
+    if (rc == FEATHER_CRYPTO_OK) {
+        rc = fc_hmac_sha512_compute_internal(&ctx, prefix, prefix_len, data, data_len, mac_out);
+    }
+    fc_secure_wipe(&ctx, sizeof(ctx));
+    return rc;
+}
+
+/* =========================================================================
+ * Fused AES-CTR + HMAC-SHA256/SHA512-ETM (Single-Call Zero-Copy Path)
+ * ========================================================================= */
+
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_ctr_hmac_etm_encrypt(
+    void *ctr_ctx_buf,
+    const void *hmac_ctx_buf,
+    uint32_t seq,
+    const uint8_t pkt_len4[4],
+    const uint8_t *pt,
+    size_t len,
+    uint8_t *ct_out,
+    uint8_t mac_out[32]
+) {
+    if (ctr_ctx_buf == NULL || hmac_ctx_buf == NULL || pkt_len4 == NULL || mac_out == NULL) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    if (len > 0u && (pt == NULL || ct_out == NULL)) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+
+    fc_hmac_sha256_ctx_t hmac_local;
+    memcpy(&hmac_local, hmac_ctx_buf, sizeof(hmac_local));
+    if (hmac_local.magic != FC_HMAC256_MAGIC) {
+        fc_secure_wipe(&hmac_local, sizeof(hmac_local));
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+
+    int32_t rc = feather_aes_ctr_ctx_crypt(ctr_ctx_buf, pt, len, ct_out);
+    if (rc == FEATHER_CRYPTO_OK) {
+        uint8_t hdr8[8];
+        fc_store_be32(hdr8, seq);
+        memcpy(hdr8 + 4u, pkt_len4, 4u);
+        rc = fc_hmac_sha256_compute_internal(&hmac_local, hdr8, 8u, ct_out, len, mac_out);
+    }
+    fc_secure_wipe(&hmac_local, sizeof(hmac_local));
+    return rc;
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_ctr_hmac_etm_decrypt(
+    void *ctr_ctx_buf,
+    const void *hmac_ctx_buf,
+    uint32_t seq,
+    const uint8_t pkt_len4[4],
+    const uint8_t *ct,
+    size_t len,
+    const uint8_t mac_in[32],
+    uint8_t *pt_out
+) {
+    if (ctr_ctx_buf == NULL || hmac_ctx_buf == NULL || pkt_len4 == NULL || mac_in == NULL) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    if (len > 0u && (ct == NULL || pt_out == NULL)) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+
+    uint8_t hdr8[8];
+    uint8_t expected_mac[32];
+    fc_store_be32(hdr8, seq);
+    memcpy(hdr8 + 4u, pkt_len4, 4u);
+
+    int32_t rc = feather_hmac_sha256_ctx_compute(hmac_ctx_buf, hdr8, 8u, ct, len, expected_mac);
+    if (rc != FEATHER_CRYPTO_OK) {
+        fc_secure_wipe(expected_mac, sizeof(expected_mac));
+        return rc;
+    }
+    int ok = fc_ct_memeq(expected_mac, mac_in, 32u);
+    fc_secure_wipe(expected_mac, sizeof(expected_mac));
+    if (!ok) {
+        return FEATHER_CRYPTO_ERR_AUTH_FAILED;
+    }
+    return feather_aes_ctr_ctx_crypt(ctr_ctx_buf, ct, len, pt_out);
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_ctr_hmac512_etm_encrypt(
+    void *ctr_ctx_buf,
+    const void *hmac512_ctx_buf,
+    uint32_t seq,
+    const uint8_t pkt_len4[4],
+    const uint8_t *pt,
+    size_t len,
+    uint8_t *ct_out,
+    uint8_t mac_out[64]
+) {
+    if (ctr_ctx_buf == NULL || hmac512_ctx_buf == NULL || pkt_len4 == NULL || mac_out == NULL) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    if (len > 0u && (pt == NULL || ct_out == NULL)) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+
+    fc_hmac_sha512_ctx_t hmac_local;
+    memcpy(&hmac_local, hmac512_ctx_buf, sizeof(hmac_local));
+    if (hmac_local.magic != FC_HMAC512_MAGIC) {
+        fc_secure_wipe(&hmac_local, sizeof(hmac_local));
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+
+    int32_t rc = feather_aes_ctr_ctx_crypt(ctr_ctx_buf, pt, len, ct_out);
+    if (rc == FEATHER_CRYPTO_OK) {
+        uint8_t hdr8[8];
+        fc_store_be32(hdr8, seq);
+        memcpy(hdr8 + 4u, pkt_len4, 4u);
+        rc = fc_hmac_sha512_compute_internal(&hmac_local, hdr8, 8u, ct_out, len, mac_out);
+    }
+    fc_secure_wipe(&hmac_local, sizeof(hmac_local));
+    return rc;
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_aes_ctr_hmac512_etm_decrypt(
+    void *ctr_ctx_buf,
+    const void *hmac512_ctx_buf,
+    uint32_t seq,
+    const uint8_t pkt_len4[4],
+    const uint8_t *ct,
+    size_t len,
+    const uint8_t mac_in[64],
+    uint8_t *pt_out
+) {
+    if (ctr_ctx_buf == NULL || hmac512_ctx_buf == NULL || pkt_len4 == NULL || mac_in == NULL) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    if (len > 0u && (ct == NULL || pt_out == NULL)) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+
+    uint8_t hdr8[8];
+    uint8_t expected_mac[64];
+    fc_store_be32(hdr8, seq);
+    memcpy(hdr8 + 4u, pkt_len4, 4u);
+
+    int32_t rc = feather_hmac_sha512_ctx_compute(hmac512_ctx_buf, hdr8, 8u, ct, len, expected_mac);
+    if (rc != FEATHER_CRYPTO_OK) {
+        fc_secure_wipe(expected_mac, sizeof(expected_mac));
+        return rc;
+    }
+    int ok = fc_ct_memeq(expected_mac, mac_in, 64u);
+    fc_secure_wipe(expected_mac, sizeof(expected_mac));
+    if (!ok) {
+        return FEATHER_CRYPTO_ERR_AUTH_FAILED;
+    }
+    return feather_aes_ctr_ctx_crypt(ctr_ctx_buf, ct, len, pt_out);
+}
+
+/* =========================================================================
+ * X25519 (RFC 7748 Constant-Time Montgomery Ladder, 64-bit & 32-bit)
+ * ========================================================================= */
+
+#if defined(__SIZEOF_INT128__)
+
+typedef uint64_t fc_fe51[5];
+
+#define FC_FE51_MASK 0x7ffffffffffffULL
+
+static void fe51_frombytes(fc_fe51 h, const uint8_t s[32]) {
+    h[0] = (fc_load_le64(s + 0u))        & FC_FE51_MASK;
+    h[1] = (fc_load_le64(s + 6u)  >> 3u) & FC_FE51_MASK;
+    h[2] = (fc_load_le64(s + 12u) >> 6u) & FC_FE51_MASK;
+    h[3] = (fc_load_le64(s + 19u) >> 1u) & FC_FE51_MASK;
+    h[4] = (fc_load_le64(s + 24u) >> 12u) & FC_FE51_MASK; /* masks bit 255 per RFC 7748 */
+}
+
+static inline void fe51_add(fc_fe51 h, const fc_fe51 f, const fc_fe51 g) {
+    h[0] = f[0] + g[0];
+    h[1] = f[1] + g[1];
+    h[2] = f[2] + g[2];
+    h[3] = f[3] + g[3];
+    h[4] = f[4] + g[4];
+}
+
+static inline void fe51_sub(fc_fe51 h, const fc_fe51 f, const fc_fe51 g) {
+    /* Add 4p in radix 2^51 to prevent unsigned underflow. */
+    h[0] = (f[0] + ((1ULL << 53u) - 76ULL)) - g[0];
+    h[1] = (f[1] + ((1ULL << 53u) - 4ULL))  - g[1];
+    h[2] = (f[2] + ((1ULL << 53u) - 4ULL))  - g[2];
+    h[3] = (f[3] + ((1ULL << 53u) - 4ULL))  - g[3];
+    h[4] = (f[4] + ((1ULL << 53u) - 4ULL))  - g[4];
+}
+
+static inline void fe51_cswap(fc_fe51 f, fc_fe51 g, uint64_t swap) {
+    uint64_t mask = 0ULL - (swap & 1ULL);
+    for (int i = 0; i < 5; i++) {
+        uint64_t x = mask & (f[i] ^ g[i]);
+        f[i] ^= x;
+        g[i] ^= x;
+    }
+}
+
+static void fe51_mul(fc_fe51 h, const fc_fe51 f, const fc_fe51 g) {
+    typedef unsigned __int128 fc_u128;
+
+    uint64_t f0 = f[0], f1 = f[1], f2 = f[2], f3 = f[3], f4 = f[4];
+    uint64_t g0 = g[0], g1 = g[1], g2 = g[2], g3 = g[3], g4 = g[4];
+    uint64_t g1_19 = g1 * 19ULL;
+    uint64_t g2_19 = g2 * 19ULL;
+    uint64_t g3_19 = g3 * 19ULL;
+    uint64_t g4_19 = g4 * 19ULL;
+
+    fc_u128 t0 = (fc_u128)f0 * g0 + (fc_u128)f1 * g4_19 + (fc_u128)f2 * g3_19 + (fc_u128)f3 * g2_19 + (fc_u128)f4 * g1_19;
+    fc_u128 t1 = (fc_u128)f0 * g1 + (fc_u128)f1 * g0    + (fc_u128)f2 * g4_19 + (fc_u128)f3 * g3_19 + (fc_u128)f4 * g2_19;
+    fc_u128 t2 = (fc_u128)f0 * g2 + (fc_u128)f1 * g1    + (fc_u128)f2 * g0    + (fc_u128)f3 * g4_19 + (fc_u128)f4 * g3_19;
+    fc_u128 t3 = (fc_u128)f0 * g3 + (fc_u128)f1 * g2    + (fc_u128)f2 * g1    + (fc_u128)f3 * g0    + (fc_u128)f4 * g4_19;
+    fc_u128 t4 = (fc_u128)f0 * g4 + (fc_u128)f1 * g3    + (fc_u128)f2 * g2    + (fc_u128)f3 * g1    + (fc_u128)f4 * g0;
+
+    uint64_t c;
+    c = (uint64_t)(t0 >> 51u); h[0] = (uint64_t)t0 & FC_FE51_MASK; t1 += c;
+    c = (uint64_t)(t1 >> 51u); h[1] = (uint64_t)t1 & FC_FE51_MASK; t2 += c;
+    c = (uint64_t)(t2 >> 51u); h[2] = (uint64_t)t2 & FC_FE51_MASK; t3 += c;
+    c = (uint64_t)(t3 >> 51u); h[3] = (uint64_t)t3 & FC_FE51_MASK; t4 += c;
+    c = (uint64_t)(t4 >> 51u); h[4] = (uint64_t)t4 & FC_FE51_MASK; h[0] += c * 19ULL;
+    c = h[0] >> 51u;           h[0] &= FC_FE51_MASK;               h[1] += c;
+}
+
+static void fe51_sq(fc_fe51 h, const fc_fe51 f) {
+    typedef unsigned __int128 fc_u128;
+
+    uint64_t f0 = f[0], f1 = f[1], f2 = f[2], f3 = f[3], f4 = f[4];
+    uint64_t f0_2 = f0 * 2ULL;
+    uint64_t f1_2 = f1 * 2ULL;
+    uint64_t f1_38 = f1 * 38ULL;
+    uint64_t f2_38 = f2 * 38ULL;
+    uint64_t f3_19 = f3 * 19ULL;
+    uint64_t f3_38 = f3 * 38ULL;
+    uint64_t f4_19 = f4 * 19ULL;
+
+    fc_u128 t0 = (fc_u128)f0 * f0    + (fc_u128)f1_38 * f4 + (fc_u128)f2_38 * f3;
+    fc_u128 t1 = (fc_u128)f0_2 * f1  + (fc_u128)f2_38 * f4 + (fc_u128)f3_19 * f3;
+    fc_u128 t2 = (fc_u128)f0_2 * f2  + (fc_u128)f1 * f1    + (fc_u128)f3_38 * f4;
+    fc_u128 t3 = (fc_u128)f0_2 * f3  + (fc_u128)f1_2 * f2  + (fc_u128)f4_19 * f4;
+    fc_u128 t4 = (fc_u128)f0_2 * f4  + (fc_u128)f1_2 * f3  + (fc_u128)f2 * f2;
+
+    uint64_t c;
+    c = (uint64_t)(t0 >> 51u); h[0] = (uint64_t)t0 & FC_FE51_MASK; t1 += c;
+    c = (uint64_t)(t1 >> 51u); h[1] = (uint64_t)t1 & FC_FE51_MASK; t2 += c;
+    c = (uint64_t)(t2 >> 51u); h[2] = (uint64_t)t2 & FC_FE51_MASK; t3 += c;
+    c = (uint64_t)(t3 >> 51u); h[3] = (uint64_t)t3 & FC_FE51_MASK; t4 += c;
+    c = (uint64_t)(t4 >> 51u); h[4] = (uint64_t)t4 & FC_FE51_MASK; h[0] += c * 19ULL;
+    c = h[0] >> 51u;           h[0] &= FC_FE51_MASK;               h[1] += c;
+}
+
+static void fe51_mul_a24(fc_fe51 h, const fc_fe51 f) {
+    typedef unsigned __int128 fc_u128;
+    const uint64_t a24 = 121665ULL; /* (486662 - 2) / 4 per RFC 7748 Section 5 */
+
+    fc_u128 t0 = (fc_u128)f[0] * a24;
+    fc_u128 t1 = (fc_u128)f[1] * a24;
+    fc_u128 t2 = (fc_u128)f[2] * a24;
+    fc_u128 t3 = (fc_u128)f[3] * a24;
+    fc_u128 t4 = (fc_u128)f[4] * a24;
+
+    uint64_t c;
+    c = (uint64_t)(t0 >> 51u); h[0] = (uint64_t)t0 & FC_FE51_MASK; t1 += c;
+    c = (uint64_t)(t1 >> 51u); h[1] = (uint64_t)t1 & FC_FE51_MASK; t2 += c;
+    c = (uint64_t)(t2 >> 51u); h[2] = (uint64_t)t2 & FC_FE51_MASK; t3 += c;
+    c = (uint64_t)(t3 >> 51u); h[3] = (uint64_t)t3 & FC_FE51_MASK; t4 += c;
+    c = (uint64_t)(t4 >> 51u); h[4] = (uint64_t)t4 & FC_FE51_MASK; h[0] += c * 19ULL;
+    c = h[0] >> 51u;           h[0] &= FC_FE51_MASK;               h[1] += c;
+}
+
+static void fe51_sq_n(fc_fe51 h, const fc_fe51 f, int n) {
+    fe51_sq(h, f);
+    for (int i = 1; i < n; i++) {
+        fe51_sq(h, h);
+    }
+}
+
+static void fe51_invert(fc_fe51 out, const fc_fe51 z) {
+    fc_fe51 t0, t1, t2, t3;
+
+    fe51_sq(t0, z);             /* z^2 */
+    fe51_sq(t1, t0);            /* z^4 */
+    fe51_sq(t1, t1);            /* z^8 */
+    fe51_mul(t1, z, t1);        /* z^9 */
+    fe51_mul(t0, t0, t1);       /* z^11 */
+    fe51_sq(t2, t0);            /* z^22 */
+    fe51_mul(t1, t1, t2);       /* z^(2^5 - 1) */
+    fe51_sq_n(t2, t1, 5);       /* z^(2^10 - 2^5) */
+    fe51_mul(t1, t2, t1);       /* z^(2^10 - 1) */
+    fe51_sq_n(t2, t1, 10);      /* z^(2^20 - 2^10) */
+    fe51_mul(t2, t2, t1);       /* z^(2^20 - 1) */
+    fe51_sq_n(t3, t2, 20);      /* z^(2^40 - 2^20) */
+    fe51_mul(t2, t3, t2);       /* z^(2^40 - 1) */
+    fe51_sq_n(t2, t2, 10);      /* z^(2^50 - 2^10) */
+    fe51_mul(t1, t2, t1);       /* z^(2^50 - 1) */
+    fe51_sq_n(t2, t1, 50);      /* z^(2^100 - 2^50) */
+    fe51_mul(t2, t2, t1);       /* z^(2^100 - 1) */
+    fe51_sq_n(t3, t2, 100);     /* z^(2^200 - 2^100) */
+    fe51_mul(t2, t3, t2);       /* z^(2^200 - 1) */
+    fe51_sq_n(t2, t2, 50);      /* z^(2^250 - 2^50) */
+    fe51_mul(t1, t2, t1);       /* z^(2^250 - 1) */
+    fe51_sq_n(t1, t1, 5);       /* z^(2^255 - 2^5) */
+    fe51_mul(out, t1, t0);      /* z^(2^255 - 21) = z^(p - 2) */
+
+    fc_secure_wipe(t0, sizeof(t0));
+    fc_secure_wipe(t1, sizeof(t1));
+    fc_secure_wipe(t2, sizeof(t2));
+    fc_secure_wipe(t3, sizeof(t3));
+}
+
+static void fe51_tobytes(uint8_t s[32], const fc_fe51 h_in) {
+    uint64_t h0 = h_in[0], h1 = h_in[1], h2 = h_in[2], h3 = h_in[3], h4 = h_in[4];
+    uint64_t c;
+
+    for (int pass = 0; pass < 2; pass++) {
+        c = h0 >> 51u; h0 &= FC_FE51_MASK; h1 += c;
+        c = h1 >> 51u; h1 &= FC_FE51_MASK; h2 += c;
+        c = h2 >> 51u; h2 &= FC_FE51_MASK; h3 += c;
+        c = h3 >> 51u; h3 &= FC_FE51_MASK; h4 += c;
+        c = h4 >> 51u; h4 &= FC_FE51_MASK; h0 += c * 19ULL;
+    }
+
+    /* Constant-time canonical reduction mod (2^255 - 19). */
+    uint64_t q = (h0 + 19ULL) >> 51u;
+    q = (h1 + q) >> 51u;
+    q = (h2 + q) >> 51u;
+    q = (h3 + q) >> 51u;
+    q = (h4 + q) >> 51u;
+
+    h0 += 19ULL * q;
+    c = h0 >> 51u; h0 &= FC_FE51_MASK; h1 += c;
+    c = h1 >> 51u; h1 &= FC_FE51_MASK; h2 += c;
+    c = h2 >> 51u; h2 &= FC_FE51_MASK; h3 += c;
+    c = h3 >> 51u; h3 &= FC_FE51_MASK; h4 += c;
+    h4 &= FC_FE51_MASK;
+
+    fc_store_le64(s + 0u,  h0 | (h1 << 51u));
+    fc_store_le64(s + 8u,  (h1 >> 13u) | (h2 << 38u));
+    fc_store_le64(s + 16u, (h2 >> 26u) | (h3 << 25u));
+    fc_store_le64(s + 24u, (h3 >> 39u) | (h4 << 12u));
+}
+
+static void x25519_scalarmult_64(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
+    uint8_t e[32];
+    memcpy(e, scalar, 32u);
+    e[0]  &= 248u;
+    e[31] &= 127u;
+    e[31] |= 64u;
+
+    fc_fe51 x1, x2, z2, x3, z3;
+    fc_fe51 a, aa, b, bb, ee, c, d, da, cb, tmp;
+
+    fe51_frombytes(x1, point);
+    memset(x2, 0, sizeof(x2)); x2[0] = 1ULL;
+    memset(z2, 0, sizeof(z2));
+    memcpy(x3, x1, sizeof(x3));
+    memset(z3, 0, sizeof(z3)); z3[0] = 1ULL;
+
+    uint64_t swap = 0ULL;
+    for (int t = 254; t >= 0; t--) {
+        uint64_t kt = (uint64_t)((e[(unsigned)t >> 3u] >> ((unsigned)t & 7u)) & 1u);
+        swap ^= kt;
+        fe51_cswap(x2, x3, swap);
+        fe51_cswap(z2, z3, swap);
+        swap = kt;
+
+        fe51_add(a, x2, z2);
+        fe51_sq(aa, a);
+        fe51_sub(b, x2, z2);
+        fe51_sq(bb, b);
+        fe51_sub(ee, aa, bb);
+        fe51_add(c, x3, z3);
+        fe51_sub(d, x3, z3);
+        fe51_mul(da, d, a);
+        fe51_mul(cb, c, b);
+
+        fe51_add(tmp, da, cb);
+        fe51_sq(x3, tmp);
+        fe51_sub(tmp, da, cb);
+        fe51_sq(z3, tmp);
+        fe51_mul(z3, z3, x1);
+
+        fe51_mul(x2, aa, bb);
+        fe51_mul_a24(tmp, ee);
+        fe51_add(tmp, aa, tmp);
+        fe51_mul(z2, ee, tmp);
+    }
+
+    fe51_cswap(x2, x3, swap);
+    fe51_cswap(z2, z3, swap);
+
+    fe51_invert(z2, z2);
+    fe51_mul(x2, x2, z2);
+    fe51_tobytes(out, x2);
+
+    fc_secure_wipe(e, sizeof(e));
+    fc_secure_wipe(x1, sizeof(x1));
+    fc_secure_wipe(x2, sizeof(x2));
+    fc_secure_wipe(z2, sizeof(z2));
+    fc_secure_wipe(x3, sizeof(x3));
+    fc_secure_wipe(z3, sizeof(z3));
+    fc_secure_wipe(a, sizeof(a));
+    fc_secure_wipe(aa, sizeof(aa));
+    fc_secure_wipe(b, sizeof(b));
+    fc_secure_wipe(bb, sizeof(bb));
+    fc_secure_wipe(ee, sizeof(ee));
+    fc_secure_wipe(c, sizeof(c));
+    fc_secure_wipe(d, sizeof(d));
+    fc_secure_wipe(da, sizeof(da));
+    fc_secure_wipe(cb, sizeof(cb));
+    fc_secure_wipe(tmp, sizeof(tmp));
+}
+
+#endif /* __SIZEOF_INT128__ */
+
+#if !defined(__SIZEOF_INT128__) || defined(FEATHER_CRYPTO_TEST_HOOKS)
+
+/* Portable 32-bit-friendly unsigned radix-2^16 GF(2^255 - 19) arithmetic (zero signed UB). */
+typedef uint64_t fc_fe16[16];
+
+static void fe16_frombytes(fc_fe16 h, const uint8_t s[32]) {
+    for (size_t i = 0u; i < 16u; i++) {
+        h[i] = (uint64_t)s[i * 2u] | ((uint64_t)s[i * 2u + 1u] << 8u);
+    }
+    h[15] &= 0x7fffULL; /* mask bit 255 per RFC 7748 */
+}
+
+static inline void fe16_add(fc_fe16 h, const fc_fe16 f, const fc_fe16 g) {
+    for (int i = 0; i < 16; i++) {
+        h[i] = f[i] + g[i];
+    }
+}
+
+static inline void fe16_sub(fc_fe16 h, const fc_fe16 f, const fc_fe16 g) {
+    /* Add 8p = 4*(2^256 - 38) to guarantee non-negative unsigned limbs. */
+    h[0] = (f[0] + 0x3ff68ULL) - g[0];
+    for (int i = 1; i < 16; i++) {
+        h[i] = (f[i] + 0x3fffcULL) - g[i];
+    }
+}
+
+static inline void fe16_cswap(fc_fe16 f, fc_fe16 g, uint64_t swap) {
+    uint64_t mask = 0ULL - (swap & 1ULL);
+    for (int i = 0; i < 16; i++) {
+        uint64_t x = mask & (f[i] ^ g[i]);
+        f[i] ^= x;
+        g[i] ^= x;
+    }
+}
+
+static void fe16_mul(fc_fe16 h, const fc_fe16 f, const fc_fe16 g) {
+    uint64_t t[31];
+    memset(t, 0, sizeof(t));
+    for (int i = 0; i < 16; i++) {
+        for (int j = 0; j < 16; j++) {
+            t[i + j] += f[i] * g[j];
+        }
+    }
+    for (int i = 0; i < 15; i++) {
+        t[i] += 38ULL * t[i + 16];
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        uint64_t c = 0ULL;
+        for (int i = 0; i < 16; i++) {
+            uint64_t v = t[i] + c;
+            t[i] = v & 0xffffULL;
+            c = v >> 16u;
+        }
+        t[0] += c * 38ULL;
+    }
+    for (int i = 0; i < 16; i++) {
+        h[i] = t[i];
+    }
+}
+
+static void fe16_sq(fc_fe16 h, const fc_fe16 f) {
+    fe16_mul(h, f, f);
+}
+
+static void fe16_tobytes(uint8_t s[32], const fc_fe16 h_in) {
+    uint64_t t[16];
+    for (int i = 0; i < 16; i++) {
+        t[i] = h_in[i];
+    }
+    for (int pass = 0; pass < 3; pass++) {
+        uint64_t c = 0ULL;
+        for (int i = 0; i < 16; i++) {
+            uint64_t v = t[i] + c;
+            t[i] = v & 0xffffULL;
+            c = v >> 16u;
+        }
+        t[0] += c * 38ULL;
+    }
+    /* Fold bit 255 into limb 0 so total value < 2^255. */
+    for (int pass = 0; pass < 2; pass++) {
+        uint64_t top = t[15] >> 15u;
+        t[15] &= 0x7fffULL;
+        uint64_t c = top * 19ULL;
+        for (int i = 0; i < 15; i++) {
+            uint64_t v = t[i] + c;
+            t[i] = v & 0xffffULL;
+            c = v >> 16u;
+        }
+        t[15] += c;
+    }
+
+    /* Constant-time canonical reduction mod (2^255 - 19). */
+    uint64_t q = (t[0] + 19ULL) >> 16u;
+    for (int i = 1; i < 15; i++) {
+        q = (t[i] + q) >> 16u;
+    }
+    q = (t[15] + q) >> 15u;
+
+    uint64_t c = 19ULL * q;
+    for (int i = 0; i < 15; i++) {
+        uint64_t v = t[i] + c;
+        t[i] = v & 0xffffULL;
+        c = v >> 16u;
+    }
+    t[15] = (t[15] + c) & 0x7fffULL;
+
+    for (size_t i = 0u; i < 16u; i++) {
+        s[i * 2u]      = (uint8_t)(t[i] & 0xffu);
+        s[i * 2u + 1u] = (uint8_t)(t[i] >> 8u);
+    }
+    fc_secure_wipe(t, sizeof(t));
+}
+
+static void fe16_invert(fc_fe16 out, const fc_fe16 z) {
+    fc_fe16 c;
+    memcpy(c, z, sizeof(c));
+    for (int a = 253; a >= 0; a--) {
+        fe16_sq(c, c);
+        if (a != 2 && a != 4) {
+            fe16_mul(c, c, z);
+        }
+    }
+    memcpy(out, c, sizeof(c));
+    fc_secure_wipe(c, sizeof(c));
+}
+
+static void x25519_scalarmult_32(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
+    uint8_t e[32];
+    memcpy(e, scalar, 32u);
+    e[0]  &= 248u;
+    e[31] &= 127u;
+    e[31] |= 64u;
+
+    fc_fe16 x1, x2, z2, x3, z3;
+    fc_fe16 a, aa, b, bb, ee, c, d, da, cb, tmp, a24;
+
+    fe16_frombytes(x1, point);
+    memset(x2, 0, sizeof(x2)); x2[0] = 1ULL;
+    memset(z2, 0, sizeof(z2));
+    memcpy(x3, x1, sizeof(x3));
+    memset(z3, 0, sizeof(z3)); z3[0] = 1ULL;
+    memset(a24, 0, sizeof(a24));
+    a24[0] = 0xdb41ULL; /* 121665 = 0x1db41 */
+    a24[1] = 0x0001ULL;
+
+    uint64_t swap = 0ULL;
+    for (int t = 254; t >= 0; t--) {
+        uint64_t kt = (uint64_t)((e[(unsigned)t >> 3u] >> ((unsigned)t & 7u)) & 1u);
+        swap ^= kt;
+        fe16_cswap(x2, x3, swap);
+        fe16_cswap(z2, z3, swap);
+        swap = kt;
+
+        fe16_add(a, x2, z2);
+        fe16_sq(aa, a);
+        fe16_sub(b, x2, z2);
+        fe16_sq(bb, b);
+        fe16_sub(ee, aa, bb);
+        fe16_add(c, x3, z3);
+        fe16_sub(d, x3, z3);
+        fe16_mul(da, d, a);
+        fe16_mul(cb, c, b);
+
+        fe16_add(tmp, da, cb);
+        fe16_sq(x3, tmp);
+        fe16_sub(tmp, da, cb);
+        fe16_sq(z3, tmp);
+        fe16_mul(z3, z3, x1);
+
+        fe16_mul(x2, aa, bb);
+        fe16_mul(tmp, ee, a24);
+        fe16_add(tmp, aa, tmp);
+        fe16_mul(z2, ee, tmp);
+    }
+
+    fe16_cswap(x2, x3, swap);
+    fe16_cswap(z2, z3, swap);
+
+    fe16_invert(z2, z2);
+    fe16_mul(x2, x2, z2);
+    fe16_tobytes(out, x2);
+
+    fc_secure_wipe(e, sizeof(e));
+    fc_secure_wipe(x1, sizeof(x1));
+    fc_secure_wipe(x2, sizeof(x2));
+    fc_secure_wipe(z2, sizeof(z2));
+    fc_secure_wipe(x3, sizeof(x3));
+    fc_secure_wipe(z3, sizeof(z3));
+    fc_secure_wipe(a, sizeof(a));
+    fc_secure_wipe(aa, sizeof(aa));
+    fc_secure_wipe(b, sizeof(b));
+    fc_secure_wipe(bb, sizeof(bb));
+    fc_secure_wipe(ee, sizeof(ee));
+    fc_secure_wipe(c, sizeof(c));
+    fc_secure_wipe(d, sizeof(d));
+    fc_secure_wipe(da, sizeof(da));
+    fc_secure_wipe(cb, sizeof(cb));
+    fc_secure_wipe(tmp, sizeof(tmp));
+}
+
+#ifdef FEATHER_CRYPTO_TEST_HOOKS
+void feather_crypto_test_x25519_32(uint8_t out32[32], const uint8_t scalar[32], const uint8_t point[32]) {
+    x25519_scalarmult_32(out32, scalar, point);
+}
+#endif
+
+#endif /* !__SIZEOF_INT128__ || FEATHER_CRYPTO_TEST_HOOKS */
+
+static void fc_x25519_scalarmult(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
+#if defined(__SIZEOF_INT128__)
+    x25519_scalarmult_64(out, scalar, point);
+#else
+    x25519_scalarmult_32(out, scalar, point);
+#endif
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_x25519_public_key(
+    uint8_t out32[32],
+    const uint8_t priv32[32]
+) {
+    if (out32 == NULL || priv32 == NULL) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    static const uint8_t kBasepoint[32] = { 9u };
+    fc_x25519_scalarmult(out32, priv32, kBasepoint);
+    return FEATHER_CRYPTO_OK;
+}
+
+FEATHER_CRYPTO_EXPORT int32_t feather_x25519_shared_secret(
+    uint8_t out32[32],
+    const uint8_t priv32[32],
+    const uint8_t peer32[32]
+) {
+    if (out32 == NULL || priv32 == NULL || peer32 == NULL) {
+        return FEATHER_CRYPTO_ERR_INVALID_ARG;
+    }
+    uint8_t secret[32];
+    fc_x25519_scalarmult(secret, priv32, peer32);
+
+    volatile uint8_t acc = 0u;
+    for (size_t i = 0u; i < 32u; i++) {
+        acc = (uint8_t)(acc | secret[i]);
+    }
+    if (acc == 0u) {
+        fc_secure_wipe(secret, sizeof(secret));
+        memset(out32, 0, 32u);
+        return FEATHER_CRYPTO_ERR_LOW_ORDER;
+    }
+    memcpy(out32, secret, 32u);
+    fc_secure_wipe(secret, sizeof(secret));
     return FEATHER_CRYPTO_OK;
 }

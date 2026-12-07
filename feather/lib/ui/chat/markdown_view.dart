@@ -36,6 +36,7 @@ const int _kStreamingPlainCodeThreshold = 200;
 const Duration _kStreamingHighlightCooldown = Duration(milliseconds: 200);
 const int _kInlineCodeFoldLineLimit = 80;
 const int _kInlineCodePreviewLines = 40;
+const int _kInlineCodeChunkLines = 40;
 
 /// Lazily-populated 21-language highlighter keeping startup and AOT size lean.
 final Highlight _highlight = Highlight();
@@ -177,9 +178,16 @@ const Map<String, TextStyle> _darkSyntax = {
 /// [TextSpan]s, merging adjacent runs with identical styles and resolving
 /// dotted and space-separated highlight.js scopes.
 class _FlatSyntaxSpanRenderer implements HighlightRenderer {
-  _FlatSyntaxSpanRenderer(this._theme);
+  _FlatSyntaxSpanRenderer(this._theme)
+    : _scopeCache = identical(_theme, _darkSyntax)
+          ? _darkScopeCache
+          : (identical(_theme, _lightSyntax) ? _lightScopeCache : <String, TextStyle?>{});
+
+  static final Map<String, TextStyle?> _lightScopeCache = <String, TextStyle?>{};
+  static final Map<String, TextStyle?> _darkScopeCache = <String, TextStyle?>{};
 
   final Map<String, TextStyle> _theme;
+  final Map<String, TextStyle?> _scopeCache;
   final List<TextStyle?> _styleStack = <TextStyle?>[];
   final List<TextSpan> _spans = <TextSpan>[];
   final StringBuffer _buffer = StringBuffer();
@@ -200,32 +208,54 @@ class _FlatSyntaxSpanRenderer implements HighlightRenderer {
 
   TextStyle? _resolveScope(String? scope) {
     if (scope == null || scope.isEmpty) return null;
-    final exact = _theme[scope];
-    if (exact != null) return exact;
-    if (scope.contains(' ')) {
-      final dottedMatch = _theme[scope.replaceAll(' ', '.')];
-      if (dottedMatch != null) return dottedMatch;
-      for (final part in scope.split(' ')) {
-        if (part.isEmpty) continue;
-        final match = _resolveDotted(part);
-        if (match != null) return match;
-      }
-      return null;
+    if (_scopeCache.containsKey(scope)) {
+      return _scopeCache[scope];
     }
-    return _resolveDotted(scope);
+    TextStyle? resolved = _theme[scope];
+    if (resolved == null) {
+      if (scope.contains(' ')) {
+        resolved = _theme[scope.replaceAll(' ', '.')];
+        if (resolved == null) {
+          for (final part in scope.split(' ')) {
+            if (part.isEmpty) continue;
+            final match = _resolveDotted(part);
+            if (match != null) {
+              resolved = match;
+              break;
+            }
+          }
+        }
+      } else {
+        resolved = _resolveDotted(scope);
+      }
+    }
+    _scopeCache[scope] = resolved;
+    return resolved;
   }
 
-  @override
-  void openNode(DataNode node) {
-    _styleStack.add(_resolveScope(node.scope));
+  void _pushScope(String? scope) {
+    final parent = _styleStack.isEmpty ? null : _styleStack.last;
+    final resolved = _resolveScope(scope);
+    if (resolved == null) {
+      _styleStack.add(parent);
+    } else if (parent != null && resolved.color == null) {
+      _styleStack.add(parent.merge(resolved));
+    } else {
+      _styleStack.add(resolved);
+    }
   }
 
-  @override
-  void closeNode(DataNode node) {
+  void _popScope() {
     if (_styleStack.isNotEmpty) {
       _styleStack.removeLast();
     }
   }
+
+  @override
+  void openNode(DataNode node) => _pushScope(node.scope);
+
+  @override
+  void closeNode(DataNode node) => _popScope();
 
   @override
   void addText(String text) {
@@ -263,7 +293,7 @@ class _FlatSyntaxSpanRenderer implements HighlightRenderer {
 /// copies per lookup) with a hard cap of [capacity] entries so scrolling and
 /// widget recycling reuse highlighted spans in O(1) without unbounded growth.
 abstract final class FeatherSyntaxCache {
-  static const int capacity = 96;
+  static const int capacity = 256;
 
   static final Map<(String, Brightness, String), TextSpan> _entries =
       <(String, Brightness, String), TextSpan>{};
@@ -414,17 +444,41 @@ abstract final class FeatherSyntaxCache {
       baseStyle: baseStyle,
     );
   }
+
+  /// Replays a synthetic scope/text event sequence through
+  /// [_FlatSyntaxSpanRenderer] to unit-test parent-scope inheritance and span
+  /// coalescing directly.
+  @visibleForTesting
+  static TextSpan? renderScopeEventsForTesting(
+    List<({String? openScope, bool close, String? text})> events, {
+    Brightness brightness = Brightness.dark,
+  }) {
+    final renderer = _FlatSyntaxSpanRenderer(
+      brightness == Brightness.dark ? _darkSyntax : _lightSyntax,
+    );
+    for (final event in events) {
+      if (event.close) {
+        renderer._popScope();
+      } else if (event.text != null) {
+        renderer.addText(event.text!);
+      } else {
+        renderer._pushScope(event.openScope);
+      }
+    }
+    return renderer.build();
+  }
 }
 
 /// Two-tier native Flutter Markdown fast-path bypassing `GptMarkdown` for
 /// plain prose paragraphs (Tier 0 -> `Text`) and simple inline emphasis
-/// paragraphs (Tier 1 -> flat `Text.rich` with bounded 64-entry LRU cache).
+/// paragraphs (Tier 1 -> flat `Text.rich` with bounded 256-entry LRU cache).
 ///
 /// Any paragraph containing inline code, links/images, LaTeX, headings, lists,
-/// blockquotes, HTML, tables, underscores, escapes, autolinks, nested/unclosed
-/// delimiters, or internal single newlines falls back to `GptMarkdown`.
+/// blockquotes, HTML, tables, non-intraword underscores, escapes, autolinks,
+/// nested/unclosed delimiters, or internal single newlines falls back to
+/// `GptMarkdown`.
 abstract final class FeatherMarkdownFastPath {
-  static const int cacheCapacity = 64;
+  static const int cacheCapacity = 256;
 
   static const TextStyle _boldStyle = TextStyle(fontWeight: FontWeight.bold);
   static const TextStyle _italicStyle = TextStyle(fontStyle: FontStyle.italic);
@@ -604,7 +658,6 @@ abstract final class FeatherMarkdownFastPath {
       switch (cu) {
         case 0x0A: // \n
         case 0x0D: // \r
-        case 0x5F: // _
         case 0x60: // `
         case 0x5B: // [
         case 0x5D: // ]
@@ -613,8 +666,16 @@ abstract final class FeatherMarkdownFastPath {
         case 0x24: // $
         case 0x5C: // \
         case 0x26: // &
+        case 0x40: // @ (email autolinks)
         case 0x7C: // |
           return null;
+        case 0x5F: // _
+          if (i <= start ||
+              i + 1 >= end ||
+              !_isAsciiAlnum(raw.codeUnitAt(i - 1)) ||
+              !_isAsciiAlnum(raw.codeUnitAt(i + 1))) {
+            return null;
+          }
         case 0x3A: // :
           if (i + 2 < end && raw.codeUnitAt(i + 1) == 0x2F && raw.codeUnitAt(i + 2) == 0x2F) {
             return null;
@@ -659,6 +720,28 @@ abstract final class FeatherMarkdownFastPath {
   }
 
   static bool _isAsciiW(int cu) => cu == 0x77 || cu == 0x57;
+
+  static bool _isAsciiAlnum(int cu) =>
+      (cu >= 0x30 && cu <= 0x39) || (cu >= 0x41 && cu <= 0x5A) || (cu >= 0x61 && cu <= 0x7A);
+
+  static bool _isKnownNonAsciiWord(int cu) {
+    return (cu >= 0x4E00 && cu <= 0x9FFF) || // CJK Unified Ideographs
+        (cu >= 0x3400 && cu <= 0x4DBF) || // CJK Unified Ideographs Ext A
+        (cu >= 0xF900 && cu <= 0xFAFF) || // CJK Compatibility Ideographs
+        (cu >= 0x3040 && cu <= 0x30FF) || // Hiragana & Katakana
+        (cu >= 0x31F0 && cu <= 0x31FF) || // Katakana Phonetic Extensions
+        (cu >= 0xAC00 && cu <= 0xD7AF) || // Hangul Syllables
+        (cu >= 0x1100 && cu <= 0x11FF) || // Hangul Jamo
+        (cu >= 0x3130 && cu <= 0x318F) || // Hangul Compatibility Jamo
+        (cu >= 0x3100 && cu <= 0x312F) || // Bopomofo
+        (cu >= 0xFF10 && cu <= 0xFF19) || // Fullwidth digits
+        (cu >= 0xFF21 && cu <= 0xFF3A) || // Fullwidth uppercase Latin
+        (cu >= 0xFF41 && cu <= 0xFF5A) || // Fullwidth lowercase Latin
+        (cu >= 0x00C0 && cu <= 0x024F && cu != 0x00D7 && cu != 0x00F7); // Latin-1/Ext letters
+  }
+
+  static bool _isClassifiedCodeUnit(int cu) =>
+      cu < 0x80 || _isUnicodeSpace(cu) || _isUnicodePunct(cu) || _isKnownNonAsciiWord(cu);
 
   static bool _startsWithBlockMarker(String s, int start, int end) {
     final first = s.codeUnitAt(start);
@@ -712,7 +795,16 @@ abstract final class FeatherMarkdownFastPath {
   }
 
   static bool _isUnicodeSpace(int cu) =>
-      cu == 0x20 || cu == 0x09 || cu == 0x0A || cu == 0x0D || cu == 0x00A0 || cu == 0x3000;
+      cu == 0x20 ||
+      cu == 0x09 ||
+      cu == 0x0A ||
+      cu == 0x0D ||
+      cu == 0x00A0 ||
+      cu == 0x1680 ||
+      (cu >= 0x2000 && cu <= 0x200A) ||
+      cu == 0x202F ||
+      cu == 0x205F ||
+      cu == 0x3000;
 
   static bool _isUnicodePunct(int cu) {
     if ((cu >= 0x21 && cu <= 0x2F) ||
@@ -721,8 +813,12 @@ abstract final class FeatherMarkdownFastPath {
         (cu >= 0x7B && cu <= 0x7E)) {
       return true;
     }
-    return (cu >= 0x2000 && cu <= 0x206F) ||
-        (cu >= 0x3001 && cu <= 0x303F) ||
+    return (cu >= 0x2010 && cu <= 0x2027) ||
+        (cu >= 0x2030 && cu <= 0x205E) ||
+        (cu >= 0x3001 && cu <= 0x3004) ||
+        (cu >= 0x3008 && cu <= 0x3030) ||
+        (cu >= 0x3036 && cu <= 0x303A) ||
+        (cu >= 0x303D && cu <= 0x303F) ||
         (cu >= 0xFF01 && cu <= 0xFF0F) ||
         (cu >= 0xFF1A && cu <= 0xFF20) ||
         (cu >= 0xFF3B && cu <= 0xFF40) ||
@@ -758,7 +854,7 @@ abstract final class FeatherMarkdownFastPath {
 
       final before = i == 0 ? 0x20 : text.codeUnitAt(i - 1);
       final after = runEnd == len ? 0x20 : text.codeUnitAt(runEnd);
-      if (before >= 0x80 || after >= 0x80) return null;
+      if (!_isClassifiedCodeUnit(before) || !_isClassifiedCodeUnit(after)) return null;
       final beforeWs = _isUnicodeSpace(before);
       final afterWs = _isUnicodeSpace(after);
       final beforePunct = !beforeWs && _isUnicodePunct(before);
@@ -990,6 +1086,12 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
   final List<({String text, Widget widget})> _builtBlocks = [];
   Brightness? _builtBrightness;
   bool? _builtCompact;
+  TextStyle? _builtBodyStyle;
+  String? _cachedSingleText;
+  TextStyle? _cachedSingleBodyStyle;
+  Brightness? _cachedSingleBrightness;
+  bool? _cachedSingleCompact;
+  Widget? _cachedSingleWidget;
   StaticSelectionContainerDelegate? _selectionDelegate;
 
   bool _wantsBlocks() => widget.streaming || widget.text.length >= FeatherMarkdownView.blockThreshold;
@@ -997,13 +1099,19 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
   @override
   void dispose() {
     _selectionDelegate?.dispose();
+    _selectionDelegate = null;
     super.dispose();
   }
 
   @override
   void didUpdateWidget(FeatherMarkdownView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _useBlocks = _useBlocks || _wantsBlocks();
+    final nextUseBlocks = _useBlocks || _wantsBlocks();
+    if (nextUseBlocks && !_useBlocks) {
+      _cachedSingleWidget = null;
+      _cachedSingleText = null;
+    }
+    _useBlocks = nextUseBlocks;
     if (_splitter.minBlockLength != FeatherMarkdownView.blockThreshold) {
       _splitter = FeatherMarkdownSplitter(
         minBlockLength: FeatherMarkdownView.blockThreshold,
@@ -1061,14 +1169,36 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
         _buildMarkdown(data, bodyStyle);
   }
 
+  Widget _buildSingleContent(Brightness brightness, TextStyle bodyStyle) {
+    final text = widget.text;
+    final cached = _cachedSingleWidget;
+    if (cached != null &&
+        _cachedSingleBrightness == brightness &&
+        _cachedSingleCompact == widget.compact &&
+        _cachedSingleBodyStyle == bodyStyle &&
+        (identical(_cachedSingleText, text) || _cachedSingleText == text)) {
+      if (!identical(_cachedSingleText, text)) {
+        _cachedSingleText = text;
+      }
+      return cached;
+    }
+    final built = _buildBlockContent(text, bodyStyle);
+    _cachedSingleText = text;
+    _cachedSingleBodyStyle = bodyStyle;
+    _cachedSingleBrightness = brightness;
+    _cachedSingleCompact = widget.compact;
+    return _cachedSingleWidget = built;
+  }
+
   Widget _buildBlocks(Brightness brightness, TextStyle bodyStyle) {
-    // Only clear cached blocks on theme/compact changes; `widget.selectable`
+    // Only clear cached blocks on theme/compact/style changes; `widget.selectable`
     // only updates the outer selection container so turn completion never
     // re-parses or remounts settled prefix blocks.
-    if (_builtBrightness != brightness || _builtCompact != widget.compact) {
+    if (_builtBrightness != brightness || _builtCompact != widget.compact || _builtBodyStyle != bodyStyle) {
       _builtBlocks.clear();
       _builtBrightness = brightness;
       _builtCompact = widget.compact;
+      _builtBodyStyle = bodyStyle;
     }
 
     final blocks = _splitter.update(widget.text, exactPrefixVerify: !widget.streaming);
@@ -1112,16 +1242,13 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
         gptThemeData: FeatherMarkdownView._themeData(brightness, c, widget.compact),
         child: _useBlocks
             ? _buildBlocks(brightness, bodyStyle)
-            : _buildBlockContent(widget.text, bodyStyle),
+            : _buildSingleContent(brightness, bodyStyle),
       ),
     );
 
     final effectiveSelectable = widget.selectable && !widget.streaming;
     if (effectiveSelectable) {
       _selectionDelegate ??= StaticSelectionContainerDelegate();
-    } else if (_selectionDelegate != null) {
-      _selectionDelegate!.dispose();
-      _selectionDelegate = null;
     }
 
     // Reparent `content` via `_contentKey` across distinct SelectionContainer keys so
@@ -1163,6 +1290,19 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
 class _MarkdownBlockColumn extends StatelessWidget {
   const _MarkdownBlockColumn({required this.bodyStyle, required this.children});
 
+  static final Map<TextStyle, GptMarkdownConfig> _configCache = <TextStyle, GptMarkdownConfig>{};
+
+  static GptMarkdownConfig _configFor(TextStyle style) {
+    final existing = _configCache[style];
+    if (existing != null) return existing;
+    if (_configCache.length >= 16) {
+      _configCache.clear();
+    }
+    final config = GptMarkdownConfig(style: style);
+    _configCache[style] = config;
+    return config;
+  }
+
   final TextStyle bodyStyle;
   final List<Widget> children;
 
@@ -1171,7 +1311,7 @@ class _MarkdownBlockColumn extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: blockGap(context, GptMarkdownConfig(style: bodyStyle)),
+      spacing: blockGap(context, _configFor(bodyStyle)),
       children: children,
     );
   }
@@ -1238,7 +1378,11 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
   int _lineCount = 1;
   int _previewEndOffset = -1;
 
+  String? _trimmedCodeSource;
+  String _trimmedCodeValue = '';
+
   TextSpan? _cachedSpan;
+  List<TextSpan>? _cachedExpandedChunks;
   String? _cachedCode;
   String? _cachedLanguage;
   Brightness? _cachedBrightness;
@@ -1248,7 +1392,12 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
   bool? _cachedExpandedLongCode;
   String _cachedLabel = 'text';
 
-  String get _trimmedCode => widget.code.endsWith('\n') ? widget.code.substring(0, widget.code.length - 1) : widget.code;
+  String get _trimmedCode {
+    final raw = widget.code;
+    if (identical(raw, _trimmedCodeSource)) return _trimmedCodeValue;
+    _trimmedCodeSource = raw;
+    return _trimmedCodeValue = raw.endsWith('\n') ? raw.substring(0, raw.length - 1) : raw;
+  }
 
   @override
   void didChangeDependencies() {
@@ -1271,7 +1420,8 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
   @override
   void didUpdateWidget(_FeatherCodeBlock oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.code != widget.code ||
+    final codeChanged = !identical(oldWidget.code, widget.code) && oldWidget.code != widget.code;
+    if (codeChanged ||
         oldWidget.language != widget.language ||
         oldWidget.closed != widget.closed) {
       _syncHighlight();
@@ -1321,6 +1471,94 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
     }
   }
 
+  static List<TextSpan> _splitSpanIntoLineChunks(
+    TextSpan rootSpan, {
+    required int linesPerChunk,
+  }) {
+    final baseStyle = rootSpan.style;
+    final chunks = <TextSpan>[];
+    var currentSpans = <TextSpan>[];
+    var linesInChunk = 0;
+    var endedOnChunkBoundary = false;
+
+    void flushChunk() {
+      if (currentSpans.isEmpty) {
+        chunks.add(TextSpan(text: '', style: baseStyle));
+      } else if (currentSpans.length == 1 && currentSpans.first.style == null) {
+        chunks.add(TextSpan(text: currentSpans.first.text, style: baseStyle));
+      } else {
+        chunks.add(TextSpan(style: baseStyle, children: List<TextSpan>.unmodifiable(currentSpans)));
+      }
+      currentSpans = <TextSpan>[];
+      linesInChunk = 0;
+    }
+
+    void appendLeaf(String text, TextStyle? style) {
+      if (text.isEmpty) return;
+      var segStart = 0;
+      var scan = 0;
+      final len = text.length;
+      while (scan < len) {
+        final nl = text.indexOf('\n', scan);
+        if (nl < 0) {
+          currentSpans.add(TextSpan(text: segStart == 0 ? text : text.substring(segStart), style: style));
+          endedOnChunkBoundary = false;
+          return;
+        }
+        linesInChunk++;
+        if (linesInChunk >= linesPerChunk) {
+          if (nl > segStart) {
+            currentSpans.add(TextSpan(text: text.substring(segStart, nl), style: style));
+          }
+          flushChunk();
+          endedOnChunkBoundary = true;
+          segStart = nl + 1;
+          scan = nl + 1;
+        } else {
+          endedOnChunkBoundary = false;
+          scan = nl + 1;
+        }
+      }
+      if (segStart < len) {
+        currentSpans.add(TextSpan(text: segStart == 0 ? text : text.substring(segStart), style: style));
+      }
+    }
+
+    void visit(InlineSpan span, TextStyle? inheritedStyle, bool isRoot) {
+      if (span is! TextSpan) return;
+      final effectiveStyle = isRoot
+          ? null
+          : (span.style == null
+                ? inheritedStyle
+                : (inheritedStyle == null ? span.style : inheritedStyle.merge(span.style)));
+      final text = span.text;
+      if (text != null && text.isNotEmpty) {
+        appendLeaf(text, effectiveStyle);
+      }
+      final children = span.children;
+      if (children != null) {
+        for (final child in children) {
+          visit(child, effectiveStyle, false);
+        }
+      }
+    }
+
+    visit(rootSpan, null, true);
+    if (currentSpans.isNotEmpty || endedOnChunkBoundary || chunks.isEmpty) {
+      flushChunk();
+    }
+    return List<TextSpan>.unmodifiable(chunks);
+  }
+
+  void _syncExpandedChunks() {
+    final span = _cachedSpan;
+    if (span != null && _lineCount > _kInlineCodeFoldLineLimit && _expandedLongCode) {
+      _cachedExpandedChunks = _splitSpanIntoLineChunks(span, linesPerChunk: _kInlineCodeChunkLines);
+    } else {
+      _cachedExpandedChunks = null;
+    }
+  }
+
   void _syncHighlight() {
     final code = _trimmedCode;
     _syncCodeMetrics(code);
@@ -1329,8 +1567,9 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
     final isUnclosedStreaming = !widget.closed && _isStreaming;
     final deferred = isUnclosedStreaming && displayCode.length > _kStreamingPlainCodeThreshold;
 
+    final sameCode = identical(_cachedCode, displayCode) || _cachedCode == displayCode;
     if (_cachedSpan != null &&
-        _cachedCode == displayCode &&
+        sameCode &&
         _cachedLanguage == widget.language &&
         _cachedBrightness == _brightness &&
         _cachedInkColor == _inkColor &&
@@ -1357,6 +1596,7 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
     if (deferred) {
       _clearStreamHighlightThrottle();
       _cachedSpan = TextSpan(text: displayCode, style: baseStyle);
+      _syncExpandedChunks();
       return;
     }
 
@@ -1364,6 +1604,7 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
     if (lang == null || displayCode.length > _kHighlightMaxChars) {
       _clearStreamHighlightThrottle();
       _cachedSpan = TextSpan(text: displayCode, style: baseStyle);
+      _syncExpandedChunks();
       return;
     }
 
@@ -1386,6 +1627,7 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
                     TextSpan(text: tail),
                   ],
                 );
+          _syncExpandedChunks();
           _streamHighlightTimer ??= Timer(_kStreamingHighlightCooldown - elapsed, () {
             _streamHighlightTimer = null;
             if (!mounted) return;
@@ -1408,6 +1650,7 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
       _streamHighlightedPrefix = displayCode;
       _streamHighlightedSpan = highlighted;
       _cachedSpan = highlighted;
+      _syncExpandedChunks();
       return;
     }
 
@@ -1418,6 +1661,7 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
       code: displayCode,
       baseStyle: baseStyle,
     );
+    _syncExpandedChunks();
   }
 
   void _copy() {
@@ -1446,7 +1690,7 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Container(
-              height: 34,
+              constraints: const BoxConstraints(minHeight: 34),
               padding: const EdgeInsets.only(left: 12, right: 6),
               decoration: BoxDecoration(
                 color: c.codeHeader,
@@ -1517,7 +1761,15 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
             SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.all(12),
-              child: Text.rich(span),
+              child: _cachedExpandedChunks != null
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (final chunkSpan in _cachedExpandedChunks!) Text.rich(chunkSpan),
+                      ],
+                    )
+                  : Text.rich(span),
             ),
             if (_lineCount > _kInlineCodeFoldLineLimit)
               Container(

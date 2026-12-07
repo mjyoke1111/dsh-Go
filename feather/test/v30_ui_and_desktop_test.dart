@@ -243,7 +243,7 @@ void main() {
         r'Inline math $x^2 + y^2 = z^2$ stays in GptMarkdown.',
         'Use `flutter test` to verify.',
         '| Col A | Col B |\n| --- | --- |\n| 1 | 2 |',
-        'Identifier foo_bar_baz keeps underscore fallback.',
+        'Emphasized _italic_ keeps underscore fallback.',
         'Nested **bold *and italic* inner** falls back.',
         'Unclosed **bold delimiter falls back safely.',
         '- Item 1\n\n  Indented loose list continuation',

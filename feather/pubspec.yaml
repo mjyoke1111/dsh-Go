@@ -1,7 +1,7 @@
 name: dsh_feather
 description: "DSH Feather — ultra-lightweight multi-platform client & on-device harness inspired by DeepSeek Harness."
 publish_to: 'none'
-version: 3.0.0+1
+version: 3.1.0+1
 
 environment:
   sdk: ^3.13.0
@@ -27,3 +27,5 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/fonts/OFL.txt

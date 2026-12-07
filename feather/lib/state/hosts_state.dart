@@ -253,6 +253,7 @@ class HostsState {
     required this.hosts,
     required this.activeHostId,
     this.secretsHydrated = true,
+    this.unhydratedHostIds = const <String>{},
     this.failedDecryptHostIds = const <String>{},
   });
 
@@ -263,6 +264,10 @@ class HostsState {
   /// are being decrypted asynchronously.
   final bool secretsHydrated;
 
+  /// Host IDs whose persisted Keystore-encrypted secrets are still awaiting
+  /// cold-start hydration. Empty once [secretsHydrated] is `true`.
+  final Set<String> unhydratedHostIds;
+
   /// Host IDs whose persisted Keystore-encrypted secrets could not be decrypted
   /// during hydration. Their ciphertexts remain preserved on disk untouched.
   final Set<String> failedDecryptHostIds;
@@ -270,6 +275,14 @@ class HostsState {
   bool get hasDecryptFailures => failedDecryptHostIds.isNotEmpty;
 
   bool hasDecryptFailure(String hostId) => failedDecryptHostIds.contains(hostId);
+
+  /// Whether [activeHost]'s encrypted secrets have finished hydrating, allowing
+  /// `ConnectionController` to connect immediately in Phase 1 while inactive
+  /// hosts finish hydrating in the background.
+  bool get activeHostHydrated =>
+      secretsHydrated ||
+      (unhydratedHostIds.isNotEmpty && !unhydratedHostIds.contains(activeHostId)) ||
+      !activeHost.hasEncryptedSecrets;
 
   HostProfile get activeHost => hosts.firstWhere(
     (host) => host.id == activeHostId,
@@ -372,7 +385,12 @@ class HostsController extends Notifier<HostsState> {
 
     if (hasEncrypted) {
       unawaited(_hydrateAndMigrateSecrets(remotes, gen, preferredHostId: activeId));
-      return HostsState(hosts: hosts, activeHostId: activeId, secretsHydrated: false);
+      return HostsState(
+        hosts: hosts,
+        activeHostId: activeId,
+        secretsHydrated: false,
+        unhydratedHostIds: Set<String>.unmodifiable(_unhydratedSecretFields.keys),
+      );
     }
 
     if (hasPlaintext) {
@@ -390,6 +408,7 @@ class HostsController extends Notifier<HostsState> {
       hosts: state.hosts,
       activeHostId: targetId,
       secretsHydrated: state.secretsHydrated,
+      unhydratedHostIds: state.unhydratedHostIds,
       failedDecryptHostIds: state.failedDecryptHostIds,
     );
     await ref.read(sharedPreferencesProvider).setString(_activeHostPrefsKey, targetId);
@@ -502,6 +521,7 @@ class HostsController extends Notifier<HostsState> {
       hosts: nextHosts,
       activeHostId: nextActive,
       secretsHydrated: !stillNeedsHydration,
+      unhydratedHostIds: Set<String>.unmodifiable(_unhydratedSecretFields.keys),
       failedDecryptHostIds: Set<String>.unmodifiable(_preservedEncryptedSecrets.keys),
     );
     final prefs = ref.read(sharedPreferencesProvider);
@@ -587,6 +607,7 @@ class HostsController extends Notifier<HostsState> {
       hosts: nextHosts,
       activeHostId: nextActive,
       secretsHydrated: !stillNeedsHydration,
+      unhydratedHostIds: Set<String>.unmodifiable(_unhydratedSecretFields.keys),
       failedDecryptHostIds: Set<String>.unmodifiable(_preservedEncryptedSecrets.keys),
     );
     final prefs = ref.read(sharedPreferencesProvider);
@@ -615,18 +636,20 @@ class HostsController extends Notifier<HostsState> {
     };
     final activeHostId = preferredHostId ?? (ref.mounted ? state.activeHostId : HostProfile.localId);
 
-    // Launch active host decryption first, followed by all remaining remote
-    // hosts in parallel via Future.wait so N hosts decrypt in ~1 Keystore RTT.
+    // Two-phase active-host-first hydration: dispatch active host first and
+    // remaining inactive hosts concurrently so N hosts still decrypt in ~1
+    // Keystore RTT, while emitting Phase 1 as soon as the active host finishes
+    // so ConnectionController connects immediately without waiting on inactive hosts.
+    final activeIndex = storedRemotes.indexWhere((h) => h.id == activeHostId);
     final orderedIndices = <int>[
+      if (activeIndex >= 0) activeIndex,
       for (var i = 0; i < storedRemotes.length; i++)
-        if (storedRemotes[i].id == activeHostId) i,
-      for (var i = 0; i < storedRemotes.length; i++)
-        if (storedRemotes[i].id != activeHostId) i,
+        if (i != activeIndex) i,
     ];
 
+    final hydratedByIndex = List<_HydratedHostResult?>.filled(storedRemotes.length, null);
     try {
-      final hydratedByIndex = List<_HydratedHostResult?>.filled(storedRemotes.length, null);
-      await Future.wait<void>(<Future<void>>[
+      final futures = <Future<void>>[
         for (final index in orderedIndices)
           _hydrateSingleHost(
             storedRemotes[index],
@@ -636,7 +659,46 @@ class HostsController extends Notifier<HostsState> {
           ).then((result) {
             hydratedByIndex[index] = result;
           }),
-      ]);
+      ];
+      final allDone = Future.wait<void>(futures);
+      unawaited(allDone.then((_) {}, onError: (Object _) {}));
+
+      // Phase 1: emit active host immediately once its secret decryption lands
+      // if inactive hosts are still decrypting in the background.
+      if (activeIndex >= 0 && futures.length > 1) {
+        await futures.first;
+        if (!ref.mounted || gen != _generation) return;
+        if (hydratedByIndex.any((result) => result == null)) {
+          final phase1Remotes = <HostProfile>[];
+          for (var i = 0; i < storedRemotes.length; i++) {
+            final ready = hydratedByIndex[i];
+            if (ready != null) {
+              phase1Remotes.add(ready.profile);
+              _unhydratedSecretFields.remove(ready.profile.id);
+              final preserved = ready.preserved;
+              if (preserved != null && !preserved.isEmpty) {
+                _preservedEncryptedSecrets[ready.profile.id] = preserved;
+              } else {
+                _preservedEncryptedSecrets.remove(ready.profile.id);
+              }
+              _ciphertextCache.addAll(ready.cachedCiphertexts);
+            } else {
+              phase1Remotes.add(storedRemotes[i]);
+            }
+          }
+          final platform = ref.read(featherPlatformProvider);
+          state = HostsState(
+            hosts: _buildHostList(phase1Remotes, platform),
+            activeHostId: state.activeHostId,
+            secretsHydrated: _unhydratedSecretFields.isEmpty,
+            unhydratedHostIds: Set<String>.unmodifiable(_unhydratedSecretFields.keys),
+            failedDecryptHostIds: Set<String>.unmodifiable(_preservedEncryptedSecrets.keys),
+          );
+        }
+      }
+
+      // Phase 2: await all remaining inactive hosts in the background.
+      await allDone;
       if (!ref.mounted || gen != _generation) return;
 
       var needsMigration = false;
@@ -696,7 +758,17 @@ class HostsController extends Notifier<HostsState> {
       if (ref.mounted && gen == _generation && !state.secretsHydrated) {
         final fallbackRemotes = <HostProfile>[];
         final fallbackPreserved = <String, _PreservedEncryptedSecrets>{};
-        for (final host in storedRemotes) {
+        for (var i = 0; i < storedRemotes.length; i++) {
+          final host = storedRemotes[i];
+          final alreadyHydrated = hydratedByIndex[i];
+          if (alreadyHydrated != null) {
+            fallbackRemotes.add(alreadyHydrated.profile);
+            final preserved = alreadyHydrated.preserved;
+            if (preserved != null && !preserved.isEmpty) {
+              fallbackPreserved[host.id] = preserved;
+            }
+            continue;
+          }
           final unhydrated = unhydratedSnapshot[host.id] ?? const <String>{};
           final existingPreserved = _preservedEncryptedSecrets[host.id];
           if (unhydrated.isEmpty) {

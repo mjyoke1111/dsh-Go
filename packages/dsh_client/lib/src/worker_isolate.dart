@@ -21,15 +21,26 @@ const int _opBase64 = 2;
 /// `RawReceivePort.keepIsolateAlive = false`, and shuts down automatically
 /// after [idleTimeout] or immediately when the owning isolate exits.
 final class DshDecoderWorker {
-  DshDecoderWorker({this.idleTimeout = const Duration(seconds: 30)});
+  DshDecoderWorker({
+    this.idleTimeout = const Duration(seconds: 30),
+    this.debugName = 'dsh-decoder-worker',
+  });
 
-  /// Process-isolate shared decoder worker.
-  static final DshDecoderWorker shared = DshDecoderWorker();
+  /// Process-isolate shared decoder worker for bulk HTTP JSON bodies and base64 blobs.
+  static final DshDecoderWorker shared = DshDecoderWorker(debugName: 'dsh-decoder-worker');
 
-  /// Shuts down the shared decoder isolate if active.
-  static Future<void> closeShared() => shared.close();
+  /// Dedicated low-latency decoder lane for live WebSocket mux frames so bulk
+  /// HTTP or attachment base64 decodes never head-of-line block live traffic.
+  static final DshDecoderWorker wsShared = DshDecoderWorker(debugName: 'dsh-ws-decoder-worker');
+
+  /// Shuts down the shared decoder isolates if active.
+  static Future<void> closeShared() async {
+    await shared.close();
+    await wsShared.close();
+  }
 
   final Duration idleTimeout;
+  final String debugName;
 
   Isolate? _isolate;
   SendPort? _sendPort;
@@ -154,7 +165,7 @@ final class DshDecoderWorker {
         (receivePort.sendPort, idleMs),
         onExit: exitPort.sendPort,
         errorsAreFatal: true,
-        debugName: 'dsh-decoder-worker',
+        debugName: debugName,
       );
     } catch (error, stackTrace) {
       receivePort.close();
@@ -198,6 +209,12 @@ final class DshDecoderWorker {
     }
   }
 
+  /// Kills the underlying isolate immediately without calling [close] so tests
+  /// can verify unexpected worker-exit handling and auto-respawn.
+  void killWorkerForTest() {
+    _isolate?.kill(priority: Isolate.immediate);
+  }
+
   /// Shuts down the worker isolate immediately and releases its ports.
   Future<void> close() async {
     _teardown(error: StateError('DshDecoderWorker closed'));
@@ -228,7 +245,7 @@ final class DshDecoderWorker {
     final isolate = _isolate;
     _isolate = null;
     if (isolate != null) {
-      isolate.kill(priority: Isolate.beforeNextEvent);
+      isolate.kill(priority: Isolate.immediate);
     }
 
     _receivePort?.close();

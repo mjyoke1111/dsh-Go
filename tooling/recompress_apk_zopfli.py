@@ -123,6 +123,8 @@ def recompress_apk(
 ) -> tuple[int, int, bool]:
     if not apk_path.is_file():
         raise FileNotFoundError(f"APK not found: {apk_path}")
+    if iterations is not None and iterations < 1:
+        raise ValueError(f"iterations must be >= 1, got {iterations}")
 
     props = parse_key_properties(key_properties_path)
     orig_size = apk_path.stat().st_size

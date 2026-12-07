@@ -198,8 +198,29 @@ class _FeatherErrorCardState extends State<FeatherErrorCard> {
   }
 }
 
+bool _licensesRegistered = false;
+
+/// Registers the bundled JetBrains Mono SIL OFL 1.1 license with Flutter's
+/// [LicenseRegistry], guarded so headless widget tests without an asset bundle
+/// never throw.
+void registerFeatherLicenses() {
+  if (_licensesRegistered) return;
+  _licensesRegistered = true;
+  LicenseRegistry.addLicense(() async* {
+    try {
+      final license = await rootBundle.loadString('assets/fonts/OFL.txt');
+      if (license.trim().isNotEmpty) {
+        yield LicenseEntryWithLineBreaks(const <String>['JetBrains Mono'], license);
+      }
+    } on Object {
+      // Asset bundle may omit font licenses in headless tests.
+    }
+  });
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  registerFeatherLicenses();
   installFeatherErrorBoundaries();
 
   // Scale decoded image cache limits for desktop vs mobile RAM budgets.

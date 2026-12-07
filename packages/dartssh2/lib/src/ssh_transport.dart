@@ -48,7 +48,8 @@ typedef SSHHostkeyVerifyHandler = FutureOr<bool> Function(
 );
 
 Uint8List _hostkeyFingerprint(Uint8List hostkey) {
-  final fingerprint = SHA256Digest().process(hostkey);
+  final fingerprint =
+      NativeSshCrypto.sha256(hostkey) ?? SHA256Digest().process(hostkey);
   final encoded = base64.encode(fingerprint).replaceAll('=', '');
   return Uint8List.fromList(utf8.encode('SHA256:$encoded'));
 }
@@ -337,6 +338,22 @@ class SSHTransport {
   int? _pendingChaChaPacketLength;
   int? _pendingChaChaPacketSN;
 
+  /// Reusable pre-keyed native AES-GCM handle for outgoing AEAD packets.
+  /// Preferred over [_localAeadCipher] when native FFI is available so
+  /// [_sendAeadPacket] builds packet bytes directly into the native I/O slab.
+  NativeAesGcmHandle? _localNativeAead;
+  Uint8List? _localNativeAeadKey;
+
+  /// Reusable pre-keyed native AES-GCM handle for incoming AEAD packets.
+  NativeAesGcmHandle? _remoteNativeAead;
+  Uint8List? _remoteNativeAeadKey;
+
+  /// Reusable native ChaCha20-Poly1305 handle paired with [_localChaChaCipher]
+  /// so [_sendChaChaPacket] avoids a redundant plaintext copy when using the
+  /// cipher installed by [_applyLocalKeys].
+  NativeChaChaHandle? _localNativeChaCha;
+  OpenSSHChaCha20Poly1305? _localNativeChaChaOwner;
+
   /// Reusable pre-keyed AES-GCM cipher for outgoing AEAD packets.
   FastAesGcmCipher? _localAeadCipher;
   Uint8List? _localAeadCipherKey;
@@ -521,10 +538,8 @@ class SSHTransport {
       // 2. Encrypt only the payload (padding length, payload, padding)
 
       // Calculate the block size for alignment
-      final blockSize = _encryptCipher!.blockSize;
-
-      // Create a custom packet structure for ETM mode
-      // We need to ensure that the payload we're encrypting is a multiple of the block size
+      final encryptCipher = _encryptCipher!;
+      final blockSize = encryptCipher.blockSize;
 
       // Calculate the padding length to ensure the total length is a
       // multiple of the block size (accounting for the 1 byte padding
@@ -537,55 +552,77 @@ class SSHTransport {
       // Calculate the total packet length (excluding the length field itself)
       final packetLength = 1 + data.length + adjustedPaddingLength;
 
-      // Create the packet length field (4 bytes)
-      final packetLengthBytes = Uint8List(4);
-      packetLengthBytes.buffer.asByteData().setUint32(0, packetLength);
-
-      // Create the payload to be encrypted (padding length + payload + padding)
-      final payloadToEncrypt = Uint8List(packetLength);
-      payloadToEncrypt[0] = adjustedPaddingLength; // Set padding length
-      payloadToEncrypt.setRange(1, 1 + data.length, data); // Copy data
-
-      // Add random padding (RFC 4253 §6 requires it).
-      fillRandomBytes(
-        payloadToEncrypt,
-        1 + data.length,
-        adjustedPaddingLength,
-      );
-
       // Verify that the payload length is a multiple of the block size
-      if (payloadToEncrypt.length % blockSize != 0) {
+      if (packetLength % blockSize != 0) {
         throw StateError(
-            'Payload length ${payloadToEncrypt.length} is not a multiple of block size $blockSize');
+            'Payload length $packetLength is not a multiple of block size $blockSize');
       }
 
-      // Encrypt the payload
-      final encryptedPayload = _encryptCipher!.processAll(payloadToEncrypt);
-
-      // Calculate MAC on the packet length and encrypted payload
       final mac = _localMac!;
-      final seqBytes = _localPacketSN.value.toUint32();
-      final Uint8List macBytes;
-      if (mac is NativeHmacSha256) {
-        macBytes = mac.computeWithTwoPrefixes(
-          seqBytes,
-          packetLengthBytes,
-          encryptedPayload,
+      if (encryptCipher is NativeAesCtrCipher &&
+          encryptCipher.canFuseEtmWith(mac)) {
+        // Single-call native Fused AES-CTR + HMAC-SHA256/SHA512-ETM: frames
+        // directly into the native I/O slab, encrypts, and computes the MAC
+        // with zero intermediate Dart buffers.
+        _writeSocket(
+          encryptCipher.encryptSshEtmPacket(
+            mac: mac,
+            sequenceNumber: _localPacketSN.value,
+            payload: data,
+            paddingLength: adjustedPaddingLength,
+            fillPadding: fillRandomBytes,
+          ),
         );
       } else {
-        mac.updateAll(seqBytes);
-        mac.updateAll(packetLengthBytes);
-        mac.updateAll(encryptedPayload);
-        macBytes = mac.finish();
+        // Create the packet length field (4 bytes)
+        final packetLengthBytes = Uint8List(4);
+        packetLengthBytes.buffer.asByteData().setUint32(0, packetLength);
+
+        // Create the payload to be encrypted (padding length + payload + padding)
+        final payloadToEncrypt = Uint8List(packetLength);
+        payloadToEncrypt[0] = adjustedPaddingLength; // Set padding length
+        payloadToEncrypt.setRange(1, 1 + data.length, data); // Copy data
+
+        // Add random padding (RFC 4253 §6 requires it).
+        fillRandomBytes(
+          payloadToEncrypt,
+          1 + data.length,
+          adjustedPaddingLength,
+        );
+
+        // Encrypt the payload
+        final encryptedPayload = encryptCipher.processAll(payloadToEncrypt);
+
+        // Calculate MAC on the packet length and encrypted payload
+        final seqBytes = _localPacketSN.value.toUint32();
+        final Uint8List macBytes;
+        if (mac is NativeHmacSha256) {
+          macBytes = mac.computeWithTwoPrefixes(
+            seqBytes,
+            packetLengthBytes,
+            encryptedPayload,
+          );
+        } else if (mac is NativeHmacSha512) {
+          macBytes = mac.computeWithTwoPrefixes(
+            seqBytes,
+            packetLengthBytes,
+            encryptedPayload,
+          );
+        } else {
+          mac.updateAll(seqBytes);
+          mac.updateAll(packetLengthBytes);
+          mac.updateAll(encryptedPayload);
+          macBytes = mac.finish();
+        }
+
+        // Build the final packet: length + encrypted payload + MAC
+        final buffer = BytesBuilder(copy: false);
+        buffer.add(packetLengthBytes);
+        buffer.add(encryptedPayload);
+        buffer.add(macBytes);
+
+        _writeSocket(buffer.takeBytes());
       }
-
-      // Build the final packet: length + encrypted payload + MAC
-      final buffer = BytesBuilder(copy: false);
-      buffer.add(packetLengthBytes);
-      buffer.add(encryptedPayload);
-      buffer.add(macBytes);
-
-      _writeSocket(buffer.takeBytes());
     } else {
       // For standard encryption or no encryption:
       // Use the original packet packing logic
@@ -607,6 +644,8 @@ class SSHTransport {
         // Calculate MAC on the unencrypted packet
         final seqBytes = _localPacketSN.value.toUint32();
         if (mac is NativeHmacSha256) {
+          buffer.add(mac.computeWithPrefix(seqBytes, packet));
+        } else if (mac is NativeHmacSha512) {
           buffer.add(mac.computeWithPrefix(seqBytes, packet));
         } else {
           mac.updateAll(seqBytes);
@@ -630,6 +669,19 @@ class SSHTransport {
       data.length,
       OpenSSHChaCha20Poly1305.blockSize,
     );
+    final nativeChaCha = _localNativeChaCha;
+    if (nativeChaCha != null && identical(cipher, _localNativeChaChaOwner)) {
+      _writeSocket(
+        nativeChaCha.encryptSshPacket(
+          payload: data,
+          paddingLength: paddingLength,
+          sequenceNumber: _localPacketSN.value,
+          fillPadding: fillRandomBytes,
+        ),
+      );
+      return;
+    }
+
     final packetLength = 1 + data.length + paddingLength;
     final plaintextLength = 4 + packetLength;
     final out = Uint8List(plaintextLength + OpenSSHChaCha20Poly1305.tagSize);
@@ -647,15 +699,35 @@ class SSHTransport {
 
   /// Sends a packet encrypted using AEAD (e.g. AES-GCM).
   ///
-  /// Constructs the packet length and padding directly into the final output
-  /// buffer, generates random padding bytes, encrypts in place with the
-  /// pre-keyed [FastAesGcmCipher], and writes the packet to the socket.
+  /// When native FFI is available, builds the packet directly inside the native
+  /// I/O slab to eliminate an extra plaintext copy; otherwise encrypts in place
+  /// with the pre-keyed [FastAesGcmCipher].
   void _sendAeadPacket(Uint8List data, SSHCipherType cipherType) {
     final paddingLength =
         _alignedPaddingLength(data.length, cipherType.blockSize);
-    final packetLength = 1 + data.length + paddingLength;
     final tagLength = cipherType.aeadTagSize;
 
+    _writeNonceForSequence(
+      _localIV!,
+      _localAeadPacketCount++,
+      _localAeadNonce,
+      _localAeadNonceView,
+    );
+
+    final nativeAead = _getLocalNativeAead(_localCipherKey!);
+    if (nativeAead != null && tagLength == 16) {
+      _writeSocket(
+        nativeAead.encryptSshPacket(
+          nonce: _localAeadNonce,
+          payload: data,
+          paddingLength: paddingLength,
+          fillPadding: fillRandomBytes,
+        ),
+      );
+      return;
+    }
+
+    final packetLength = 1 + data.length + paddingLength;
     final out = Uint8List(4 + packetLength + tagLength);
     out[0] = (packetLength >>> 24) & 0xff;
     out[1] = (packetLength >>> 16) & 0xff;
@@ -667,12 +739,6 @@ class SSHTransport {
     fillRandomBytes(out, 5 + data.length, paddingLength);
 
     final cipher = _getLocalAeadCipher(_localCipherKey!);
-    _writeNonceForSequence(
-      _localIV!,
-      _localAeadPacketCount++,
-      _localAeadNonce,
-      _localAeadNonceView,
-    );
     cipher.encryptInto(
       nonce: _localAeadNonce,
       aad: out,
@@ -692,6 +758,38 @@ class SSHTransport {
   int _alignedPaddingLength(int payloadLength, int align) {
     final paddingLength = align - ((payloadLength + 1) % align);
     return paddingLength < 4 ? paddingLength + align : paddingLength;
+  }
+
+  NativeAesGcmHandle? _getLocalNativeAead(Uint8List key) {
+    final existing = _localNativeAead;
+    if (existing != null && identical(_localNativeAeadKey, key)) {
+      return existing;
+    }
+    existing?.dispose();
+    _localNativeAead = null;
+    _localNativeAeadKey = null;
+    final native = NativeSshCrypto.createAesGcm(key);
+    if (native != null) {
+      _localNativeAead = native;
+      _localNativeAeadKey = key;
+    }
+    return native;
+  }
+
+  NativeAesGcmHandle? _getRemoteNativeAead(Uint8List key) {
+    final existing = _remoteNativeAead;
+    if (existing != null && identical(_remoteNativeAeadKey, key)) {
+      return existing;
+    }
+    existing?.dispose();
+    _remoteNativeAead = null;
+    _remoteNativeAeadKey = null;
+    final native = NativeSshCrypto.createAesGcm(key);
+    if (native != null) {
+      _remoteNativeAead = native;
+      _remoteNativeAeadKey = key;
+    }
+    return native;
   }
 
   FastAesGcmCipher _getLocalAeadCipher(Uint8List key) {
@@ -715,13 +813,16 @@ class SSHTransport {
   }
 
   void _disposeLocalCiphers() {
+    _localNativeAead?.dispose();
     _localAeadCipher?.dispose();
+    _localNativeChaCha?.dispose();
     _localChaChaCipher?.dispose();
     NativeSshCrypto.disposeIfNative(_encryptCipher);
     NativeSshCrypto.disposeIfNative(_localMac);
   }
 
   void _disposeRemoteCiphers() {
+    _remoteNativeAead?.dispose();
     _remoteAeadCipher?.dispose();
     _remoteChaChaCipher?.dispose();
     NativeSshCrypto.disposeIfNative(_decryptCipher);
@@ -769,8 +870,16 @@ class SSHTransport {
     _rekeyPendingBytes = 0;
     _disposeLocalCiphers();
     _disposeRemoteCiphers();
+    _localNativeAead = null;
+    _localNativeAeadKey = null;
+    _remoteNativeAead = null;
+    _remoteNativeAeadKey = null;
+    _localNativeChaCha = null;
+    _localNativeChaChaOwner = null;
     _localAeadCipher = null;
+    _localAeadCipherKey = null;
     _remoteAeadCipher = null;
+    _remoteAeadCipherKey = null;
     _localChaChaCipher = null;
     _remoteChaChaCipher = null;
     _encryptCipher = null;
@@ -803,8 +912,16 @@ class SSHTransport {
     _rekeyPendingBytes = 0;
     _disposeLocalCiphers();
     _disposeRemoteCiphers();
+    _localNativeAead = null;
+    _localNativeAeadKey = null;
+    _remoteNativeAead = null;
+    _remoteNativeAeadKey = null;
+    _localNativeChaCha = null;
+    _localNativeChaChaOwner = null;
     _localAeadCipher = null;
+    _localAeadCipherKey = null;
     _remoteAeadCipher = null;
+    _remoteAeadCipherKey = null;
     _localChaChaCipher = null;
     _remoteChaChaCipher = null;
     _encryptCipher = null;
@@ -1182,26 +1299,48 @@ class SSHTransport {
       }
 
       // Views are safe here: packet length and encrypted payload are contiguous
-      // in _buffer and read synchronously by _verifyPacketMac and processAll.
+      // in _buffer and read synchronously by decryptEtm / _verifyPacketMac.
       final packetForMac = _buffer.view(0, 4 + packetLength);
       final encryptedPayload = Uint8List.sublistView(packetForMac, 4);
       final mac = _buffer.view(4 + packetLength, macLength);
 
-      // Verify the MAC on the packet length and encrypted payload
-      _verifyPacketMac(packetForMac, mac, isEncrypted: true);
+      final decryptCipher = _decryptCipher!;
+      final remoteMac = _remoteMac!;
+      final Uint8List decryptedPayload;
 
-      // Consume the packet and MAC from the buffer.
-      _buffer.skip(4 + packetLength + macLength);
+      if (encryptedPayload.length % blockSize == 0 &&
+          decryptCipher is NativeAesCtrCipher &&
+          decryptCipher.canFuseEtmWith(remoteMac)) {
+        // Single-call native Fused ETM: verifies MAC in constant time BEFORE
+        // decrypting or advancing the CTR keystream.
+        try {
+          decryptedPayload = decryptCipher.decryptEtm(
+            mac: remoteMac,
+            sequenceNumber: _remotePacketSN.value,
+            packetWithLength: packetForMac,
+            actualMac: mac,
+          );
+        } on InvalidCipherTextException {
+          throw SSHPacketError('MAC mismatch');
+        }
+        _buffer.skip(4 + packetLength + macLength);
+      } else {
+        // Verify the MAC on the packet length and encrypted payload
+        _verifyPacketMac(packetForMac, mac, isEncrypted: true);
 
-      // Ensure the encrypted payload length is a multiple of the block size
-      if (encryptedPayload.length % blockSize != 0) {
-        throw SSHPacketError(
-          'Encrypted payload length ${encryptedPayload.length} is not a multiple of block size $blockSize',
-        );
+        // Consume the packet and MAC from the buffer.
+        _buffer.skip(4 + packetLength + macLength);
+
+        // Ensure the encrypted payload length is a multiple of the block size
+        if (encryptedPayload.length % blockSize != 0) {
+          throw SSHPacketError(
+            'Encrypted payload length ${encryptedPayload.length} is not a multiple of block size $blockSize',
+          );
+        }
+
+        // Decrypt the payload
+        decryptedPayload = decryptCipher.processAll(encryptedPayload);
       }
-
-      // Decrypt the payload
-      final decryptedPayload = _decryptCipher!.processAll(encryptedPayload);
 
       // Process the decrypted payload
       final paddingLength = decryptedPayload[0];
@@ -1304,7 +1443,6 @@ class SSHTransport {
     final aad = _buffer.consumeView(4);
     final encryptedInput = _buffer.consumeView(packetLength + tagLength);
 
-    final cipher = _getRemoteAeadCipher(_remoteCipherKey!);
     _writeNonceForSequence(
       _remoteIV!,
       _remoteAeadPacketCount++,
@@ -1312,13 +1450,23 @@ class SSHTransport {
       _remoteAeadNonceView,
     );
 
+    final nativeAead = _getRemoteNativeAead(_remoteCipherKey!);
     late Uint8List plaintext;
     try {
-      plaintext = cipher.decrypt(
-        nonce: _remoteAeadNonce,
-        aad: aad,
-        ciphertextAndTag: encryptedInput,
-      );
+      if (nativeAead != null && tagLength == 16) {
+        plaintext = nativeAead.decryptSshPacket(
+          nonce: _remoteAeadNonce,
+          aad: aad,
+          encryptedInput: encryptedInput,
+        );
+      } else {
+        final cipher = _getRemoteAeadCipher(_remoteCipherKey!);
+        plaintext = cipher.decrypt(
+          nonce: _remoteAeadNonce,
+          aad: aad,
+          ciphertextAndTag: encryptedInput,
+        );
+      }
     } on InvalidCipherTextException {
       throw SSHPacketError('AEAD authentication failed');
     }
@@ -1388,7 +1536,7 @@ class SSHTransport {
       throw ArgumentError.value(actualMac, 'mac', 'Invalid MAC size');
     }
 
-    final macType = isClient ? _serverMacType! : _clientMacType!;
+    final macType = _remoteMacType!;
     final isEtm = macType.isEtm;
     if (isEtm != isEncrypted) {
       throw SSHPacketError(
@@ -1400,6 +1548,8 @@ class SSHTransport {
     final seqBytes = _remotePacketSN.value.toUint32();
     final Uint8List expectedMac;
     if (remoteMac is NativeHmacSha256) {
+      expectedMac = remoteMac.computeWithPrefix(seqBytes, payload);
+    } else if (remoteMac is NativeHmacSha512) {
       expectedMac = remoteMac.computeWithPrefix(seqBytes, payload);
     } else {
       remoteMac.updateAll(seqBytes);
@@ -1435,11 +1585,16 @@ class SSHTransport {
         OpenSSHChaCha20Poly1305.keySize,
       );
       final chachaCipher = OpenSSHChaCha20Poly1305(key);
+      final nativeChaCha = NativeSshCrypto.createChaCha20Poly1305(key);
 
       _disposeLocalCiphers();
       _localCipherType = cipherType;
       _localMacType = null;
       _localChaChaCipher = chachaCipher;
+      _localNativeChaCha = nativeChaCha;
+      _localNativeChaChaOwner = nativeChaCha != null ? chachaCipher : null;
+      _localNativeAead = null;
+      _localNativeAeadKey = null;
       _localAeadCipher = null;
       _localAeadCipherKey = null;
       _localCipherKey = null;
@@ -1460,13 +1615,19 @@ class SSHTransport {
     );
 
     if (cipherType.isAead) {
-      final aeadCipher = FastAesGcmCipher(cipherKey);
+      final nativeAead = NativeSshCrypto.createAesGcm(cipherKey);
+      final aeadCipher =
+          nativeAead == null ? FastAesGcmCipher(cipherKey) : null;
       _disposeLocalCiphers();
       _localCipherType = cipherType;
       _localMacType = null;
       _localChaChaCipher = null;
+      _localNativeChaCha = null;
+      _localNativeChaChaOwner = null;
+      _localNativeAead = nativeAead;
+      _localNativeAeadKey = nativeAead != null ? cipherKey : null;
       _localAeadCipher = aeadCipher;
-      _localAeadCipherKey = cipherKey;
+      _localAeadCipherKey = aeadCipher != null ? cipherKey : null;
       _localCipherKey = cipherKey;
       _localIV = iv;
       _encryptCipher = null;
@@ -1498,6 +1659,10 @@ class SSHTransport {
     _localCipherType = cipherType;
     _localMacType = macType;
     _localChaChaCipher = null;
+    _localNativeChaCha = null;
+    _localNativeChaChaOwner = null;
+    _localNativeAead = null;
+    _localNativeAeadKey = null;
     _localAeadCipher = null;
     _localAeadCipherKey = null;
     _localCipherKey = cipherKey;
@@ -1526,6 +1691,8 @@ class SSHTransport {
       _remoteCipherType = cipherType;
       _remoteMacType = null;
       _remoteChaChaCipher = chachaCipher;
+      _remoteNativeAead = null;
+      _remoteNativeAeadKey = null;
       _remoteAeadCipher = null;
       _remoteAeadCipherKey = null;
       _remoteCipherKey = null;
@@ -1546,13 +1713,17 @@ class SSHTransport {
     );
 
     if (cipherType.isAead) {
-      final aeadCipher = FastAesGcmCipher(cipherKey);
+      final nativeAead = NativeSshCrypto.createAesGcm(cipherKey);
+      final aeadCipher =
+          nativeAead == null ? FastAesGcmCipher(cipherKey) : null;
       _disposeRemoteCiphers();
       _remoteCipherType = cipherType;
       _remoteMacType = null;
       _remoteChaChaCipher = null;
+      _remoteNativeAead = nativeAead;
+      _remoteNativeAeadKey = nativeAead != null ? cipherKey : null;
       _remoteAeadCipher = aeadCipher;
-      _remoteAeadCipherKey = cipherKey;
+      _remoteAeadCipherKey = aeadCipher != null ? cipherKey : null;
       _remoteCipherKey = cipherKey;
       _remoteIV = iv;
       _decryptCipher = null;
@@ -1584,6 +1755,8 @@ class SSHTransport {
     _remoteCipherType = cipherType;
     _remoteMacType = macType;
     _remoteChaChaCipher = null;
+    _remoteNativeAead = null;
+    _remoteNativeAeadKey = null;
     _remoteAeadCipher = null;
     _remoteAeadCipherKey = null;
     _remoteCipherKey = cipherKey;
@@ -1612,6 +1785,10 @@ class SSHTransport {
     if (macType == SSHMacType.hmacSha256 ||
         macType == SSHMacType.hmacSha256Etm) {
       final native = NativeSshCrypto.createHmacSha256(key);
+      if (native != null) return native;
+    } else if (macType == SSHMacType.hmacSha512 ||
+        macType == SSHMacType.hmacSha512Etm) {
+      final native = NativeSshCrypto.createHmacSha512(key);
       if (native != null) return native;
     }
     return macType.createMac(key);

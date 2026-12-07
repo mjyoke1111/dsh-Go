@@ -108,6 +108,55 @@ class PruneFlutterAssetsTest(unittest.TestCase):
             )
             self.assertEqual(decoded["assets/brand/dsh_feather.svg"][0]["dpr"], 2.0)
 
+            # Idempotent re-run must remove 0 files and preserve manifests byte-for-byte.
+            font_before = (root / "FontManifest.json").read_bytes()
+            asset_before = (root / "AssetManifest.bin").read_bytes()
+            removed_again = pfa.prune_assets_dir(root)
+            self.assertEqual(removed_again, 0)
+            self.assertEqual((root / "FontManifest.json").read_bytes(), font_before)
+            self.assertEqual((root / "AssetManifest.bin").read_bytes(), asset_before)
+
+    def test_standard_codec_all_tags_sizes_and_float_alignment(self) -> None:
+        # Exercise every supported StandardMessageCodec tag:
+        # 0 (None), 1 (True), 2 (False), 3 (int32), 4 (int64), 6 (float64),
+        # 7 (UTF-8 str across <254, 254..65535, >65535 lengths), 8 (bytes), 12 (list), 13 (dict).
+        str_u16 = "a" * 300
+        str_u32 = "b" * 70_000
+        payload = {
+            "null": None,
+            "bool_t": True,
+            "bool_f": False,
+            "i32_min": -2147483648,
+            "i32_max": 2147483647,
+            "i64_pos": 2147483648,
+            "i64_neg": -2147483649,
+            "f64": 3.141592653589793,
+            "utf8": "中文🚀feather",
+            "str_u16": str_u16,
+            "str_u32": str_u32,
+            "bytes": b"\x00\x01\xfe\xff",
+            "nested_list": [None, True, False, 0, 1 << 40, -0.5, b"ok"],
+        }
+        encoded = pfa.encode_standard_message(payload)
+        self.assertEqual(pfa.decode_standard_message(encoded), payload)
+
+        # Verify 8-byte float64 alignment at every starting byte offset mod 8.
+        for pad_len in range(8):
+            aligned_case = [b"x" * pad_len, 1.5, "s" * pad_len, -42.25]
+            raw = pfa.encode_standard_message(aligned_case)
+            self.assertEqual(pfa.decode_standard_message(raw), aligned_case)
+
+    def test_standard_codec_rejects_trailing_bytes_unknown_tag_and_bad_type(self) -> None:
+        valid = pfa.encode_standard_message({"ok": True})
+        with self.assertRaisesRegex(ValueError, "Trailing bytes"):
+            pfa.decode_standard_message(valid + b"\x00")
+
+        with self.assertRaisesRegex(ValueError, "Unsupported StandardMessageCodec tag"):
+            pfa.decode_standard_message(bytes([99]))
+
+        with self.assertRaises(TypeError):
+            pfa.encode_standard_message({1, 2, 3})
+
 
 if __name__ == "__main__":
     unittest.main()

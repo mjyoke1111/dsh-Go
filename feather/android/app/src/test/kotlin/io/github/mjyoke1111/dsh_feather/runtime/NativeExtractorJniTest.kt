@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.lang.reflect.InvocationTargetException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.attribute.PosixFilePermission
@@ -604,6 +605,186 @@ class NativeExtractorJniTest {
         assertEquals(0, NativeExtractor.activeCallbackCount())
     }
 
+    @Test
+    fun jniErrorContractsValidateStatsOutLengthMissingArchiveDestIsFileAndWorkerClamping() {
+        requireNativeExtractor()
+
+        val validTar = buildTar(
+            listOf(
+                TarEntry.dir("pkg", mode = 0x1ED),
+                TarEntry.file("pkg/hello.txt", "clamp-ok".toByteArray(Charsets.UTF_8), mode = 0x1A4),
+            ),
+        )
+        val archive = writeZstFile("contracts.tar.zst", validTar)
+        val expectedSha = sha256(archive.readBytes())
+
+        // 1. Direct JNI call with statsOut.size < 4 must throw IOException from feather_extract_jni.c.
+        val nativeMethod = NativeExtractor::class.java.getDeclaredMethod(
+            "nativeExtractZstdTar",
+            String::class.java,
+            String::class.java,
+            String::class.java,
+            Int::class.javaPrimitiveType,
+            Long::class.javaPrimitiveType,
+            LongArray::class.java,
+        ).apply { isAccessible = true }
+        val shortDest = File(tempDir, "dest-short-stats").apply { mkdirs() }
+        val invEx = assertThrows(InvocationTargetException::class.java) {
+            nativeMethod.invoke(
+                NativeExtractor,
+                archive.absolutePath,
+                shortDest.absolutePath,
+                null,
+                2,
+                0L,
+                LongArray(3),
+            )
+        }
+        assertTrue("Expected IOException cause, got ${invEx.cause}", invEx.cause is IOException)
+        assertTrue(
+            "Expected statsOut contract message, got ${invEx.cause?.message}",
+            invEx.cause?.message.orEmpty().contains("statsOut", ignoreCase = true),
+        )
+
+        // 2. Missing archive must throw IOException cleanly without leaking callbacks.
+        val missingArc = File(tempDir, "nonexistent.tar.zst")
+        val missingErr = assertThrows(IOException::class.java) {
+            NativeExtractor.extractZstdTarVerified(missingArc, File(tempDir, "dest-missing"))
+        }
+        assertTrue(missingErr.message.orEmpty().contains("does not exist", ignoreCase = true))
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+
+        // 3. destDir pointing to an existing regular file must fail with IOException across JNI.
+        val fileAsDest = File(tempDir, "dest-is-regular-file").apply { writeText("not-a-directory") }
+        val destErr = assertThrows(IOException::class.java) {
+            NativeExtractor.extractZstdTarVerified(archive, fileAsDest)
+        }
+        assertTrue(destErr.message.orEmpty().isNotBlank())
+        assertEquals("not-a-directory", fileAsDest.readText())
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+
+        // 4. Worker count clamping: negative, zero, and excessive worker counts all succeed cleanly.
+        for ((idx, workers) in listOf(-8, 0, 1, 999).withIndex()) {
+            val dest = File(tempDir, "dest-clamp-$idx")
+            val stats = NativeExtractor.extractZstdTarVerified(
+                archiveFile = archive,
+                destDir = dest,
+                expectedSha256Hex = expectedSha,
+                workerThreads = workers,
+            )
+            assertEquals(expectedSha, stats.sha256Hex)
+            assertEquals("clamp-ok", File(dest, "pkg/hello.txt").readText())
+        }
+        val legacyDest = File(tempDir, "dest-clamp-legacy")
+        NativeExtractor.extractZstdTar(archiveFile = archive, destDir = legacyDest, workers = -4)
+        assertEquals("clamp-ok", File(legacyDest, "pkg/hello.txt").readText())
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+    }
+
+    @Test
+    fun cancellationCallbackThrowingExceptionPreAndMidStreamPropagatesCleanlyWithoutLeaking() {
+        requireNativeExtractor()
+
+        val payload = ByteArray(10 * 1024) { ((it * 19 + 7) and 0xFF).toByte() }
+        val entries = (0 until 200).map { idx ->
+            TarEntry.file("cancel_throw/f_$idx.bin", payload, mode = 0x1A4)
+        }
+        val archive = writeZstFile("cancel-throw.tar.zst", buildTar(entries))
+
+        // 1. Exception thrown in isCancelled() before JNI entry.
+        val preThrown = assertThrows(IllegalStateException::class.java) {
+            NativeExtractor.extractZstdTarVerified(
+                archiveFile = archive,
+                destDir = File(tempDir, "dest-pre-throw"),
+                isCancelled = { throw IllegalStateException("pre-jni cancel boom") },
+            )
+        }
+        assertEquals("pre-jni cancel boom", preThrown.message)
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+
+        // 2. Exception thrown in isCancelled() mid-stream inside real JNI dispatchProgress trampoline.
+        val cancelChecks = AtomicInteger(0)
+        val midThrown = assertThrows(IllegalStateException::class.java) {
+            NativeExtractor.extractZstdTarVerified(
+                archiveFile = archive,
+                destDir = File(tempDir, "dest-mid-throw"),
+                workerThreads = 4,
+                isCancelled = {
+                    if (cancelChecks.incrementAndGet() >= 2) {
+                        throw IllegalStateException("mid-jni cancel boom")
+                    }
+                    false
+                },
+            )
+        }
+        assertEquals("mid-jni cancel boom", midThrown.message)
+        assertTrue("Expected JNI callback invocation (checks=${cancelChecks.get()})", cancelChecks.get() >= 2)
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+
+        // 3. Subsequent extraction succeeds, confirming clean JNI exception clearing.
+        val healthyArchive = writeZstFile(
+            "healthy-after-cancel-throw.tar.zst",
+            buildTar(listOf(TarEntry.file("ok.txt", "recovered".toByteArray(), mode = 0x1A4))),
+        )
+        val healthyDest = File(tempDir, "dest-recovered")
+        NativeExtractor.extractZstdTarVerified(healthyArchive, healthyDest)
+        assertEquals("recovered", File(healthyDest, "ok.txt").readText())
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+    }
+
+    @Test
+    fun gnuLongNameLongLinkAndHardlinkEscapeAcrossRealJni() {
+        requireNativeExtractor()
+
+        val outsideDir = File(tempDir, "outside-hl").apply { mkdirs() }
+        val outsideSecret = File(outsideDir, "secret.txt").apply { writeText("TOP_SECRET_OUTSIDE") }
+        val destDir = File(tempDir, "dest-gnu-hl").apply { mkdirs() }
+
+        val longDir = "deep/" + (0 until 6).joinToString("/") { "segment_${it}_0123456789abcdef" }
+        val longFilePath = "$longDir/very_long_filename_exceeding_100_bytes_limit.txt"
+        val longLinkTarget = "../" + (0 until 5).joinToString("/") { "target_dir_${it}_abcdef0123456789" } + "/entry.js"
+        assertTrue(longFilePath.length > 130)
+        assertTrue(longLinkTarget.length > 120)
+
+        val tarBytes = buildTar(
+            listOf(
+                TarEntry.gnuLongName(longFilePath),
+                TarEntry.file("truncated_name", "gnu-longname-payload".toByteArray(Charsets.UTF_8), mode = 0x1A4),
+                TarEntry.gnuLongLink(longLinkTarget),
+                TarEntry.symlink("links/long_sym", "truncated_target"),
+                // Hardlink escape attempts: traversal and symlink-mediated escape outside destDir.
+                TarEntry.symlink("esc_dir", outsideDir.absolutePath),
+                TarEntry.hardlink("stolen_via_traversal.txt", "../outside-hl/secret.txt", mode = 0x1A4),
+                TarEntry.hardlink("stolen_via_symlink.txt", "esc_dir/secret.txt", mode = 0x1A4),
+                TarEntry.file("safe/anchor.txt", "anchor-ok".toByteArray(Charsets.UTF_8), mode = 0x1A4),
+            ),
+        )
+        val archive = writeZstFile("gnu-long-and-hl.tar.zst", tarBytes)
+        val sha = sha256(archive.readBytes())
+
+        val stats = NativeExtractor.extractZstdTarVerified(
+            archiveFile = archive,
+            destDir = destDir,
+            expectedSha256Hex = sha,
+            workerThreads = 4,
+        )
+        assertEquals(sha, stats.sha256Hex)
+
+        val extractedLong = File(destDir, longFilePath)
+        assertTrue("Expected GNU LongName file to exist", extractedLong.isFile)
+        assertEquals("gnu-longname-payload", extractedLong.readText())
+
+        val extractedSym = File(destDir, "links/long_sym").toPath()
+        assertTrue("Expected GNU LongLink symlink to exist", Files.isSymbolicLink(extractedSym))
+        assertEquals(longLinkTarget, Files.readSymbolicLink(extractedSym).toString())
+
+        assertFalse("Traversal hardlink escape must be blocked", File(destDir, "stolen_via_traversal.txt").exists())
+        assertFalse("Symlink hardlink escape must be blocked", File(destDir, "stolen_via_symlink.txt").exists())
+        assertEquals("TOP_SECRET_OUTSIDE", outsideSecret.readText())
+        assertEquals("anchor-ok", File(destDir, "safe/anchor.txt").readText())
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+    }
+
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
@@ -651,6 +832,12 @@ class NativeExtractorJniTest {
 
             fun hardlink(name: String, target: String, mode: Int = 0) =
                 TarEntry(name = name, type = '1', linkTarget = target, mode = mode)
+
+            fun gnuLongName(longPath: String) =
+                TarEntry(name = "././@LongLink", type = 'L', data = longPath.toByteArray(Charsets.UTF_8) + byteArrayOf(0), mode = 0)
+
+            fun gnuLongLink(longTarget: String) =
+                TarEntry(name = "././@LongLink", type = 'K', data = longTarget.toByteArray(Charsets.UTF_8) + byteArrayOf(0), mode = 0)
 
             fun pax(records: Map<String, String>) =
                 TarEntry(name = "PaxHeader", type = 'x', data = encodePax(records), mode = 0x1A4)

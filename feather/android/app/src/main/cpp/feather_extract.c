@@ -32,6 +32,11 @@
 #endif
 #else
 #define FEATHER_ARM64_CRYPTO_CAPABLE 0
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #endif
 
 /* Minimal Zstandard streaming decoder ABI (implemented in zstddeclib.c) */
@@ -84,8 +89,9 @@ extern size_t ZSTD_DStreamOutSize(void);
 #define DIRFD_HASH_BUCKETS        128u
 #define DIR_FLAG_NEWLY_CREATED    1u
 
-#define NUM_BUF_BUCKETS           4u
+#define NUM_BUF_BUCKETS           5u
 static const size_t kBucketSizes[NUM_BUF_BUCKETS] = {
+    1024u,
     4096u,
     16384u,
     65536u,
@@ -279,6 +285,14 @@ static void sha256_compress(uint32_t state[8], const uint8_t block[64]) {
     state[5] += f;
     state[6] += g;
     state[7] += h;
+
+    volatile uint32_t *vp = (volatile uint32_t *)w;
+    for (size_t i = 0u; i < 64u; i++) {
+        vp[i] = 0u;
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : : "r"(vp) : "memory");
+#endif
 }
 
 #if FEATHER_ARM64_CRYPTO_CAPABLE
@@ -825,6 +839,19 @@ static void dirfd_cache_evict_tail(dirfd_cache_t *cache) {
     dirfd_entry_release(victim);
 }
 
+static void dirfd_cache_evict_half(dirfd_cache_t *cache) {
+    if (cache->count == 0u) {
+        return;
+    }
+    size_t evict_n = (cache->count + 1u) / 2u;
+    for (size_t i = 0u; i < evict_n; i++) {
+        dirfd_cache_evict_tail(cache);
+    }
+    if (cache->count > 0u && cache->max_entries > cache->count) {
+        cache->max_entries = cache->count;
+    }
+}
+
 static dirfd_entry_t *dirfd_cache_lookup(dirfd_cache_t *cache, const char *path, size_t len) {
     if (cache->count == 0u || path == NULL || len == 0u) {
         return NULL;
@@ -859,10 +886,7 @@ static dirfd_entry_t *dirfd_cache_get_or_open(dirfd_cache_t *cache, const char *
 
     int fd = open_retry(open_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
     if (fd < 0 && (errno == EMFILE || errno == ENFILE) && cache->count > 0u) {
-        size_t evict_n = (cache->count + 1u) / 2u;
-        for (size_t i = 0u; i < evict_n; i++) {
-            dirfd_cache_evict_tail(cache);
-        }
+        dirfd_cache_evict_half(cache);
         fd = open_retry(open_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
     }
     if (fd < 0) {
@@ -1620,6 +1644,33 @@ static int is_zero_block_512(const uint8_t *blk) {
 }
 
 static int is_zero_page_4k(const uint8_t *p) {
+#if defined(__aarch64__)
+    for (size_t i = 0; i < SPARSE_PAGE_SIZE; i += 64u) {
+        uint8x16_t v0 = vld1q_u8(p + i);
+        uint8x16_t v1 = vld1q_u8(p + i + 16u);
+        uint8x16_t v2 = vld1q_u8(p + i + 32u);
+        uint8x16_t v3 = vld1q_u8(p + i + 48u);
+        uint8x16_t acc = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+        if (vmaxvq_u32(vreinterpretq_u32_u8(acc)) != 0u) {
+            return 0;
+        }
+    }
+    return 1;
+#elif defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128();
+    for (size_t i = 0; i < SPARSE_PAGE_SIZE; i += 64u) {
+        __m128i v0, v1, v2, v3;
+        memcpy(&v0, p + i, 16u);
+        memcpy(&v1, p + i + 16u, 16u);
+        memcpy(&v2, p + i + 32u, 16u);
+        memcpy(&v3, p + i + 48u, 16u);
+        __m128i acc = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(acc, zero)) != 0xFFFF) {
+            return 0;
+        }
+    }
+    return 1;
+#else
     uint64_t acc = 0;
     for (size_t i = 0; i < SPARSE_PAGE_SIZE; i += 32u) {
         uint64_t w0, w1, w2, w3;
@@ -1633,6 +1684,7 @@ static int is_zero_page_4k(const uint8_t *p) {
         }
     }
     return 1;
+#endif
 }
 
 /*
@@ -2231,11 +2283,25 @@ static int resolve_entry_path(
         return 0;
     }
 
-    /* Cache ONLY symlink-free chains matching expected_parent */
+    /* Cache ONLY symlink-free chains matching expected_parent (prefix-closed so
+     * checking direct target membership suffices before symlink creation). */
     if (symlink_free && cur_len == exp_len && memcmp(cur, expected_parent, exp_len) == 0) {
-        if (strset_add(&ctx->verified_parents, expected_parent, exp_len) < 0) {
-            set_error(ctx->err_buf, ctx->err_buf_len, "Out of memory updating verified_parents");
-            return -1;
+        size_t p_end = exp_len;
+        while (p_end > ctx->root_len) {
+            int add_rc = strset_add(&ctx->verified_parents, expected_parent, p_end);
+            if (add_rc < 0) {
+                set_error(ctx->err_buf, ctx->err_buf_len, "Out of memory updating verified_parents");
+                return -1;
+            }
+            if (add_rc == 0) {
+                break;
+            }
+            while (p_end > ctx->root_len && expected_parent[p_end - 1u] != '/') {
+                p_end--;
+            }
+            if (p_end > ctx->root_len && expected_parent[p_end - 1u] == '/') {
+                p_end--;
+            }
         }
     }
 
@@ -2773,18 +2839,8 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
 
     if (type == '2') {
         /* Symlink */
-        rc = writer_pool_flush(&ctx->pool, ctx->err_buf, ctx->err_buf_len);
-        if (rc != FEATHER_EXTRACT_OK) {
-            free(link_copy);
-            return rc;
-        }
         if (link_copy != NULL) {
             rc = ensure_parent_dir(ctx, target, target_len);
-            if (rc != FEATHER_EXTRACT_OK) {
-                free(link_copy);
-                return rc;
-            }
-            rc = delete_if_exists_always(ctx, target, target_len);
             if (rc != FEATHER_EXTRACT_OK) {
                 free(link_copy);
                 return rc;
@@ -2792,9 +2848,53 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
             size_t parent_len = 0u;
             const char *leaf = NULL;
             size_t leaf_len = 0u;
-            dirfd_entry_t *parent_entry = split_parent_leaf(target, target_len, &parent_len, &leaf, &leaf_len)
+            int has_parent = split_parent_leaf(target, target_len, &parent_len, &leaf, &leaf_len);
+            dirfd_entry_t *parent_entry = has_parent
                 ? dirfd_cache_get_or_open(&ctx->dirfd_cache, target, parent_len)
                 : NULL;
+
+            /*
+             * Avoid stalling the async writer pool and walking hash tables when
+             * creating a fresh symlink that does not collide with any cached
+             * parent/directory/written entry or pre-existing path on disk.
+             */
+            int cache_hit =
+                strset_contains(&ctx->verified_parents, target, target_len) ||
+                strset_contains(&ctx->created_dirs, target, target_len) ||
+                strset_contains(&ctx->written_paths, target, target_len) ||
+                (dirfd_cache_lookup(&ctx->dirfd_cache, target, target_len) != NULL);
+            int exists_on_disk = 0;
+            if (!cache_hit) {
+                struct stat st;
+                int st_rc = (parent_entry != NULL)
+                    ? fstatat(parent_entry->fd, leaf, &st, AT_SYMLINK_NOFOLLOW)
+                    : lstat(target, &st);
+                if (st_rc == 0) {
+                    exists_on_disk = 1;
+                } else if (errno != ENOENT) {
+                    set_error(ctx->err_buf, ctx->err_buf_len, "lstat('%s') failed: %s", target, strerror(errno));
+                    free(link_copy);
+                    return FEATHER_EXTRACT_ERR_IO;
+                }
+            }
+
+            if (cache_hit || exists_on_disk) {
+                rc = writer_pool_flush(&ctx->pool, ctx->err_buf, ctx->err_buf_len);
+                if (rc != FEATHER_EXTRACT_OK) {
+                    free(link_copy);
+                    return rc;
+                }
+                rc = delete_if_exists_always(ctx, target, target_len);
+                if (rc != FEATHER_EXTRACT_OK) {
+                    free(link_copy);
+                    return rc;
+                }
+                evict_path_prefix(ctx, target, target_len);
+                parent_entry = has_parent
+                    ? dirfd_cache_get_or_open(&ctx->dirfd_cache, target, parent_len)
+                    : NULL;
+            }
+
             int sym_rc = (parent_entry != NULL)
                 ? symlinkat(link_copy, parent_entry->fd, leaf)
                 : symlink(link_copy, target);
@@ -2803,7 +2903,6 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
                 free(link_copy);
                 return FEATHER_EXTRACT_ERR_IO;
             }
-            evict_path_prefix(ctx, target, target_len);
             if (strset_add(&ctx->written_paths, target, target_len) < 0) {
                 free(link_copy);
                 set_error(ctx->err_buf, ctx->err_buf_len, "Out of memory recording symlink path");
@@ -2966,6 +3065,50 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
             ? dirfd_cache_get_or_open(&ctx->dirfd_cache, target, parent_len)
             : NULL;
 
+        if (size == 0) {
+            /*
+             * Inline 0-byte regular file creation directly on the reader thread:
+             * parent dir exists and any prior collision at `target` was already
+             * flushed/removed above, avoiding async job allocation + mutex traffic.
+             */
+            rc = writer_pool_check_error(&ctx->pool, ctx->err_buf, ctx->err_buf_len);
+            if (rc != FEATHER_EXTRACT_OK) {
+                return rc;
+            }
+            int fd = (parent_entry != NULL)
+                ? openat_retry(parent_entry->fd, leaf, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, eff_mode & 0777)
+                : open_retry(target, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, eff_mode & 0777);
+            if (fd < 0 && (errno == EMFILE || errno == ENFILE)) {
+                rc = writer_pool_flush(&ctx->pool, ctx->err_buf, ctx->err_buf_len);
+                if (rc != FEATHER_EXTRACT_OK) {
+                    return rc;
+                }
+                if (ctx->dirfd_cache.count > 0u) {
+                    dirfd_cache_evict_half(&ctx->dirfd_cache);
+                }
+                fd = open_retry(target, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, eff_mode & 0777);
+            }
+            if (fd < 0) {
+                set_error(ctx->err_buf, ctx->err_buf_len, "open('%s') failed: %s", target, strerror(errno));
+                return FEATHER_EXTRACT_ERR_IO;
+            }
+            if (fchmod_mode_safe(fd, eff_mode) != 0) {
+                int saved = errno;
+                if (saved != EPERM && saved != ENOTSUP && saved != EROFS && saved != EINVAL) {
+                    close(fd);
+                    set_error(ctx->err_buf, ctx->err_buf_len, "fchmod('%s') failed: %s", target, strerror(saved));
+                    return FEATHER_EXTRACT_ERR_IO;
+                }
+            }
+            if (close(fd) != 0 && errno != EINTR) {
+                set_error(ctx->err_buf, ctx->err_buf_len, "close('%s') failed: %s", target, strerror(errno));
+                return FEATHER_EXTRACT_ERR_IO;
+            }
+            ctx->stats.files_written++;
+            ctx->stats.entries_extracted++;
+            return FEATHER_EXTRACT_OK;
+        }
+
         if ((uint64_t)size <= SMALL_FILE_THRESHOLD) {
             uint8_t *buf = NULL;
             size_t cap = 0;
@@ -2987,19 +3130,6 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
                 dirfd_entry_retain(parent_entry);
             }
 
-            if (size == 0) {
-                rc = writer_pool_submit(
-                    &ctx->pool, parent_entry, owned_path, buf, 0, cap, cost, eff_mode,
-                    ctx->err_buf, ctx->err_buf_len
-                );
-                if (rc != FEATHER_EXTRACT_OK) {
-                    return rc;
-                }
-                ctx->stats.files_written++;
-                ctx->stats.entries_extracted++;
-                return FEATHER_EXTRACT_OK;
-            }
-
             ctx->cur_small_dirfd = parent_entry;
             ctx->cur_small_path = owned_path;
             ctx->cur_small_buf = buf;
@@ -3017,6 +3147,16 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
         int fd = (parent_entry != NULL)
             ? openat_retry(parent_entry->fd, leaf, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, eff_mode & 0777)
             : open_retry(target, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, eff_mode & 0777);
+        if (fd < 0 && (errno == EMFILE || errno == ENFILE)) {
+            rc = writer_pool_flush(&ctx->pool, ctx->err_buf, ctx->err_buf_len);
+            if (rc != FEATHER_EXTRACT_OK) {
+                return rc;
+            }
+            if (ctx->dirfd_cache.count > 0u) {
+                dirfd_cache_evict_half(&ctx->dirfd_cache);
+            }
+            fd = open_retry(target, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, eff_mode & 0777);
+        }
         if (fd < 0) {
             set_error(ctx->err_buf, ctx->err_buf_len, "open('%s') failed: %s", target, strerror(errno));
             return FEATHER_EXTRACT_ERR_IO;
@@ -3235,11 +3375,17 @@ static void apply_deferred_dir_modes(extract_ctx_t *ctx) {
         if (track_applied && strset_contains(&applied, item->path, item->len)) {
             continue;
         }
-        /* O_DIRECTORY | O_NOFOLLOW atomically rejects symlinks (ELOOP) and non-dirs (ENOTDIR). */
-        int dfd = open_retry(item->path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
-        if (dfd >= 0) {
-            (void)fchmod_mode_safe(dfd, item->mode);
-            close(dfd);
+        /* Fast-path: reuse still-open verified O_DIRECTORY|O_NOFOLLOW fd from dirfd_cache. */
+        dirfd_entry_t *cached = dirfd_cache_lookup(&ctx->dirfd_cache, item->path, item->len);
+        if (cached != NULL && cached->fd >= 0) {
+            (void)fchmod_mode_safe(cached->fd, item->mode);
+        } else {
+            /* O_DIRECTORY | O_NOFOLLOW atomically rejects symlinks (ELOOP) and non-dirs (ENOTDIR). */
+            int dfd = open_retry(item->path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+            if (dfd >= 0) {
+                (void)fchmod_mode_safe(dfd, item->mode);
+                close(dfd);
+            }
         }
         if (track_applied) {
             (void)strset_add(&applied, item->path, item->len);

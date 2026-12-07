@@ -3,7 +3,7 @@ import 'dart:math' as math;
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show ScrollCacheExtent;
+import 'package:flutter/rendering.dart' show ScrollCacheExtent, ScrollDirection;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/chat_state.dart';
@@ -26,6 +26,7 @@ class ChatMessageList extends ConsumerStatefulWidget {
     required this.onEditUserMessage,
     required this.onRegenerate,
     required this.onBranchFromItem,
+    this.maxContentWidth,
     this.searchMatchKeys = const <String>{},
     this.activeSearchMatchKey,
     this.activeSearchItemIndex = -1,
@@ -43,6 +44,7 @@ class ChatMessageList extends ConsumerStatefulWidget {
   final ValueChanged<UserChatItem> onEditUserMessage;
   final VoidCallback onRegenerate;
   final ValueChanged<ChatItem> onBranchFromItem;
+  final double? maxContentWidth;
   final Set<String> searchMatchKeys;
   final String? activeSearchMatchKey;
   final int activeSearchItemIndex;
@@ -78,6 +80,7 @@ class _VisibleIndexTracker {
 
 class _ChatMessageListState extends ConsumerState<ChatMessageList> {
   static const int _kMaxSearchScrollPasses = 8;
+  static const double _kReengageAutoFollowPixels = 24.0;
 
   final ScrollController _scrollController = ScrollController();
   final ValueNotifier<bool> _showScrollToBottom = ValueNotifier<bool>(false);
@@ -91,6 +94,9 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
   int _lastPendingCount = 0;
   bool _scrollScheduled = false;
   bool _scrollImmediate = false;
+  bool _scrollForce = false;
+  bool _autoFollowBottom = true;
+  bool _programmaticJump = false;
   int _searchNavToken = 0;
   double? _preHistoryPixels;
   double? _preHistoryMaxExtent;
@@ -175,6 +181,7 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
 
   void _scrollToBottom() {
     if (!_scrollController.hasClients) return;
+    _autoFollowBottom = true;
     unawaited(
       _scrollController.animateTo(
         _scrollController.position.maxScrollExtent,
@@ -184,24 +191,57 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
     );
   }
 
+  bool _handleScrollNotification(ScrollNotification notification) {
+    if (notification.depth != 0) return false;
+    if (notification is UserScrollNotification) {
+      if (notification.direction == ScrollDirection.forward) {
+        _autoFollowBottom = false;
+      }
+      // Do NOT re-enable on ScrollDirection.idle because a ballistic upward
+      // fling emits idle immediately when the user lifts their finger.
+    } else if (notification is ScrollUpdateNotification && !_programmaticJump) {
+      final delta = notification.scrollDelta ?? 0.0;
+      if (delta < 0) {
+        // Any non-programmatic upward scroll (touch drag, mouse wheel, trackpad,
+        // scrollbar, or keyboard) immediately disengages auto-follow.
+        _autoFollowBottom = false;
+      } else if (delta > 0) {
+        final distanceToBottom = notification.metrics.maxScrollExtent - notification.metrics.pixels;
+        if (distanceToBottom <= _kReengageAutoFollowPixels) {
+          _autoFollowBottom = true;
+        }
+      }
+    }
+    return false;
+  }
+
   void _scrollToBottomIfNear({required bool immediate, bool force = false}) {
     if (!force) {
-      if (!_scrollController.hasClients) return;
-      final pos = _scrollController.position;
-      if (pos.maxScrollExtent - pos.pixels >= 180) return;
+      if (!_autoFollowBottom || !_scrollController.hasClients) return;
+    } else {
+      _autoFollowBottom = true;
     }
     _scrollImmediate = _scrollImmediate || immediate;
+    _scrollForce = _scrollForce || force;
     if (_scrollScheduled) return;
     _scrollScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final useJump = _scrollImmediate;
+      final forced = _scrollForce;
       _scrollScheduled = false;
       _scrollImmediate = false;
+      _scrollForce = false;
       if (!mounted || !_scrollController.hasClients) return;
+      if (!forced && !_autoFollowBottom) return;
       final target = _scrollController.position.maxScrollExtent;
       if (useJump) {
         if (_scrollController.position.pixels != target) {
-          _scrollController.jumpTo(target);
+          _programmaticJump = true;
+          try {
+            _scrollController.jumpTo(target);
+          } finally {
+            _programmaticJump = false;
+          }
         }
         if (_showScrollToBottom.value) {
           _showScrollToBottom.value = false;
@@ -219,6 +259,7 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
   }
 
   void _scrollToMatch(String matchKey, int itemIndex, int totalItems) {
+    _autoFollowBottom = false;
     final token = ++_searchNavToken;
     _convergeScrollToMatch(
       token: token,
@@ -312,7 +353,12 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
       if (delta > 0.5) {
         final target = (oldPixels + delta).clamp(pos.minScrollExtent, pos.maxScrollExtent);
         if ((pos.pixels - target).abs() > 0.5) {
-          _scrollController.jumpTo(target);
+          _programmaticJump = true;
+          try {
+            _scrollController.jumpTo(target);
+          } finally {
+            _programmaticJump = false;
+          }
         }
       }
       _onScrollChanged();
@@ -360,8 +406,11 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
             firstSettledKey != prevFirstSettledKey &&
             settledCount > prevSettledCount;
 
-        if ((isEmpty || sessionChanged) && _showScrollToBottom.value) {
-          _showScrollToBottom.value = false;
+        if (isEmpty || sessionChanged) {
+          _autoFollowBottom = true;
+          if (_showScrollToBottom.value) {
+            _showScrollToBottom.value = false;
+          }
         }
         if (sessionChanged || isEmpty || (prevLoadingHistory && !loadingHistory && !prependedOlderHistory)) {
           _preHistoryPixels = null;
@@ -413,28 +462,33 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
         Scrollbar(
           controller: _scrollController,
           interactive: true,
-          child: CustomScrollView(
-            controller: _scrollController,
-            scrollCacheExtent: const ScrollCacheExtent.pixels(600),
-            slivers: [
-              const SliverToBoxAdapter(child: SizedBox(height: 12)),
-              const _HistoryHeaderSliver(),
-              _SettledItemsSliver(
-                searchMatchKeys: widget.searchMatchKeys,
-                activeSearchMatchKey: widget.activeSearchMatchKey,
-                searchAnchorKeys: _searchAnchorKeys,
-                visibleIndexTracker: _visibleIndexTracker,
-                onEditUserMessage: widget.onEditUserMessage,
-                onRegenerate: widget.onRegenerate,
-                onBranchFromItem: widget.onBranchFromItem,
-              ),
-              _LiveTailSliver(
-                searchMatchKeys: widget.searchMatchKeys,
-                activeSearchMatchKey: widget.activeSearchMatchKey,
-                searchAnchorKeys: _searchAnchorKeys,
-              ),
-              const SliverToBoxAdapter(child: SizedBox(height: 16)),
-            ],
+          child: NotificationListener<ScrollNotification>(
+            onNotification: _handleScrollNotification,
+            child: CustomScrollView(
+              controller: _scrollController,
+              scrollCacheExtent: const ScrollCacheExtent.pixels(600),
+              slivers: [
+                const SliverToBoxAdapter(child: SizedBox(height: 12)),
+                const _HistoryHeaderSliver(),
+                _SettledItemsSliver(
+                  maxContentWidth: widget.maxContentWidth,
+                  searchMatchKeys: widget.searchMatchKeys,
+                  activeSearchMatchKey: widget.activeSearchMatchKey,
+                  searchAnchorKeys: _searchAnchorKeys,
+                  visibleIndexTracker: _visibleIndexTracker,
+                  onEditUserMessage: widget.onEditUserMessage,
+                  onRegenerate: widget.onRegenerate,
+                  onBranchFromItem: widget.onBranchFromItem,
+                ),
+                _LiveTailSliver(
+                  maxContentWidth: widget.maxContentWidth,
+                  searchMatchKeys: widget.searchMatchKeys,
+                  activeSearchMatchKey: widget.activeSearchMatchKey,
+                  searchAnchorKeys: _searchAnchorKeys,
+                ),
+                const SliverToBoxAdapter(child: SizedBox(height: 16)),
+              ],
+            ),
           ),
         ),
         Positioned(
@@ -511,6 +565,7 @@ class _HistoryHeaderSliver extends ConsumerWidget {
 
 class _SettledItemsSliver extends ConsumerStatefulWidget {
   const _SettledItemsSliver({
+    this.maxContentWidth,
     required this.searchMatchKeys,
     required this.activeSearchMatchKey,
     required this.searchAnchorKeys,
@@ -520,6 +575,7 @@ class _SettledItemsSliver extends ConsumerStatefulWidget {
     required this.onBranchFromItem,
   });
 
+  final double? maxContentWidth;
   final Set<String> searchMatchKeys;
   final String? activeSearchMatchKey;
   final Map<String, GlobalKey> searchAnchorKeys;
@@ -573,6 +629,7 @@ class _SettledItemsSliverState extends ConsumerState<_SettledItemsSliver> {
           final itemView = ChatItemView(
             key: ValueKey<String>('item-view:$keyStr'),
             item: item,
+            maxContentWidth: widget.maxContentWidth,
             isLastAssistant: keyStr == lastAssistantKey,
             isSearchMatch: isMatch,
             isActiveSearchMatch: isActiveMatch,
@@ -611,11 +668,13 @@ class _SettledItemsSliverState extends ConsumerState<_SettledItemsSliver> {
 
 class _LiveTailSliver extends ConsumerWidget {
   const _LiveTailSliver({
+    this.maxContentWidth,
     required this.searchMatchKeys,
     required this.activeSearchMatchKey,
     required this.searchAnchorKeys,
   });
 
+  final double? maxContentWidth;
   final Set<String> searchMatchKeys;
   final String? activeSearchMatchKey;
   final Map<String, GlobalKey> searchAnchorKeys;
@@ -655,7 +714,10 @@ class _LiveTailSliver extends ConsumerWidget {
           for (final msg in pendingMessages)
             RepaintBoundary(
               key: ValueKey<String>('pending-${msg.requestId}'),
-              child: PendingUserMessageBubble(message: msg),
+              child: PendingUserMessageBubble(
+                message: msg,
+                maxContentWidth: maxContentWidth,
+              ),
             ),
         ],
       ),
@@ -670,6 +732,7 @@ class _LiveTailSliver extends ConsumerWidget {
     final view = ChatItemView(
       key: ValueKey<String>('item-view:$keyStr'),
       item: liveItem,
+      maxContentWidth: maxContentWidth,
       isLastAssistant: isLastAssistant,
       running: true,
       isSearchMatch: isMatch,

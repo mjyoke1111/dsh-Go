@@ -1,0 +1,401 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080" role="img" aria-label="DSH Feather v3.1 production launch poster">
+  <defs>
+    <linearGradient id="ps-bg" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="1920" y2="1080">
+      <stop offset="0%" stop-color="#0B0E14"/>
+      <stop offset="55%" stop-color="#121620"/>
+      <stop offset="100%" stop-color="#0E121B"/>
+    </linearGradient>
+    <radialGradient id="ps-cobalt-top" gradientUnits="userSpaceOnUse" cx="420" cy="140" r="760">
+      <stop offset="0%" stop-color="#4D6BFE" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#2B46D9" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#0B0E14" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ps-cobalt-bottom" gradientUnits="userSpaceOnUse" cx="1520" cy="880" r="620">
+      <stop offset="0%" stop-color="#6B85FF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0B0E14" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ps-icon-bg" gradientUnits="userSpaceOnUse" x1="72" y1="56" x2="152" y2="136">
+      <stop offset="0%" stop-color="#5A79FF"/>
+      <stop offset="50%" stop-color="#415FF2"/>
+      <stop offset="100%" stop-color="#243DC9"/>
+    </linearGradient>
+    <linearGradient id="ps-plume" gradientUnits="userSpaceOnUse" x1="84" y1="124" x2="140" y2="66">
+      <stop offset="0%" stop-color="#D2E2FF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <linearGradient id="ps-bar-arm" gradientUnits="userSpaceOnUse" x1="1260" y1="0" x2="1800" y2="0">
+      <stop offset="0%" stop-color="#415FF2"/>
+      <stop offset="100%" stop-color="#7B96FF"/>
+    </linearGradient>
+    <linearGradient id="ps-bar-x86" gradientUnits="userSpaceOnUse" x1="1260" y1="0" x2="1620" y2="0">
+      <stop offset="0%" stop-color="#3551D9"/>
+      <stop offset="100%" stop-color="#6B85FF"/>
+    </linearGradient>
+    <linearGradient id="ps-shield-grad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4ADE80" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#15803D" stop-opacity="0.06"/>
+    </linearGradient>
+    <filter id="ps-elevation" x="-10%" y="-10%" width="120%" height="126%">
+      <feDropShadow dx="0" dy="22" stdDeviation="24" flood-color="#04060B" flood-opacity="0.62"/>
+    </filter>
+    <clipPath id="ps-icon-clip">
+      <rect x="72" y="56" width="80" height="80" rx="20" ry="20"/>
+    </clipPath>
+    <clipPath id="ps-desktop-clip">
+      <rect x="72" y="218" width="980" height="670" rx="18" ry="18"/>
+    </clipPath>
+    <clipPath id="ps-mobile-clip">
+      <rect x="884" y="424" width="296" height="584" rx="34" ry="34"/>
+    </clipPath>
+  </defs>
+
+  <!-- Canvas & Editorial Structural Grid -->
+  <rect x="0" y="0" width="1920" height="1080" fill="url(#ps-bg)"/>
+  <rect x="0" y="0" width="1920" height="1080" fill="url(#ps-cobalt-top)"/>
+  <rect x="0" y="0" width="1920" height="1080" fill="url(#ps-cobalt-bottom)"/>
+  <line x1="72" y1="172" x2="1848" y2="172" stroke="#232836" stroke-width="1.5"/>
+  <line x1="1208" y1="172" x2="1208" y2="1016" stroke="#232836" stroke-width="1.5"/>
+
+  <!-- Top Swiss Editorial Masthead -->
+  <g clip-path="url(#ps-icon-clip)">
+    <rect x="72" y="56" width="80" height="80" fill="url(#ps-icon-bg)"/>
+    <g transform="translate(72, 56) scale(1.111111) translate(-18, -18)">
+      <path d="M76.4,25C79.8,31.4 79.4,40.4 76.2,48C72.6,48.8 67.2,50.8 64.4,53C68.6,53 73,53.9 75,55.2C73,67.2 64.8,77.8 52.4,79.6C43.4,80.9 34.4,79.6 27.6,80.4C26.2,80.5 25.6,79.4 26.4,78.1C28,75.6 29,73.2 28.8,70.6C27.4,62.4 29.8,52.8 36.4,44.8C40.2,44.6 45.4,43.8 48.4,43C44.6,41.2 41.4,39.8 40.2,38.8C48.8,29.8 62.2,24.4 76.4,25Z" fill="url(#ps-plume)"/>
+      <circle cx="77.2" cy="72" r="4.4" fill="#EEF4FF"/>
+    </g>
+  </g>
+  <rect x="72.75" y="56.75" width="78.5" height="78.5" rx="19.25" ry="19.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.32" stroke-width="1.5"/>
+
+  <text x="176" y="101" fill="#F8FAFC" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="48" font-weight="700" letter-spacing="-1.4">
+    DSH Feather
+  </text>
+  <text x="178" y="135" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="21" font-weight="400">
+    Ultra-lightweight multi-platform client inspired by DeepSeek Harness
+  </text>
+
+  <text x="1848" y="96" text-anchor="end" fill="#6B85FF" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="24" font-weight="600">
+    Release v3.1 · AGPL-3.0
+  </text>
+  <text x="1848" y="132" text-anchor="end" fill="#8B9BB2" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="19" font-weight="400">
+    Android · Linux · macOS · Windows · iOS
+  </text>
+
+  <!-- LEFT HERO STAGE: Desktop Split-Pane + Mobile Foreground Mockup -->
+  <!-- Desktop Adaptive Split-Pane Window -->
+  <g filter="url(#ps-elevation)">
+    <g clip-path="url(#ps-desktop-clip)">
+      <rect x="72" y="218" width="980" height="670" fill="#13151A"/>
+
+      <!-- Desktop Title Bar -->
+      <rect x="72" y="218" width="980" height="52" fill="#1A1D24"/>
+      <line x1="72" y1="270" x2="1052" y2="270" stroke="#2A2F3D" stroke-width="1.5"/>
+      <circle cx="102" cy="244" r="6" fill="#3A4152"/>
+      <circle cx="124" cy="244" r="6" fill="#3A4152"/>
+      <circle cx="146" cy="244" r="6" fill="#3A4152"/>
+      <text x="178" y="250" fill="#E2E8F0" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="16" font-weight="600">
+        DSH Feather
+      </text>
+      <!-- Quick Switcher Bar -->
+      <rect x="432" y="231" width="290" height="28" rx="8" fill="#13151A" stroke="#2A2F3D" stroke-width="1"/>
+      <text x="450" y="250" fill="#8B9BB2" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14">
+        Quick switcher
+      </text>
+      <text x="706" y="250" text-anchor="end" fill="#6B85FF" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="13">
+        Ctrl+K
+      </text>
+      <!-- Connection Status -->
+      <circle cx="912" cy="244" r="4.5" fill="#4ADE80"/>
+      <text x="926" y="250" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14">
+        SSH FFI Active
+      </text>
+
+      <!-- Left Collapsible Sidebar -->
+      <rect x="72" y="270" width="256" height="618" fill="#171A21"/>
+      <line x1="328" y1="270" x2="328" y2="888" stroke="#2A2F3D" stroke-width="1.5"/>
+
+      <text x="96" y="308" fill="#8B9BB2" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" font-weight="600">
+        Sessions
+      </text>
+      <!-- Active Session Item -->
+      <rect x="88" y="324" width="224" height="58" rx="10" fill="#1D243C" stroke="#415FF2" stroke-opacity="0.55" stroke-width="1.2"/>
+      <text x="104" y="349" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="15" font-weight="600">
+        SIMD crypto refactor
+      </text>
+      <text x="104" y="370" fill="#9BB0FF" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+        deepseek-reasoner · active
+      </text>
+
+      <!-- Other Sessions -->
+      <text x="104" y="416" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="15" font-weight="500">
+        Schema-2 delta verify
+      </text>
+      <text x="104" y="438" fill="#64748B" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+        local host · 4m ago
+      </text>
+      <line x1="96" y1="456" x2="304" y2="456" stroke="#232836" stroke-width="1"/>
+
+      <text x="104" y="486" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="15" font-weight="500">
+        Linux GTK3 bundle
+      </text>
+      <text x="104" y="508" fill="#64748B" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+        ssh://build-box · 1h ago
+      </text>
+      <line x1="96" y1="526" x2="304" y2="526" stroke="#232836" stroke-width="1"/>
+
+      <text x="104" y="556" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="15" font-weight="500">
+        Android 6-perm audit
+      </text>
+      <text x="104" y="578" fill="#64748B" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+        local host · yesterday
+      </text>
+
+      <!-- Bottom host footer in sidebar -->
+      <line x1="72" y1="818" x2="328" y2="818" stroke="#2A2F3D" stroke-width="1"/>
+      <text x="96" y="848" fill="#E2E8F0" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" font-weight="600">
+        Host: workstation-x64
+      </text>
+      <text x="96" y="870" fill="#4ADE80" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+        AES-NI 2,592.4 MB/s · TOFU
+      </text>
+
+      <!-- Main Chat & Unified Diff Viewport -->
+      <!-- User message bubble -->
+      <rect x="462" y="298" width="548" height="58" rx="12" fill="#222631"/>
+      <text x="484" y="333" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="16">
+        Verify native AES-GCM FFI throughput and patch diff.
+      </text>
+
+      <!-- Assistant prose -->
+      <text x="364" y="394" fill="#E2E8F0" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="16">
+        Hardware AES-NI and PCLMULQDQ are active via libfeather_crypto.so.
+      </text>
+      <text x="364" y="420" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="15">
+        End-to-end Dart FFI encrypt + decrypt completed in 3 ms (2,592.4 MB/s).
+      </text>
+
+      <!-- Unified Diff Tool Card -->
+      <rect x="364" y="446" width="646" height="284" rx="12" fill="#181B22" stroke="#2A2F3D" stroke-width="1.2"/>
+      <rect x="364" y="446" width="646" height="42" rx="12" fill="#1F232D"/>
+      <line x1="364" y1="488" x2="1010" y2="488" stroke="#2A2F3D" stroke-width="1"/>
+      <text x="386" y="473" fill="#F1F5F9" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600">
+        feather_crypto.c · Unified diff
+      </text>
+      <text x="988" y="473" text-anchor="end" fill="#4ADE80" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="14">
+        +14 / -3
+      </text>
+
+      <!-- Diff lines (kept comfortably left of the foreground mobile frame) -->
+      <text x="386" y="518" fill="#6B85FF" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="13.5">
+        @@ -412,6 +412,17 @@ feather_aes_gcm_encrypt_ctx
+      </text>
+      <rect x="366" y="532" width="642" height="28" fill="#133322" fill-opacity="0.55"/>
+      <text x="386" y="551" fill="#4ADE80" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="13.5">
+        + if (caps &amp; CAP_ARM_AES) return gcm_armv8(ctx);
+      </text>
+      <rect x="366" y="562" width="642" height="28" fill="#133322" fill-opacity="0.55"/>
+      <text x="386" y="581" fill="#4ADE80" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="13.5">
+        + if (caps &amp; CAP_X86_AES) return gcm_aesni(ctx);
+      </text>
+      <text x="386" y="611" fill="#94A3B8" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="13.5">
+          return feather_aes_gcm_sw(ctx, nonce, aad, pt);
+      </text>
+      <line x1="386" y1="634" x2="866" y2="634" stroke="#252A36" stroke-width="1"/>
+      <text x="386" y="666" fill="#CBD5E1" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="13.5">
+        $ dart test packages/dartssh2 -&gt; 780 / 780 PASS
+      </text>
+      <text x="386" y="694" fill="#4ADE80" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="13.5">
+        Native FFI: 3,107x vs PointyCastle baseline
+      </text>
+
+      <!-- Desktop Composer -->
+      <rect x="364" y="798" width="466" height="62" rx="14" fill="#1A1D24" stroke="#2E3546" stroke-width="1.5"/>
+      <text x="388" y="835" fill="#8B9BB2" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="15">
+        Ask DeepSeek Harness or run /perf ...
+      </text>
+    </g>
+    <rect x="72.75" y="218.75" width="978.5" height="668.5" rx="17.25" ry="17.25" fill="none" stroke="#31394E" stroke-width="1.5"/>
+  </g>
+
+  <!-- Minimalist Mobile Foreground Frame (shifted +30px right for clean clearance) -->
+  <g filter="url(#ps-elevation)">
+    <g clip-path="url(#ps-mobile-clip)">
+      <rect x="884" y="424" width="296" height="584" fill="#13151A"/>
+      <!-- Top speaker bar -->
+      <rect x="998" y="440" width="68" height="6" rx="3" fill="#2E3546"/>
+      <!-- Mobile App Bar -->
+      <text x="908" y="479" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18" font-weight="600">
+        DSH Feather
+      </text>
+      <circle cx="1150" cy="472" r="5.5" fill="#4ADE80"/>
+      <line x1="884" y1="498" x2="1180" y2="498" stroke="#2A2F3D" stroke-width="1"/>
+
+      <!-- Mobile Chat Messages -->
+      <rect x="944" y="520" width="212" height="54" rx="12" fill="#222631"/>
+      <text x="962" y="544" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14">
+        Start local engine
+      </text>
+      <text x="962" y="563" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+        and inspect runtime
+      </text>
+
+      <!-- Runtime status card -->
+      <rect x="906" y="594" width="252" height="148" rx="12" fill="#1A1D24" stroke="#2A2F3D" stroke-width="1"/>
+      <text x="924" y="622" fill="#6B85FF" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" font-weight="600">
+        Schema-2 r17 Ready
+      </text>
+      <text x="924" y="648" fill="#E2E8F0" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14">
+        Base: 89.6 MiB cached
+      </text>
+      <text x="924" y="672" fill="#E2E8F0" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14">
+        Engine: 73.3 MiB active
+      </text>
+      <text x="924" y="696" fill="#4ADE80" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14">
+        HW SHA-256 verified
+      </text>
+      <text x="924" y="720" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="13">
+        6 Android permissions only
+      </text>
+
+      <!-- Clean assistant response -->
+      <text x="908" y="776" fill="#E2E8F0" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14.5">
+        Local dsh web running on
+      </text>
+      <text x="908" y="798" fill="#9BB0FF" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="14">
+        127.0.0.1:4096
+      </text>
+      <text x="908" y="826" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14">
+        Keystore AES-256-GCM sealed.
+      </text>
+
+      <!-- Mobile Composer -->
+      <rect x="902" y="924" width="260" height="54" rx="27" fill="#1A1D24" stroke="#31394E" stroke-width="1.2"/>
+      <text x="924" y="956" fill="#8B9BB2" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14">
+        Message Harness...
+      </text>
+      <circle cx="1134" cy="951" r="17" fill="#415FF2"/>
+      <path d="M1128,951 L1140,951 M1134,945 L1140,951 L1134,957" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <rect x="885.25" y="425.25" width="293.5" height="581.5" rx="32.75" ry="32.75" fill="none" stroke="#3F4B66" stroke-width="2.5"/>
+  </g>
+
+  <!-- Subtle bottom caption under left stage -->
+  <text x="72" y="956" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="22" font-weight="600">
+    Adaptive desktop split-pane and single-hand mobile UI
+  </text>
+  <text x="72" y="988" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18">
+    2-tier native Markdown fast-path, virtualized diffs, Ctrl/Cmd+K switcher, WCAG AA
+  </text>
+
+  <!-- RIGHT EDITORIAL COLUMN: Performance Bars, 6-Perm Shield, Footprint -->
+  <!-- Block 1: Native C11/SIMD Crypto Performance -->
+  <text x="1256" y="232" fill="#F8FAFC" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="28" font-weight="700" letter-spacing="-0.5">
+    Native C11/SIMD SSH Crypto
+  </text>
+  <text x="1256" y="264" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18">
+    AES-128-GCM throughput (MB/s, higher is faster)
+  </text>
+
+  <!-- Bar 1: x86_64 C11 8-way AES-NI -->
+  <text x="1256" y="314" fill="#E2E8F0" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18" font-weight="600">
+    x86_64 C11 8-way AES-NI (4,707x)
+  </text>
+  <text x="1848" y="314" text-anchor="end" fill="#7B96FF" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="19" font-weight="700">
+    3,765.9 MB/s
+  </text>
+  <rect x="1256" y="328" width="592" height="14" rx="7" fill="#1C212E"/>
+  <rect x="1256" y="328" width="592" height="14" rx="7" fill="url(#ps-bar-arm)"/>
+
+  <!-- Bar 2: x86_64 Dart FFI -->
+  <text x="1256" y="382" fill="#E2E8F0" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18" font-weight="600">
+    x86_64 End-to-End Dart FFI (3,107x)
+  </text>
+  <text x="1848" y="382" text-anchor="end" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="19" font-weight="700">
+    2,592.4 MB/s
+  </text>
+  <rect x="1256" y="396" width="592" height="14" rx="7" fill="#1C212E"/>
+  <rect x="1256" y="396" width="408" height="14" rx="7" fill="url(#ps-bar-x86)"/>
+
+  <!-- Bar 3: Pure-Dart Fast -->
+  <text x="1256" y="450" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18" font-weight="500">
+    Pure-Dart FastAesGcm Fallback (41x)
+  </text>
+  <text x="1848" y="450" text-anchor="end" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18" font-weight="600">
+    33.2 MB/s
+  </text>
+  <rect x="1256" y="464" width="592" height="14" rx="7" fill="#1C212E"/>
+  <rect x="1256" y="464" width="18" height="14" rx="7" fill="#64748B"/>
+
+  <!-- Bar 4: PointyCastle Baseline -->
+  <text x="1256" y="518" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18" font-weight="400">
+    PointyCastle Baseline (1x)
+  </text>
+  <text x="1848" y="518" text-anchor="end" fill="#64748B" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18" font-weight="600">
+    0.8 MB/s
+  </text>
+  <rect x="1256" y="532" width="592" height="14" rx="7" fill="#1C212E"/>
+  <rect x="1256" y="532" width="8" height="14" rx="4" fill="#475569"/>
+
+  <line x1="1256" y1="582" x2="1848" y2="582" stroke="#232836" stroke-width="1.5"/>
+
+  <!-- Block 2: 6-Permission Shield Architecture -->
+  <g transform="translate(1256, 608)">
+    <path d="M22,2 L40,9 L40,24 C40,35.5 32.2,44.4 22,48 C11.8,44.4 4,35.5 4,24 L4,9 Z" fill="url(#ps-shield-grad)" stroke="#4ADE80" stroke-width="2.2" stroke-linejoin="round"/>
+    <path d="M14,25 L20,31 L31,18" fill="none" stroke="#4ADE80" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="1316" y="636" fill="#F8FAFC" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="27" font-weight="700" letter-spacing="-0.4">
+    6-Permission Shield
+  </text>
+  <text x="1316" y="666" fill="#94A3B8" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="17">
+    Zero camera, storage, overlay, or accessibility access
+  </text>
+
+  <!-- Clean 2-column permission list -->
+  <text x="1256" y="712" fill="#CBD5E1" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="15.5">
+    · INTERNET
+  </text>
+  <text x="1256" y="742" fill="#CBD5E1" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="15.5">
+    · ACCESS_NETWORK_STATE
+  </text>
+  <text x="1256" y="772" fill="#CBD5E1" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="15.5">
+    · FOREGROUND_SERVICE
+  </text>
+
+  <text x="1552" y="712" fill="#CBD5E1" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="15.5">
+    · FGS_SPECIAL_USE
+  </text>
+  <text x="1552" y="742" fill="#CBD5E1" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="15.5">
+    · POST_NOTIFICATIONS
+  </text>
+  <text x="1552" y="772" fill="#CBD5E1" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="15.5">
+    · WAKE_LOCK
+  </text>
+
+  <line x1="1256" y1="812" x2="1848" y2="812" stroke="#232836" stroke-width="1.5"/>
+
+  <!-- Block 3: Footprint & Layered Runtime Figures -->
+  <text x="1256" y="864" fill="#F8FAFC" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="27" font-weight="700" letter-spacing="-0.4">
+    Featherweight Distribution
+  </text>
+
+  <text x="1256" y="924" fill="#7B96FF" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="40" font-weight="700" letter-spacing="-1">
+    12.10 MB
+  </text>
+  <text x="1256" y="954" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="17" font-weight="500">
+    Signed Android APK
+  </text>
+  <text x="1256" y="980" fill="#8B9BB2" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="15">
+    -94.6% vs 222.71 MB upstream
+  </text>
+
+  <line x1="1548" y1="884" x2="1548" y2="994" stroke="#232836" stroke-width="1.5"/>
+
+  <text x="1580" y="924" fill="#4ADE80" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="40" font-weight="700" letter-spacing="-1">
+    -55.5%
+  </text>
+  <text x="1580" y="954" fill="#CBD5E1" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="17" font-weight="500">
+    Schema-2 delta updates
+  </text>
+  <text x="1580" y="980" fill="#8B9BB2" font-family="'Inter', 'SF Pro Display', 'Segoe UI', 'DejaVu Sans', sans-serif" font-size="15">
+    73.3 MiB engine + atomic rollback
+  </text>
+</svg>

@@ -256,8 +256,29 @@ String bumpedForkTitle(String title) {
 /// text, the turn has ended, nothing transcript-visible (another step, a tool
 /// call or result, a retry, an error ending) comes after it.
 ///
-/// [events] must be in seq order (`ChatTranscript.events`).
+/// [events] must be in seq order (`ChatTranscript.events` or `eventsFrom`).
 int? forkPointAfterReply(Iterable<SessionLogEvent> events, int replySeq) {
+  if (events is List<SessionLogEvent>) {
+    final start = _lowerBoundSeq(events, replySeq);
+    if (start >= events.length) return null;
+    final target = events[start];
+    if (target.seq != replySeq || target is! AssistantMessageEvent || target.message.text.trim().isEmpty) {
+      return null;
+    }
+    for (var i = start + 1; i < events.length; i++) {
+      final event = events[i];
+      switch (event) {
+        case TurnEndedEvent(:final reason):
+          return reason.isError ? null : event.seq;
+        case AssistantMessageEvent() || ToolCallEvent() || ToolResultEvent() || LlmRetryEvent():
+          return null;
+        default:
+          break;
+      }
+    }
+    return null;
+  }
+
   var found = false;
   for (final event in events) {
     if (!found) {
@@ -289,19 +310,45 @@ int? forkPointAfterReply(Iterable<SessionLogEvent> events, int replySeq) {
 /// older history and ask again) or there is nothing before the prompt.
 /// [events] must be in seq order.
 int? forkPointBeforePrompt(Iterable<SessionLogEvent> events, int promptSeq) {
-  final before = [
-    for (final event in events)
-      if (event.seq < promptSeq) event,
-  ];
-  var expected = promptSeq - 1;
-  for (var i = before.length - 1; i >= 0; i--) {
-    final event = before[i];
-    // A gap means the walk would skip events it has not seen.
-    if (event.seq != expected) return null;
-    expected--;
-    if (!_deliversPrompt(event)) return event.seq;
+  if (events is List<SessionLogEvent>) {
+    var expected = promptSeq - 1;
+    for (var i = _lowerBoundSeq(events, promptSeq) - 1; i >= 0; i--) {
+      final event = events[i];
+      // A gap means the walk would skip events it has not seen.
+      if (event.seq != expected) return null;
+      expected--;
+      if (!_deliversPrompt(event)) return event.seq;
+    }
+    return null;
   }
-  return null;
+
+  int? candidate;
+  int? lastSeq;
+  for (final event in events) {
+    if (event.seq >= promptSeq) break;
+    if (lastSeq != null && event.seq != lastSeq + 1) {
+      candidate = null;
+    }
+    lastSeq = event.seq;
+    if (!_deliversPrompt(event)) {
+      candidate = event.seq;
+    }
+  }
+  return lastSeq == promptSeq - 1 ? candidate : null;
+}
+
+int _lowerBoundSeq(List<SessionLogEvent> events, int targetSeq) {
+  var lo = 0;
+  var hi = events.length;
+  while (lo < hi) {
+    final mid = (lo + hi) >> 1;
+    if (events[mid].seq < targetSeq) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
 }
 
 bool _deliversPrompt(SessionLogEvent event) =>

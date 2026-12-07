@@ -64,6 +64,7 @@ class FeatherRuntimeController internal constructor(
     private val nativeExtractorAvailable: () -> Boolean = { NativeExtractor.isAvailable },
     private val nativeLoadErrorProvider: () -> String? = { NativeExtractor.loadError },
     loadInitialStateAsync: Boolean = true,
+    private val rootfsStatsWalker: (File) -> Companion.RootfsDirectoryStats = Companion::computeRootfsAndCompileCacheStats,
 ) {
 
     private constructor(
@@ -240,9 +241,22 @@ class FeatherRuntimeController internal constructor(
     private val stateLock = Any()
     private val logLock = Any()
     private val listenersLock = Any()
+    private val diagnosticsCacheLock = Any()
+    private val broadcastLock = Any()
+
+    private class PendingBroadcast(
+        val phase: RuntimePhase,
+        var snapshot: Map<String, Any?>,
+    )
 
     private val listeners = LinkedHashSet<StatusListener>()
     private val logRing = ArrayDeque<String>(FeatherDshProcess.MAX_LOG_LINES)
+    private val pendingBroadcasts = ArrayDeque<PendingBroadcast>()
+
+    private var diagnosticsCacheGen: Long = 0L
+    private var cachedRootfsStats: RootfsDirectoryStats? = null
+    private var cachedRootfsStatsAtMs: Long = Long.MIN_VALUE
+    private var cachedRootfsStatsVersion: String? = null
 
     val v8HeapCapMb: Int = PerformanceRules.v8HeapCapMb(totalMemoryBytes, lowRamDevice)
 
@@ -383,8 +397,31 @@ class FeatherRuntimeController internal constructor(
         }
 
         val dirStats = if (rootfsExists) {
-            computeRootfsAndCompileCacheStats(rootfs)
+            val nowMs = elapsedRealtimeMs()
+            val (cached, gen) = synchronized(diagnosticsCacheLock) {
+                val stats = cachedRootfsStats
+                val hit = if (stats != null &&
+                    cachedRootfsStatsVersion == resolvedVersion &&
+                    cachedRootfsStatsAtMs != Long.MIN_VALUE &&
+                    (nowMs - cachedRootfsStatsAtMs) in 0L until DIAGNOSTICS_CACHE_TTL_MS
+                ) {
+                    stats
+                } else {
+                    null
+                }
+                hit to diagnosticsCacheGen
+            }
+            cached ?: rootfsStatsWalker(rootfs).also { fresh ->
+                synchronized(diagnosticsCacheLock) {
+                    if (diagnosticsCacheGen == gen) {
+                        cachedRootfsStats = fresh
+                        cachedRootfsStatsAtMs = elapsedRealtimeMs()
+                        cachedRootfsStatsVersion = resolvedVersion
+                    }
+                }
+            }
         } else {
+            invalidateDiagnosticsCache()
             RootfsDirectoryStats.EMPTY
         }
         val extractStats = FeatherRuntimeDownloader.loadExtractStatsInDir(runtimeDir)
@@ -423,6 +460,15 @@ class FeatherRuntimeController internal constructor(
         }
     }
 
+    internal fun invalidateDiagnosticsCache() {
+        synchronized(diagnosticsCacheLock) {
+            diagnosticsCacheGen++
+            cachedRootfsStats = null
+            cachedRootfsStatsAtMs = Long.MIN_VALUE
+            cachedRootfsStatsVersion = null
+        }
+    }
+
     /**
      * Safely removes all entries inside `{rootfs}/root/.cache/node-compile-cache`
      * without following symlinks and returns total bytes freed. Must be called off
@@ -431,6 +477,7 @@ class FeatherRuntimeController internal constructor(
     fun clearCompileCache(): Long {
         val rootfs = FeatherRuntimeDownloader.rootfsDirInDir(runtimeDir)
         val freed = clearCompileCacheInRootfs(rootfs)
+        invalidateDiagnosticsCache()
         appendLog("[feather] cleared Node compile cache ($freed bytes freed)")
         return freed
     }
@@ -584,6 +631,7 @@ class FeatherRuntimeController internal constructor(
                     { synchronized(stateLock) { gen != operationGen } },
                 )
 
+                invalidateDiagnosticsCache()
                 val proceed = synchronized(stateLock) {
                     if (gen != operationGen) return@synchronized false
                     installedVersion = manifest.runtimeVersion
@@ -616,6 +664,7 @@ class FeatherRuntimeController internal constructor(
 
                 startInternal(callerEnv, gen)
             } catch (e: Throwable) {
+                invalidateDiagnosticsCache()
                 stopForegroundIfCurrent(gen)
                 val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
                 appendLog("[feather] install failed: $msg")
@@ -742,6 +791,7 @@ class FeatherRuntimeController internal constructor(
                 FeatherLaunch.clearPreparedDirectCache()
                 FeatherRuntimeDownloader.deleteRecursivelySafely(runtimeDir)
                 FeatherRuntimeDownloader.deleteRecursivelySafely(prootTmpDir)
+                invalidateDiagnosticsCache()
                 failureStore.remove(KEY_DIRECT_FAILED_VERSION, KEY_TAWC_FAILED_VERSION)
                 appendLog("[feather] local runtime uninstalled")
             } catch (e: Throwable) {
@@ -1085,12 +1135,37 @@ class FeatherRuntimeController internal constructor(
     }
 
     private fun broadcastStatus() {
-        val snapshot = synchronized(stateLock) { snapshotLocked() }
-        postMain {
-            val targets = synchronized(listenersLock) { listeners.toList() }
-            for (target in targets) {
-                runCatching { target.onStatus(snapshot) }
+        val queued: PendingBroadcast? = synchronized(stateLock) {
+            val currentPhase = phase
+            val snapshot = snapshotLocked()
+            synchronized(broadcastLock) {
+                val tail = pendingBroadcasts.lastOrNull()
+                if (tail != null && tail.phase == currentPhase) {
+                    tail.snapshot = snapshot
+                    null
+                } else {
+                    PendingBroadcast(currentPhase, snapshot).also {
+                        pendingBroadcasts.addLast(it)
+                    }
+                }
             }
+        }
+        if (queued == null) return
+        try {
+            postMain {
+                val next = synchronized(broadcastLock) {
+                    if (pendingBroadcasts.isEmpty()) null else pendingBroadcasts.removeFirst().snapshot
+                } ?: return@postMain
+                val targets = synchronized(listenersLock) { listeners.toList() }
+                for (target in targets) {
+                    runCatching { target.onStatus(next) }
+                }
+            }
+        } catch (t: Throwable) {
+            synchronized(broadcastLock) {
+                pendingBroadcasts.remove(queued)
+            }
+            throw t
         }
     }
 
@@ -1112,6 +1187,7 @@ class FeatherRuntimeController internal constructor(
         private const val NOTIF_PROGRESS_STEP_PCT = 5
         private const val NOTIF_PROGRESS_INTERVAL_MS = 2_000L
         private const val INITIAL_STATE_WAIT_MS = 50L
+        internal const val DIAGNOSTICS_CACHE_TTL_MS = 5_000L
         private val COMPILE_CACHE_SEGMENTS = listOf("root", ".cache", "node-compile-cache")
 
         private fun readDeviceMemoryInfo(app: Context): Pair<Long?, Boolean> = runCatching {
@@ -1124,11 +1200,7 @@ class FeatherRuntimeController internal constructor(
         private fun createMainPoster(): (() -> Unit) -> Unit {
             val mainHandler = Handler(Looper.getMainLooper())
             return { action ->
-                if (Looper.myLooper() == Looper.getMainLooper()) {
-                    action()
-                } else {
-                    mainHandler.post(action)
-                }
+                mainHandler.post(action)
             }
         }
 

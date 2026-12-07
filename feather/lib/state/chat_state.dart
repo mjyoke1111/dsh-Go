@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dsh_client/dsh_client.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -45,6 +46,74 @@ final RegExp _kPreviewSessionIdPattern = RegExp(r'"sessionId"\s*:\s*"([^"\\]+)"'
 
 final Map<String, ({String? rawIndex, String? rawPreview, Map<String, String> snippets})> _previewSnippetsMemo = {};
 final Map<String, ({String? lastRaw, LinkedHashMap<String, String> map})> _snippetWriteCache = {};
+final Map<String, Future<void>> _previewIoChainByHost = <String, Future<void>>{};
+final LinkedHashMap<String, int> _previewDeleteEpochBySession = LinkedHashMap<String, int>();
+final Map<String, int> _pendingPreviewSavesByKey = <String, int>{};
+int _previewDeleteEpochCounter = 0;
+const int _kMaxTrackedDeleteEpochs = 1024;
+
+String _previewSessionEpochKey(String hostId, String sessionId) => '$hostId\u0000$sessionId';
+
+int _currentPreviewDeleteEpoch(String hostId, String sessionId) =>
+    _previewDeleteEpochBySession[_previewSessionEpochKey(hostId, sessionId)] ?? 0;
+
+void _retainPreviewDeleteEpoch(String hostId, String sessionId) {
+  if (hostId.isEmpty || sessionId.isEmpty) return;
+  final key = _previewSessionEpochKey(hostId, sessionId);
+  _pendingPreviewSavesByKey[key] = (_pendingPreviewSavesByKey[key] ?? 0) + 1;
+}
+
+void _releasePreviewDeleteEpoch(String hostId, String sessionId) {
+  if (hostId.isEmpty || sessionId.isEmpty) return;
+  final key = _previewSessionEpochKey(hostId, sessionId);
+  final remaining = (_pendingPreviewSavesByKey[key] ?? 0) - 1;
+  if (remaining <= 0) {
+    _pendingPreviewSavesByKey.remove(key);
+    _prunePreviewDeleteEpochs();
+  } else {
+    _pendingPreviewSavesByKey[key] = remaining;
+  }
+}
+
+void _prunePreviewDeleteEpochs() {
+  if (_previewDeleteEpochBySession.length <= _kMaxTrackedDeleteEpochs) return;
+  final keys = _previewDeleteEpochBySession.keys.toList(growable: false);
+  for (final key in keys) {
+    if (_previewDeleteEpochBySession.length <= _kMaxTrackedDeleteEpochs) break;
+    if ((_pendingPreviewSavesByKey[key] ?? 0) > 0) continue;
+    _previewDeleteEpochBySession.remove(key);
+  }
+}
+
+/// Records monotonic delete/archive tombstones for [sessionIds] on [hostId].
+///
+/// Called before clearing `activeSessionIdProvider` so [ChatController] skips
+/// stashing or re-persisting a deleted/archived session even when `prefs` is null.
+void markPreviewSessionsDeleted(String hostId, Set<String> sessionIds) {
+  if (hostId.isEmpty || sessionIds.isEmpty) return;
+  for (final sessionId in sessionIds) {
+    if (sessionId.isEmpty) continue;
+    final key = _previewSessionEpochKey(hostId, sessionId);
+    _previewDeleteEpochBySession.remove(key);
+    _previewDeleteEpochBySession[key] = ++_previewDeleteEpochCounter;
+  }
+  _prunePreviewDeleteEpochs();
+}
+
+Future<void> _enqueuePreviewIo(String hostId, Future<void> Function() action) {
+  final previous = _previewIoChainByHost[hostId] ?? Future<void>.value();
+  final next = previous.catchError((Object _) {}).then((_) => action());
+  final tracked = next.catchError((Object _) {});
+  _previewIoChainByHost[hostId] = tracked;
+  unawaited(
+    tracked.whenComplete(() {
+      if (identical(_previewIoChainByHost[hostId], tracked)) {
+        _previewIoChainByHost.remove(hostId);
+      }
+    }),
+  );
+  return next;
+}
 
 bool _previewMayHaveUncachedSnippets(String rawPreview, Map<String, String> existing) {
   if (rawPreview.contains('"snippets"')) return true;
@@ -275,83 +344,93 @@ Future<void> removeCachedPreviewSnippets(
   SharedPreferences? prefs,
   String hostId,
   Set<String> sessionIds,
-) async {
-  if (prefs == null || hostId.isEmpty || sessionIds.isEmpty) return;
+) {
+  if (hostId.isEmpty || sessionIds.isEmpty) return Future<void>.value();
+  final targetIds = Set<String>.unmodifiable(sessionIds);
+  markPreviewSessionsDeleted(hostId, targetIds);
   _snippetWriteCache.remove(hostId);
   _previewSnippetsMemo.remove(hostId);
+  if (prefs == null) return Future<void>.value();
 
-  final key = '$_kChatPreviewSnippetsKeyPrefix$hostId';
-  final raw = prefs.getString(key);
-  if (raw != null && raw.isNotEmpty) {
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is Map<Object?, Object?>) {
-        var removed = false;
-        final map = <String, String>{};
-        for (final entry in decoded.entries) {
-          final entryKey = entry.key;
-          if (entryKey is String && sessionIds.contains(entryKey)) {
-            removed = true;
-            continue;
-          }
-          if (entryKey is String && entry.value is String) {
-            map[entryKey] = entry.value as String;
-          }
-        }
-        if (removed) {
-          if (map.isEmpty) {
-            await prefs.remove(key);
-          } else {
-            await prefs.setString(key, jsonEncode(map));
-          }
-        }
-      }
-    } on Object {
-      // Best-effort cleanup.
-    }
-  }
+  return _enqueuePreviewIo(hostId, () async {
+    _snippetWriteCache.remove(hostId);
+    _previewSnippetsMemo.remove(hostId);
 
-  final previewKey = '$_kChatPreviewKeyPrefix$hostId';
-  final rawPreview = prefs.getString(previewKey);
-  if (rawPreview != null && rawPreview.isNotEmpty) {
-    try {
-      final decoded = jsonDecode(rawPreview);
-      if (decoded is Map<Object?, Object?>) {
-        final activePreviewId = decoded['sessionId'];
-        if (activePreviewId is String && sessionIds.contains(activePreviewId)) {
-          await prefs.remove(previewKey);
-        } else if (decoded['snippets'] is Map<Object?, Object?>) {
-          final rawNested = decoded['snippets'] as Map<Object?, Object?>;
-          var removedNested = false;
-          final nested = <String, Object?>{};
-          for (final entry in rawNested.entries) {
-            final k = entry.key;
-            if (k is String && sessionIds.contains(k)) {
-              removedNested = true;
+    final key = '$_kChatPreviewSnippetsKeyPrefix$hostId';
+    final raw = prefs.getString(key);
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<Object?, Object?>) {
+          var removed = false;
+          final map = <String, String>{};
+          for (final entry in decoded.entries) {
+            final entryKey = entry.key;
+            if (entryKey is String && targetIds.contains(entryKey)) {
+              removed = true;
               continue;
             }
-            if (k is String) {
-              nested[k] = entry.value;
+            if (entryKey is String && entry.value is String) {
+              map[entryKey] = entry.value as String;
             }
           }
-          if (removedNested) {
-            final updated = <String, Object?>{
-              for (final entry in decoded.entries)
-                if (entry.key is String) entry.key as String: entry.value,
-            };
-            if (nested.isEmpty) {
-              updated.remove('snippets');
+          if (removed) {
+            if (map.isEmpty) {
+              await prefs.remove(key);
             } else {
-              updated['snippets'] = nested;
+              await prefs.setString(key, jsonEncode(map));
             }
-            await prefs.setString(previewKey, jsonEncode(updated));
           }
         }
+      } on Object {
+        // Best-effort cleanup.
       }
-    } on Object {
-      // Best-effort cleanup.
     }
-  }
+
+    final previewKey = '$_kChatPreviewKeyPrefix$hostId';
+    final rawPreview = prefs.getString(previewKey);
+    if (rawPreview != null && rawPreview.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawPreview);
+        if (decoded is Map<Object?, Object?>) {
+          final activePreviewId = decoded['sessionId'];
+          if (activePreviewId is String && targetIds.contains(activePreviewId)) {
+            await prefs.remove(previewKey);
+          } else if (decoded['snippets'] is Map<Object?, Object?>) {
+            final rawNested = decoded['snippets'] as Map<Object?, Object?>;
+            var removedNested = false;
+            final nested = <String, Object?>{};
+            for (final entry in rawNested.entries) {
+              final k = entry.key;
+              if (k is String && targetIds.contains(k)) {
+                removedNested = true;
+                continue;
+              }
+              if (k is String) {
+                nested[k] = entry.value;
+              }
+            }
+            if (removedNested) {
+              final updated = <String, Object?>{
+                for (final entry in decoded.entries)
+                  if (entry.key is String) entry.key as String: entry.value,
+              };
+              if (nested.isEmpty) {
+                updated.remove('snippets');
+              } else {
+                updated['snippets'] = nested;
+              }
+              await prefs.setString(previewKey, jsonEncode(updated));
+            }
+          }
+        }
+      } on Object {
+        // Best-effort cleanup.
+      }
+    }
+    _snippetWriteCache.remove(hostId);
+    _previewSnippetsMemo.remove(hostId);
+  });
 }
 
 final Random _uuidRandom = Random.secure();
@@ -461,6 +540,7 @@ class _PendingPreviewSave {
     required this.sessionId,
     required this.items,
     required this.snippet,
+    required this.deleteEpoch,
     this.title,
     this.provider,
     this.model,
@@ -472,6 +552,7 @@ class _PendingPreviewSave {
   final String sessionId;
   final List<ChatItem> items;
   final String snippet;
+  final int deleteEpoch;
   final String? title;
   final String? provider;
   final String? model;
@@ -707,6 +788,8 @@ class ChatController extends Notifier<ChatViewState> {
   String _boundHostId = HostProfile.localId;
   bool _isLocalHost = true;
   String? _boundSessionId;
+  int _boundSessionDeleteEpoch = 0;
+  final Set<String> _deletedSessionIds = <String>{};
   ChatTranscript? _transcript;
   StreamSubscription<DshEvent>? _watchSub;
   StreamSubscription<HostEvent>? _hostEventSub;
@@ -728,9 +811,19 @@ class ChatController extends Notifier<ChatViewState> {
   int? _activeTurnStartSeq;
   int? _activeTurnNumber;
   bool _forking = false;
+  bool _regenerating = false;
+  ChatTelemetryController? _cachedTelemetry;
 
   final LinkedHashMap<String, _CachedChat> _memoryCache = LinkedHashMap<String, _CachedChat>();
   int _memoryCacheBytes = 0;
+
+  @visibleForTesting
+  bool hasMemoryCacheEntryForTest(String sessionId) => _memoryCache.containsKey(sessionId);
+
+  bool _isSessionDeleted(String sessionId) =>
+      _deletedSessionIds.contains(sessionId) ||
+      (sessionId == _boundSessionId &&
+          _currentPreviewDeleteEpoch(_boundHostId, sessionId) != _boundSessionDeleteEpoch);
   final Map<String, _PendingPayload> _pendingPayloads = {};
   final LinkedHashMap<
     String,
@@ -752,6 +845,9 @@ class ChatController extends Notifier<ChatViewState> {
     _boundHostId = initialHostId;
     _isLocalHost = initialIsLocal;
     _boundSessionId = initialSessionId;
+    _boundSessionDeleteEpoch = initialSessionId != null
+        ? _currentPreviewDeleteEpoch(initialHostId, initialSessionId)
+        : 0;
 
     ref.listen<({String hostId, DshClient? client, bool isLocal})>(
       connectionProvider.select(
@@ -787,10 +883,14 @@ class ChatController extends Notifier<ChatViewState> {
     ref.listen<List<SessionSummary>>(
       sessionsProvider.select((s) => s.sessions),
       (previous, next) {
-        if (previous == null || previous.isEmpty) return;
         final liveIds = {for (final s in next) s.sessionId};
+        for (final id in liveIds) {
+          _deletedSessionIds.remove(id);
+        }
+        if (previous == null || previous.isEmpty) return;
         for (final prev in previous) {
           if (!liveIds.contains(prev.sessionId)) {
+            _deletedSessionIds.add(prev.sessionId);
             _removeMemoryCacheEntry(prev.sessionId);
             if (_pendingPreviewSave?.sessionId == prev.sessionId) {
               _cancelPendingPreviewSave();
@@ -803,6 +903,7 @@ class ChatController extends Notifier<ChatViewState> {
     ref.onDispose(() {
       _connectionGen++;
       _watchGen++;
+      _cachedTelemetry = null;
       _completePendingCreateSession(null, null);
       unawaited(_flushPreviewSaveNow());
       _cleanupWatch();
@@ -933,8 +1034,14 @@ class ChatController extends Notifier<ChatViewState> {
     _currentTurnUsage = null;
     _activeTurnStartSeq = null;
     _activeTurnNumber = null;
-    if (!hostChanged) {
+    final previousWasDeleted = previousSessionId != null && _isSessionDeleted(previousSessionId);
+    if (!hostChanged && !previousWasDeleted) {
       _stashCurrentSessionToMemoryCache();
+    } else if (previousWasDeleted) {
+      _removeMemoryCacheEntry(previousSessionId);
+      if (_pendingPreviewSave?.sessionId == previousSessionId) {
+        _cancelPendingPreviewSave();
+      }
     }
     unawaited(_flushPreviewSaveNow());
     _cleanupWatch();
@@ -946,6 +1053,7 @@ class ChatController extends Notifier<ChatViewState> {
     if (hostChanged) {
       _memoryCache.clear();
       _memoryCacheBytes = 0;
+      _deletedSessionIds.clear();
       _pendingPayloads.clear();
       _recentSentAttachments.clear();
       _recentSentAttachmentsBytes = 0;
@@ -973,6 +1081,9 @@ class ChatController extends Notifier<ChatViewState> {
         ? null
         : ref.read(activeSessionIdProvider);
     _boundSessionId = sessionId;
+    _boundSessionDeleteEpoch = sessionId != null
+        ? _currentPreviewDeleteEpoch(hostId, sessionId)
+        : 0;
 
     final preservedPending =
         (!hostChanged && sessionId == previousSessionId)
@@ -1054,14 +1165,28 @@ class ChatController extends Notifier<ChatViewState> {
     }
 
     final previousSessionId = _boundSessionId;
+    final previousWasDeleted = previousSessionId != null && _isSessionDeleted(previousSessionId);
     if (previousSessionId != null && previousSessionId != sessionId) {
-      _stashCurrentSessionToMemoryCache();
-      if (!state.isCachedPreview && state.items.isNotEmpty) {
-        _schedulePreviewSave();
+      if (previousWasDeleted) {
+        _removeMemoryCacheEntry(previousSessionId);
+        if (_pendingPreviewSave?.sessionId == previousSessionId) {
+          _cancelPendingPreviewSave();
+        }
+      } else {
+        _stashCurrentSessionToMemoryCache();
+        if (!state.isCachedPreview && state.items.isNotEmpty) {
+          _schedulePreviewSave();
+        }
       }
     }
 
     _boundSessionId = sessionId;
+    _boundSessionDeleteEpoch = sessionId != null
+        ? _currentPreviewDeleteEpoch(_boundHostId, sessionId)
+        : 0;
+    if (sessionId != null) {
+      _deletedSessionIds.remove(sessionId);
+    }
     final watchGen = ++_watchGen;
     _cleanupWatch();
 
@@ -1160,8 +1285,8 @@ class ChatController extends Notifier<ChatViewState> {
     }
   }
 
-  static int _estimateCachedChatBytes(List<ChatItem> items) {
-    var total = 4096;
+  static int _estimateCachedChatBytes(List<ChatItem> items, {int logEventCount = 0}) {
+    var total = 4096 + logEventCount * 256;
     for (final item in items) {
       switch (item) {
         case UserChatItem():
@@ -1169,7 +1294,20 @@ class ChatController extends Notifier<ChatViewState> {
         case AssistantChatItem():
           total += 320 + item.text.length * 4 + item.reasoning.length * 4;
         case ToolChatItem():
-          total += 384 + item.name.length * 4 + item.arguments.length * 4 + item.resultText.length * 4;
+          var resultChars = 0;
+          for (final part in item.resultParts) {
+            switch (part) {
+              case TextPart(:final text):
+                resultChars += text.length;
+              case ReasoningPart(:final text):
+                resultChars += text.length;
+              case ToolCallPart(:final name, :final arguments):
+                resultChars += name.length + arguments.length;
+              case ImagePart() || FilePart() || UnknownPart():
+                resultChars += 64;
+            }
+          }
+          total += 384 + item.name.length * 4 + item.arguments.length * 4 + resultChars * 4;
         case NoticeChatItem():
           total += 192 + item.text.length * 4;
       }
@@ -1184,7 +1322,7 @@ class ChatController extends Notifier<ChatViewState> {
       return;
     }
     final settled = _settledOnlyItems(state.settledItems);
-    final estimatedBytes = _estimateCachedChatBytes(settled);
+    final estimatedBytes = _estimateCachedChatBytes(settled, logEventCount: transcript.events.length);
     _removeMemoryCacheEntry(sid);
     // Enforce hard 24 MiB ceiling so a single gigantic transcript never busts LMK budget.
     if (estimatedBytes > _kMemoryCacheMaxBytes) {
@@ -1231,8 +1369,7 @@ class ChatController extends Notifier<ChatViewState> {
   _CachedChat? _takeCachedSession(String sessionId) {
     final cached = _memoryCache.remove(sessionId);
     if (cached != null) {
-      // Touch entry as most-recently-used while keeping a warm copy for subsequent switches.
-      _memoryCache[sessionId] = cached;
+      _memoryCacheBytes = (_memoryCacheBytes - cached.estimatedBytes).clamp(0, 1 << 62);
     }
     return cached;
   }
@@ -1242,6 +1379,8 @@ class ChatController extends Notifier<ChatViewState> {
       (event) {
         if (!ref.mounted || connGen != _connectionGen) return;
         if (event is SessionRemovedEvent) {
+          _deletedSessionIds.add(event.sessionId);
+          markPreviewSessionsDeleted(_boundHostId, <String>{event.sessionId});
           _removeMemoryCacheEntry(event.sessionId);
           if (_pendingPreviewSave?.sessionId == event.sessionId) {
             _cancelPendingPreviewSave();
@@ -1280,8 +1419,12 @@ class ChatController extends Notifier<ChatViewState> {
           },
           onError: (Object error, StackTrace _) {
             if (!ref.mounted || watchGen != _watchGen) return;
+            final hadPendingDeltaFlush = _flushTimer?.isActive ?? false;
             _flushTimer?.cancel();
             _flushTimer = null;
+            if (hadPendingDeltaFlush && identical(_transcript, transcript)) {
+              _publishTranscript(transcript, sessionId, deltaOnly: true);
+            }
             if (_lastReportedRunning) {
               _syncRunningActivity(false, isLocalHost: _isLocalHost);
             }
@@ -1293,8 +1436,12 @@ class ChatController extends Notifier<ChatViewState> {
           },
           onDone: () {
             if (!ref.mounted || watchGen != _watchGen) return;
+            final hadPendingDeltaFlush = _flushTimer?.isActive ?? false;
             _flushTimer?.cancel();
             _flushTimer = null;
+            if (hadPendingDeltaFlush && identical(_transcript, transcript)) {
+              _publishTranscript(transcript, sessionId, deltaOnly: true);
+            }
             if (_lastReportedRunning) {
               _syncRunningActivity(false, isLocalHost: _isLocalHost);
             }
@@ -1327,7 +1474,8 @@ class ChatController extends Notifier<ChatViewState> {
     String sessionId,
   ) {
     final wasRunning = transcript.running;
-    final changed = transcript.apply(event);
+    final applied = transcript.apply(event);
+    final visualChanged = applied && transcript.lastApplyChangedView;
 
     // Feed isolated telemetry provider without triggering ChatViewState rebuilds,
     // binding TokenUsage strictly to the active turn (never borrowing prior turns).
@@ -1406,7 +1554,7 @@ class ChatController extends Notifier<ChatViewState> {
         event is AssistantChunkEvent && event.chunk is! FinishChunk;
 
     if (isCoalesceableDelta) {
-      if (!changed) return;
+      if (!visualChanged) return;
       if (_flushTimer == null || !_flushTimer!.isActive) {
         final delay = computeChatCoalesceDelay(state.items.length);
         _flushTimer = Timer(delay, () {
@@ -1419,16 +1567,20 @@ class ChatController extends Notifier<ChatViewState> {
     }
 
     // Non-delta event: flush immediately so approvals, questions, turn boundaries,
-    // and durable messages appear without artificial latency.
+    // and durable messages appear without artificial latency. Never drop pending
+    // buffered deltas when a no-op non-delta event arrives while _flushTimer is active.
+    final hadPendingDeltaFlush = _flushTimer?.isActive ?? false;
     _flushTimer?.cancel();
     _flushTimer = null;
-    if (changed || modelUpdate != null || event is SessionSnapshotEvent) {
+    if (visualChanged || modelUpdate != null || event is SessionSnapshotEvent) {
       _publishTranscript(
         transcript,
         sessionId,
         modelSelection: modelUpdate,
         clearError: event is SessionSnapshotEvent,
       );
+    } else if (hadPendingDeltaFlush) {
+      _publishTranscript(transcript, sessionId, deltaOnly: true);
     }
 
     // Persist lightweight SWR preview on turn completion or fresh snapshot.
@@ -1708,8 +1860,10 @@ class ChatController extends Notifier<ChatViewState> {
 
   ChatTelemetryController? _telemetry() {
     if (!ref.mounted) return null;
+    final cached = _cachedTelemetry;
+    if (cached != null) return cached;
     try {
-      return ref.read(chatTelemetryProvider.notifier);
+      return _cachedTelemetry = ref.read(chatTelemetryProvider.notifier);
     } on Object {
       return null;
     }
@@ -2188,7 +2342,7 @@ class ChatController extends Notifier<ChatViewState> {
   /// Forks just before the latest user prompt and resends it to generate a fresh reply,
   /// preserving image/file attachments when available.
   Future<void> regenerateLastTurn() async {
-    if (state.running || state.sending || _forking) return;
+    if (state.running || state.sending || _forking || _regenerating) return;
     UserChatItem? lastUser;
     for (final item in state.items.reversed) {
       if (item is UserChatItem) {
@@ -2198,48 +2352,56 @@ class ChatController extends Notifier<ChatViewState> {
     }
     if (lastUser == null) return;
 
-    final cachedAttachments = lastUser.requestId != null
-        ? _recentSentAttachments[lastUser.requestId!]
-        : null;
-    var preservedImages = cachedAttachments?.images ?? const <PromptImage>[];
-    final preservedFiles =
-        cachedAttachments?.files ?? const <({String name, Uint8List bytes})>[];
+    _regenerating = true;
+    var handedOffToEdit = false;
+    try {
+      final cachedAttachments = lastUser.requestId != null
+          ? _recentSentAttachments[lastUser.requestId!]
+          : null;
+      var preservedImages = cachedAttachments?.images ?? const <PromptImage>[];
+      final preservedFiles =
+          cachedAttachments?.files ?? const <({String name, Uint8List bytes})>[];
 
-    if (preservedImages.isEmpty && lastUser.images.isNotEmpty) {
-      final client = ref.read(connectionProvider).client;
-      final sid = state.sessionId;
-      if (client != null && sid != null) {
-        final connGen = _connectionGen;
-        final watchGen = _watchGen;
-        final fetchedImages = await Future.wait<PromptImage?>(<Future<PromptImage?>>[
-          for (final image in lastUser.images)
-            client.attachment(sid, image).then<PromptImage?>(
-              (fetched) => PromptImage.fromBytes(
-                fetched.bytes,
-                mediaType: fetched.attachment.mediaType,
-                name: fetched.attachment.name ?? image.name,
+      if (preservedImages.isEmpty && lastUser.images.isNotEmpty) {
+        final client = ref.read(connectionProvider).client;
+        final sid = state.sessionId;
+        if (client != null && sid != null) {
+          final connGen = _connectionGen;
+          final watchGen = _watchGen;
+          final fetchedImages = await Future.wait<PromptImage?>(<Future<PromptImage?>>[
+            for (final image in lastUser.images)
+              client.attachment(sid, image).then<PromptImage?>(
+                (fetched) => PromptImage.fromBytes(
+                  fetched.bytes,
+                  mediaType: fetched.attachment.mediaType,
+                  name: fetched.attachment.name ?? image.name,
+                ),
+                onError: (Object _) => null,
               ),
-              onError: (Object _) => null,
-            ),
-        ]);
-        if (!ref.mounted || connGen != _connectionGen || watchGen != _watchGen) return;
-        preservedImages = <PromptImage>[
-          for (final image in fetchedImages) ?image,
-        ];
+          ]);
+          if (!ref.mounted || connGen != _connectionGen || watchGen != _watchGen) return;
+          preservedImages = <PromptImage>[
+            for (final image in fetchedImages) ?image,
+          ];
+        }
       }
-    }
 
-    final promptText = lastUser.text.trim();
-    if (promptText.isEmpty && preservedImages.isEmpty && preservedFiles.isEmpty) {
-      state = state.copyWith(error: 'Cannot regenerate an attachment-only message.');
-      return;
+      final promptText = lastUser.text.trim();
+      if (promptText.isEmpty && preservedImages.isEmpty && preservedFiles.isEmpty) {
+        state = state.copyWith(error: 'Cannot regenerate an attachment-only message.');
+        return;
+      }
+      _regenerating = false;
+      handedOffToEdit = true;
+      await editAndResend(
+        lastUser,
+        lastUser.text,
+        images: preservedImages,
+        files: preservedFiles,
+      );
+    } finally {
+      if (!handedOffToEdit) _regenerating = false;
     }
-    await editAndResend(
-      lastUser,
-      lastUser.text,
-      images: preservedImages,
-      files: preservedFiles,
-    );
   }
 
   /// Forks the session immediately before [item] and sends [newText] (plus any
@@ -2257,7 +2419,8 @@ class ChatController extends Notifier<ChatViewState> {
     if ((trimmed.isEmpty && images.isEmpty && files.isEmpty) ||
         state.running ||
         state.sending ||
-        _forking) {
+        _forking ||
+        _regenerating) {
       return false;
     }
 
@@ -2337,7 +2500,7 @@ class ChatController extends Notifier<ChatViewState> {
 
   /// Creates a new forked chat session branching immediately after [item].
   Future<String?> branchFromItem(ChatItem item) async {
-    if (_forking) return null;
+    if (_forking || _regenerating) return null;
     final client = ref.read(connectionProvider).client;
     final sid = state.sessionId;
     final transcript = _transcript;
@@ -2348,7 +2511,7 @@ class ChatController extends Notifier<ChatViewState> {
 
     final int? cutSeq = switch (item) {
       final AssistantChatItem a when a.seq != null =>
-        forkPointAfterReply(transcript.events, a.seq!) ?? a.seq,
+        forkPointAfterReply(transcript.eventsFrom(a.seq!), a.seq!) ?? a.seq,
       final UserChatItem u => u.seq,
       final ToolChatItem t => t.seq,
       final NoticeChatItem n => n.seq,
@@ -2715,8 +2878,17 @@ class ChatController extends Notifier<ChatViewState> {
       return;
     }
     final sid = state.sessionId!;
+    if (_isSessionDeleted(sid)) {
+      if (_pendingPreviewSave?.sessionId == sid) {
+        _cancelPendingPreviewSave();
+      }
+      return;
+    }
     if (_pendingPreviewSave != null && _pendingPreviewSave!.sessionId != sid) {
       unawaited(_flushPreviewSaveNow());
+    } else if (_pendingPreviewSave != null) {
+      _releasePreviewDeleteEpoch(_pendingPreviewSave!.hostId, _pendingPreviewSave!.sessionId);
+      _pendingPreviewSave = null;
     }
     final startIndex = state.items.length > _kMaxPreviewItems
         ? state.items.length - _kMaxPreviewItems
@@ -2724,12 +2896,14 @@ class ChatController extends Notifier<ChatViewState> {
     final slice = List<ChatItem>.of(state.items.sublist(startIndex), growable: false);
     final snippet = _extractSnippetFromChatItems(slice);
     // Defer heavy item encoding + jsonEncode until the 500ms debounce timer fires.
+    _retainPreviewDeleteEpoch(_boundHostId, sid);
     _pendingPreviewSave = _PendingPreviewSave(
       key: '$_kChatPreviewKeyPrefix$_boundHostId',
       hostId: _boundHostId,
       sessionId: sid,
       items: slice,
       snippet: snippet,
+      deleteEpoch: _currentPreviewDeleteEpoch(_boundHostId, sid),
       title: state.title,
       provider: state.currentProvider,
       model: state.currentModel,
@@ -2752,34 +2926,53 @@ class ChatController extends Notifier<ChatViewState> {
   void _cancelPendingPreviewSave() {
     _previewSaveTimer?.cancel();
     _previewSaveTimer = null;
+    final pending = _pendingPreviewSave;
     _pendingPreviewSave = null;
+    if (pending != null) {
+      _releasePreviewDeleteEpoch(pending.hostId, pending.sessionId);
+    }
   }
 
-  Future<void> _flushPreviewSaveNow() async {
+  Future<void> _flushPreviewSaveNow() {
     _previewSaveTimer?.cancel();
     _previewSaveTimer = null;
     final pending = _pendingPreviewSave;
     _pendingPreviewSave = null;
-    if (pending == null) return;
+    if (pending == null) return Future<void>.value();
     final prefs = _prefs;
-    if (prefs == null) return;
-    final payload = <String, Object?>{
-      'v': 1,
-      'sessionId': pending.sessionId,
-      if (pending.title != null && pending.title!.isNotEmpty) 'title': pending.title,
-      if (pending.provider != null) 'provider': pending.provider,
-      if (pending.model != null) 'model': pending.model,
-      if (pending.reasoningEffort != null) 'reasoningEffort': pending.reasoningEffort,
-      'items': [for (final item in pending.items) _encodePreviewItem(item)],
-    };
-    try {
-      await prefs.setString(pending.key, jsonEncode(payload));
-    } on Object {
-      // Best-effort preview persistence.
+    if (prefs == null) {
+      _releasePreviewDeleteEpoch(pending.hostId, pending.sessionId);
+      return Future<void>.value();
     }
-    if (pending.snippet.isNotEmpty) {
-      await _writeCachedPreviewSnippet(prefs, pending.hostId, pending.sessionId, pending.snippet);
-    }
+    return _enqueuePreviewIo(pending.hostId, () async {
+      try {
+        if (_currentPreviewDeleteEpoch(pending.hostId, pending.sessionId) != pending.deleteEpoch) {
+          return;
+        }
+        final payload = <String, Object?>{
+          'v': 1,
+          'sessionId': pending.sessionId,
+          if (pending.title != null && pending.title!.isNotEmpty) 'title': pending.title,
+          'provider': ?pending.provider,
+          'model': ?pending.model,
+          'reasoningEffort': ?pending.reasoningEffort,
+          'items': [for (final item in pending.items) _encodePreviewItem(item)],
+        };
+        try {
+          await prefs.setString(pending.key, jsonEncode(payload));
+        } on Object {
+          // Best-effort preview persistence.
+        }
+        if (pending.snippet.isNotEmpty) {
+          if (_currentPreviewDeleteEpoch(pending.hostId, pending.sessionId) != pending.deleteEpoch) {
+            return;
+          }
+          await _writeCachedPreviewSnippet(prefs, pending.hostId, pending.sessionId, pending.snippet);
+        }
+      } finally {
+        _releasePreviewDeleteEpoch(pending.hostId, pending.sessionId);
+      }
+    });
   }
 
   _HydratedChatPreview? _readChatPreview(

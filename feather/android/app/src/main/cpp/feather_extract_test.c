@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -2303,6 +2304,345 @@ static void test_dirfd_lru_zero_fd_leak_fresh_subtree_and_early_failfast(void) {
     rm_rf_test(tmp);
 }
 
+/* Test 25: RLIMIT_NOFILE EMFILE dirfd cache eviction stress with 0 FD leaks */
+static void test_rlimit_nofile_emfile_dirfd_eviction(void) {
+    char tmp[256];
+    make_temp_dir(tmp, sizeof(tmp));
+
+    char arc_empty[512], arc_mixed[512], root_empty[512], root_mixed[512];
+    snprintf(arc_empty, sizeof(arc_empty), "%s/empty_dirs.tar.zst", tmp);
+    snprintf(arc_mixed, sizeof(arc_mixed), "%s/mixed_dirs.tar.zst", tmp);
+    snprintf(root_empty, sizeof(root_empty), "%s/root_empty", tmp);
+    snprintf(root_mixed, sizeof(root_mixed), "%s/root_mixed", tmp);
+
+    /* Archive 1: 80 distinct directories with 0-byte inline files (forces EMFILE inside dirfd_cache_get_or_open). */
+    {
+        bytebuf_t tar;
+        bb_init(&tar);
+        for (int d = 0; d < 80; d++) {
+            char dname[64], fname[96];
+            snprintf(dname, sizeof(dname), "emfile_d/sub_%03d", d);
+            tar_add_dir(&tar, dname, 0755);
+            snprintf(fname, sizeof(fname), "emfile_d/sub_%03d/empty.txt", d);
+            tar_add_file(&tar, fname, NULL, 0, 0644);
+        }
+        tar_add_eof(&tar);
+        write_tar_as_zst(arc_empty, &tar);
+        bb_free(&tar);
+    }
+
+    /* Archive 2: 80 directories with tiny (<1 KiB) files & symlinks under tight RLIMIT_NOFILE + 4 workers. */
+    {
+        bytebuf_t tar;
+        bb_init(&tar);
+        for (int d = 0; d < 80; d++) {
+            char dname[64], fname[96], lname[96];
+            snprintf(dname, sizeof(dname), "tight_d/pkg_%03d", d);
+            tar_add_dir(&tar, dname, 0755);
+            snprintf(fname, sizeof(fname), "tight_d/pkg_%03d/index.js", d);
+            tar_add_file_str(&tar, fname, "module.exports = 42;\n", 0644);
+            snprintf(lname, sizeof(lname), "tight_d/pkg_%03d/link.js", d);
+            tar_add_symlink(&tar, lname, "index.js");
+        }
+        tar_add_eof(&tar);
+        write_tar_as_zst(arc_mixed, &tar);
+        bb_free(&tar);
+    }
+
+    int fds_before = count_open_fds();
+    struct rlimit orig_rl;
+    ASSERT_EQ_INT(0, getrlimit(RLIMIT_NOFILE, &orig_rl));
+
+    char err[512];
+    feather_extract_stats_t stats1;
+    int rc1 = FEATHER_EXTRACT_OK;
+
+    /* Phase A: lower soft RLIMIT_NOFILE tightly so dirfd_cache_get_or_open hits EMFILE and halves cache. */
+    if (fds_before >= 0) {
+        struct rlimit tight = orig_rl;
+        rlim_t target_cur = (rlim_t)(fds_before + 7);
+        if (target_cur < orig_rl.rlim_cur) {
+            tight.rlim_cur = target_cur;
+            ASSERT_EQ_INT(0, setrlimit(RLIMIT_NOFILE, &tight));
+        }
+    }
+    {
+        feather_extract_options_t opts = { .worker_threads = 1 };
+        rc1 = feather_extract_zstd_tar(arc_empty, root_empty, &opts, &stats1, err, sizeof(err));
+    }
+    ASSERT_EQ_INT(0, setrlimit(RLIMIT_NOFILE, &orig_rl));
+    if (rc1 != FEATHER_EXTRACT_OK) fprintf(stderr, "emfile phase A err=%s\n", err);
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc1);
+    ASSERT_EQ_INT(80, stats1.files_written);
+
+    /* Phase B: tight soft limit with 4 async workers across 80 dirs (dirfd_cache_init scales cap to DIRFD_CACHE_MIN). */
+    int rc2 = FEATHER_EXTRACT_OK;
+    feather_extract_stats_t stats2;
+    if (fds_before >= 0) {
+        struct rlimit tight2 = orig_rl;
+        rlim_t target_cur2 = (rlim_t)(fds_before + 22);
+        if (target_cur2 < orig_rl.rlim_cur) {
+            tight2.rlim_cur = target_cur2;
+            ASSERT_EQ_INT(0, setrlimit(RLIMIT_NOFILE, &tight2));
+        }
+    }
+    {
+        feather_extract_options_t opts = { .worker_threads = 4 };
+        rc2 = feather_extract_zstd_tar(arc_mixed, root_mixed, &opts, &stats2, err, sizeof(err));
+    }
+    ASSERT_EQ_INT(0, setrlimit(RLIMIT_NOFILE, &orig_rl));
+    if (rc2 != FEATHER_EXTRACT_OK) fprintf(stderr, "emfile phase B err=%s\n", err);
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc2);
+    ASSERT_EQ_INT(80, stats2.files_written);
+    ASSERT_EQ_INT(80, stats2.symlinks_created);
+
+    char p[1024];
+    struct stat st;
+    snprintf(p, sizeof(p), "%s/emfile_d/sub_079/empty.txt", root_empty);
+    ASSERT_TRUE(lstat(p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0);
+
+    snprintf(p, sizeof(p), "%s/tight_d/pkg_079/index.js", root_mixed);
+    char *s = read_file_all(p, NULL);
+    ASSERT_TRUE(s != NULL && strcmp(s, "module.exports = 42;\n") == 0);
+    free(s);
+
+    int fds_after = count_open_fds();
+    if (fds_before >= 0 && fds_after >= 0) {
+        ASSERT_EQ_INT(fds_before, fds_after);
+    }
+
+    rm_rf_test(tmp);
+}
+
+/* Test 26: Async worker write error propagation (EACCES) with zero ASan/LSan/FD leaks */
+static void test_worker_write_error_propagation_and_zero_leaks(void) {
+    if (geteuid() == 0) {
+        /* Root bypasses POSIX 0555 directory DAC checks. */
+        return;
+    }
+
+    char tmp[256];
+    make_temp_dir(tmp, sizeof(tmp));
+
+    char arc[512], ro_root[512];
+    snprintf(arc, sizeof(arc), "%s/eacces.tar.zst", tmp);
+    snprintf(ro_root, sizeof(ro_root), "%s/ro_root", tmp);
+    ASSERT_EQ_INT(0, mkdir(ro_root, 0755));
+
+    {
+        bytebuf_t tar;
+        bb_init(&tar);
+        char payload[2048];
+        memset(payload, 'X', sizeof(payload));
+        /* Top-level non-empty small files hit async writer_pool against read-only root dir -> EACCES. */
+        for (int i = 0; i < 64; i++) {
+            char name[64];
+            snprintf(name, sizeof(name), "top_file_%02d.bin", i);
+            tar_add_file(&tar, name, payload, sizeof(payload), 0644);
+        }
+        tar_add_eof(&tar);
+        write_tar_as_zst(arc, &tar);
+        bb_free(&tar);
+    }
+
+    int fds_before = count_open_fds();
+    ASSERT_EQ_INT(0, chmod(ro_root, 0555));
+
+    char err[512];
+    feather_extract_options_t opts = { .worker_threads = 4 };
+    int rc = feather_extract_zstd_tar(arc, ro_root, &opts, NULL, err, sizeof(err));
+
+    ASSERT_EQ_INT(0, chmod(ro_root, 0755));
+    ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_IO, rc);
+    ASSERT_TRUE(err[0] != '\0');
+
+    int fds_after = count_open_fds();
+    if (fds_before >= 0 && fds_after >= 0) {
+        ASSERT_EQ_INT(fds_before, fds_after);
+    }
+
+    rm_rf_test(tmp);
+}
+
+/* Test 27: Path depth, PAX 'g' + chained 'x', invalid octal mode, symlink security & turbo fast-paths */
+static void test_path_depth_pax_g_chained_x_invalid_octal_and_symlink_turbo(void) {
+    char tmp[256];
+    make_temp_dir(tmp, sizeof(tmp));
+
+    char arc[512], root[512], outside[512];
+    snprintf(arc, sizeof(arc), "%s/boundaries.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/root", tmp);
+    snprintf(outside, sizeof(outside), "%s/outside", tmp);
+    ASSERT_EQ_INT(0, mkdir(outside, 0755));
+
+    char outside_guard[1024];
+    snprintf(outside_guard, sizeof(outside_guard), "%s/guard.txt", outside);
+    write_file_all(outside_guard, "UNTOUCHED", 9, 0644);
+
+    /* Build a 280 KiB sparse file (> SMALL_FILE_THRESHOLD) with single non-zero bytes at NEON 64B lane edges. */
+    const size_t sparse_len = 280u * 1024u;
+    uint8_t *sparse_buf = (uint8_t *)calloc(1u, sparse_len);
+    ASSERT_TRUE(sparse_buf != NULL);
+    /* Page 0: byte at offset 0; Page 1: zero hole; Page 2: byte at offset 63; Page 3: byte at offset 4095; Page 69: trailing hole */
+    sparse_buf[0] = 0xA1;
+    sparse_buf[2u * 4096u + 63u] = 0xB2;
+    sparse_buf[3u * 4096u + 4095u] = 0xC3;
+    sparse_buf[68u * 4096u + 17u] = 0xD4;
+
+    {
+        bytebuf_t tar;
+        bb_init(&tar);
+
+        /* 1. PAX 'g' global header (must be skipped cleanly without corrupting subsequent entries). */
+        {
+            bytebuf_t g_pax;
+            bb_init(&g_pax);
+            tar_add_pax_kv(&g_pax, "comment", "global-header-meta", 18);
+            tar_add_raw_entry(&tar, "pax_global_header", 'g', g_pax.data, g_pax.len, 0644, NULL, NULL);
+            bb_free(&g_pax);
+        }
+
+        /* 2. Chained PAX 'x' headers: second 'x' overrides path while first 'x' provides size; 0 leaks. */
+        {
+            bytebuf_t x1, x2;
+            bb_init(&x1);
+            bb_init(&x2);
+            tar_add_pax_kv(&x1, "path", "chained/first_name.txt", 22);
+            tar_add_pax_kv(&x1, "size", "11", 2);
+            tar_add_pax_kv(&x2, "path", "chained/final_name.txt", 22);
+            tar_add_raw_entry(&tar, "PaxHeader1", 'x', x1.data, x1.len, 0644, NULL, NULL);
+            tar_add_raw_entry(&tar, "PaxHeader2", 'x', x2.data, x2.len, 0644, NULL, NULL);
+            tar_add_raw_entry(&tar, "ignored.txt", '0', "hello-chain", 11, 0644, NULL, NULL);
+            bb_free(&x1);
+            bb_free(&x2);
+        }
+
+        /* 3. Path depth boundary: 257 segments (> MAX_PATH_SEGMENTS=256) via PAX path -> safely skipped. */
+        {
+            char deep[1024];
+            size_t dpos = 0;
+            for (int i = 0; i < 257; i++) {
+                deep[dpos++] = 'a';
+                deep[dpos++] = (i < 256) ? '/' : '\0';
+            }
+            bytebuf_t xp;
+            bb_init(&xp);
+            tar_add_pax_kv(&xp, "path", deep, strlen(deep));
+            tar_add_raw_entry(&tar, "PaxDeep", 'x', xp.data, xp.len, 0644, NULL, NULL);
+            tar_add_file_str(&tar, "deep_placeholder", "skip-me", 0644);
+            bb_free(&xp);
+        }
+
+        /* 4. Invalid octal mode fields on regular file ("8888888") and directory ("xyz") -> safe defaults 0644 / 0755. */
+        {
+            uint8_t hdr[512];
+            tar_build_header(hdr, "badmode_dir", '5', 0, 0, NULL, NULL);
+            memcpy(hdr + 100, "xyz\0\0\0\0\0", 8);
+            tar_finalize_checksum(hdr);
+            bb_append(&tar, hdr, 512);
+
+            const char *txt = "default-mode-ok";
+            tar_build_header(hdr, "badmode_dir/file.txt", '0', strlen(txt), 0, NULL, NULL);
+            memcpy(hdr + 100, "8888888\0", 8);
+            tar_finalize_checksum(hdr);
+            bb_append(&tar, hdr, 512);
+            bb_append(&tar, txt, strlen(txt));
+            bb_append_zeros(&tar, 512u - strlen(txt));
+        }
+
+        /* 5. Prefix-closed verified_parents security boundary: skipped FIFO caches ancestor 'ghost/sub',
+         * then symlink 'ghost -> outside' MUST evict 'ghost/sub' so 'ghost/sub/pwn.txt' is blocked! */
+        tar_add_raw_entry(&tar, "ghost/sub/fifo_node", '6', NULL, 0, 0644, NULL, NULL);
+        tar_add_symlink(&tar, "ghost", outside);
+        tar_add_file_str(&tar, "ghost/sub/pwn.txt", "MUST_NOT_ESCAPE", 0644);
+
+        /* 6. Relative '..' symlink target escape boundary. */
+        tar_add_symlink(&tar, "rel_esc", "../outside");
+        tar_add_file_str(&tar, "rel_esc/pwn2.txt", "MUST_NOT_ESCAPE_2", 0644);
+
+        /* 7. Zero-stall fresh symlinks + 0-byte inline files + 1 KiB bucket tiny files + NEON sparse file + hot 0555 dir. */
+        tar_add_dir(&tar, "turbo", 0755);
+        tar_add_dir(&tar, "turbo/ro_hot", 0555);
+        tar_add_file_str(&tar, "turbo/ro_hot/inside.txt", "inside-ro", 0644);
+        for (int i = 0; i < 120; i++) {
+            char name[96], link[96], empty[96];
+            snprintf(name, sizeof(name), "turbo/tiny_%03d.js", i);
+            tar_add_file_str(&tar, name, "export const x = 1;\n", 0644);
+            snprintf(empty, sizeof(empty), "turbo/empty_%03d.flag", i);
+            tar_add_file(&tar, empty, NULL, 0, 0640);
+            snprintf(link, sizeof(link), "turbo/sym_%03d.js", i);
+            tar_add_symlink(&tar, link, "tiny_000.js");
+        }
+        tar_add_file(&tar, "turbo/sparse_neon.bin", sparse_buf, sparse_len, 0644);
+
+        tar_add_eof(&tar);
+        write_tar_as_zst(arc, &tar);
+        bb_free(&tar);
+    }
+
+    int fds_before = count_open_fds();
+    char err[512];
+    feather_extract_stats_t stats;
+    feather_extract_options_t opts = { .worker_threads = 4 };
+    int rc = feather_extract_zstd_tar(arc, root, &opts, &stats, err, sizeof(err));
+    if (rc != FEATHER_EXTRACT_OK) fprintf(stderr, "boundaries err=%s\n", err);
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+
+    char p[1024];
+    struct stat st;
+
+    /* Chained PAX 'x' verified. */
+    snprintf(p, sizeof(p), "%s/chained/first_name.txt", root);
+    ASSERT_TRUE(!file_exists_lstat(p));
+    snprintf(p, sizeof(p), "%s/chained/final_name.txt", root);
+    char *s = read_file_all(p, NULL);
+    ASSERT_TRUE(s != NULL && strcmp(s, "hello-chain") == 0);
+    free(s);
+
+    /* Invalid octal modes fell back cleanly. */
+    snprintf(p, sizeof(p), "%s/badmode_dir", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0755);
+    snprintf(p, sizeof(p), "%s/badmode_dir/file.txt", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0644);
+
+    /* Security boundaries held: outside directory completely untouched. */
+    snprintf(p, sizeof(p), "%s/sub/pwn.txt", outside);
+    ASSERT_TRUE(!file_exists_lstat(p));
+    snprintf(p, sizeof(p), "%s/pwn2.txt", outside);
+    ASSERT_TRUE(!file_exists_lstat(p));
+    s = read_file_all(outside_guard, NULL);
+    ASSERT_TRUE(s != NULL && strcmp(s, "UNTOUCHED") == 0);
+    free(s);
+
+    /* Turbo fast-paths verified: inline 0-byte file, fresh symlink, hot dirfd_cache deferred 0555 mode, NEON sparse file. */
+    snprintf(p, sizeof(p), "%s/turbo/empty_119.flag", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0 && (st.st_mode & 0777) == 0640);
+    snprintf(p, sizeof(p), "%s/turbo/sym_119.js", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && S_ISLNK(st.st_mode));
+    snprintf(p, sizeof(p), "%s/turbo/ro_hot", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0555);
+    ASSERT_EQ_INT(0, chmod(p, 0755));
+
+    size_t got_len = 0;
+    snprintf(p, sizeof(p), "%s/turbo/sparse_neon.bin", root);
+    char *got_sparse = read_file_all(p, &got_len);
+    ASSERT_TRUE(got_sparse != NULL);
+    ASSERT_EQ_INT((long long)sparse_len, (long long)got_len);
+    ASSERT_EQ_INT(0, memcmp(got_sparse, sparse_buf, sparse_len));
+    free(got_sparse);
+    free(sparse_buf);
+
+    /* Deep path (>256 segments), ghost/sub/fifo_node, ghost/sub/pwn.txt, rel_esc/pwn2.txt were skipped. */
+    ASSERT_TRUE(stats.entries_skipped >= 4u);
+
+    int fds_after = count_open_fds();
+    if (fds_before >= 0 && fds_after >= 0) {
+        ASSERT_EQ_INT(fds_before, fds_after);
+    }
+
+    rm_rf_test(tmp);
+}
+
 static void run_test(const char *name, void (*fn)(void)) {
     g_tests_run++;
     printf("[RUN ] %s\n", name);
@@ -2334,6 +2674,9 @@ int main(void) {
     run_test("22_schema2_two_layer_extraction", test_schema2_two_layer_extraction);
     run_test("23_sha256_scalar_vs_dispatched_and_multimib_streaming", test_sha256_scalar_vs_dispatched_and_multimib_streaming);
     run_test("24_dirfd_lru_zero_fd_leak_fresh_subtree_and_early_failfast", test_dirfd_lru_zero_fd_leak_fresh_subtree_and_early_failfast);
+    run_test("25_rlimit_nofile_emfile_dirfd_eviction", test_rlimit_nofile_emfile_dirfd_eviction);
+    run_test("26_worker_write_error_propagation_and_zero_leaks", test_worker_write_error_propagation_and_zero_leaks);
+    run_test("27_path_depth_pax_g_chained_x_invalid_octal_and_symlink_turbo", test_path_depth_pax_g_chained_x_invalid_octal_and_symlink_turbo);
 
     printf("\nALL %d/%d TESTS PASSED!\n", g_tests_passed, g_tests_run);
     return 0;

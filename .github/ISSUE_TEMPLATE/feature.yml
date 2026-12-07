@@ -30,6 +30,6 @@ body:
     id: context
     attributes:
       label: Environment / 使用环境（可选）
-      placeholder: "DSH Feather 3.0.0 · Android 15 / Linux x64 · SSH Tunnel / Local Engine"
+      placeholder: "DSH Feather 3.1.0 · Android 15 / Linux x64 / macOS / Windows / iOS · SSH Tunnel / Local Engine"
     validations:
       required: false

@@ -1,5 +1,8 @@
 # 发版与应用内更新
 
+> [!NOTE]
+> **DSH Feather v3 提示**：本文档记录继承自上游的传统 `app/`（v1 参考工程）发版约定。当前活跃主工程 **DSH Feather v3** 的多平台 CI/CD 与 SemVer 发布流程请见 [`.github/workflows/feather-ci.yml`](../.github/workflows/feather-ci.yml)、[`tooling/build-feather.sh`](../tooling/build-feather.sh)、[`tooling/package-linux.sh`](../tooling/package-linux.sh) 及 [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases)。
+
 App 以 APK 分发、不上商店，更新靠 App 自己查 GitHub Releases、下载、校验、调系统安装器。本文是发版约定和步骤，以及更新链路的取舍。代码在 `app/lib/update/`（检查、下载、校验）、`app/lib/state/update_state.dart`（状态与节流）、`app/lib/ui/update/`（设置行、弹窗）、`app/android/.../update/`（PackageInstaller 安装）。
 
 > **正式发版前必须先换成固定的发布密钥**（见「签名」）。存在 `app/android/key.properties` 时 release 使用其中的发布密钥；缺少配置时仅为本地构建回落到 debug key，不可用于正式发布。

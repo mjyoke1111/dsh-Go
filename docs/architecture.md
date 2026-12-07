@@ -1,5 +1,8 @@
 # dsh-Go 架构与代码地图
 
+> [!NOTE]
+> **DSH Feather v3 提示**：本文档记录继承自上游的传统 `app/`（v1 参考工程）架构。当前活跃主工程 **DSH Feather v3**（多平台 `feather/`、`>1,200×` C11/FFI 硬件加速 SSH 加密、严格 6 权限 Android 宿主、按需 Schema-2 运行时与官网 `site/feather/`）请查阅 [README.md](../README.md)、[feather/README.md](../feather/README.md) 及 [DSH Feather 官网](https://mjyoke1111.github.io/dsh-Go/)。
+
 > 给要改这个仓库的人（或 AI）：§0 看全局，§1 找目录，§2–§5 看各层（鸿蒙宿主在 §3B），
 > §7 按「要改什么」找入口和检查，§8 查专题文档。
 > 代码是事实来源；本文与源码冲突时以源码为准，发现过时请直接改这里。

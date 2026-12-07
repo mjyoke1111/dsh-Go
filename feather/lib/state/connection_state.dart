@@ -43,9 +43,21 @@ class FeatherConnectionState {
   bool get isConnected => phase == ConnectionPhase.connected && client != null;
 }
 
+/// Callback that opens a [FeatherSshTunnel] for an SSH host profile.
+typedef SshTunnelOpener = Future<FeatherSshTunnel> Function(
+  HostProfile host,
+  SharedPreferences? prefs,
+  void Function(void Function() cancel) onCancelHook,
+);
+
 /// Coordinates [DshClient] and optional [FeatherSshTunnel] lifecycles across
 /// host switches, local runtime startup/shutdown, app resume, and network changes.
 class ConnectionController extends Notifier<FeatherConnectionState> {
+  ConnectionController({this.sshTunnelOpener});
+
+  /// Optional test hook overriding [FeatherSshTunnel.open].
+  final SshTunnelOpener? sshTunnelOpener;
+
   static const MuxOptions _muxOptions = MuxOptions(pingInterval: Duration(seconds: 5));
   static const Duration _muxReadyTimeout = Duration(seconds: 20);
   static const Duration _latencyProbeTimeout = Duration(seconds: 3);
@@ -56,16 +68,15 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
     Duration(seconds: 8),
     Duration(seconds: 15),
   ];
-  static const Duration _slowReconnectInterval = Duration(seconds: 15);
-  static const int _maxSlowReconnectAttempts = 20;
+  static const Duration _slowReconnectInterval = Duration(seconds: 30);
 
   int _generation = 0;
   int _latencyProbeGen = 0;
   int? _inFlightLatencyConnGen;
   Future<int?>? _inFlightLatencyProbe;
   int _tunnelReconnectAttempt = 0;
-  int _slowReconnectAttempt = 0;
   bool _inSlowReconnectMode = false;
+  bool _connectInFlight = false;
   bool _isForeground = true;
   bool _manuallyDisconnected = false;
   DshClient? _client;
@@ -84,7 +95,8 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
     ref.listen<HostsState>(hostsProvider, (previous, next) {
       final prevHost = previous?.activeHost;
       final nextHost = next.activeHost;
-      final becameHydrated = previous != null && !previous.secretsHydrated && next.secretsHydrated;
+      final becameHydrated =
+          previous != null && !previous.activeHostHydrated && next.activeHostHydrated;
       final activeHostHydrated =
           becameHydrated &&
           (prevHost == null || prevHost.hasEncryptedSecrets || !prevHost.sameTransportAs(nextHost));
@@ -147,11 +159,11 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
 
     final shouldAutoConnect = !initialHost.isLocal || initialRuntime.isRunning;
     if (shouldAutoConnect) {
-      if (initialHosts.secretsHydrated || !initialHost.hasEncryptedSecrets) {
+      if (initialHosts.activeHostHydrated) {
         Future<void>.microtask(() {
           if (!ref.mounted) return;
           final currentHosts = ref.read(hostsProvider);
-          if (!currentHosts.secretsHydrated && currentHosts.activeHost.hasEncryptedSecrets) {
+          if (!currentHosts.activeHostHydrated) {
             return;
           }
           unawaited(_connectForHost(currentHosts.activeHost));
@@ -265,7 +277,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
   Future<void> onAppResumed() async {
     _isForeground = true;
     if (!ref.mounted || _manuallyDisconnected) return;
-    if (state.phase != ConnectionPhase.connecting) {
+    if (!_connectInFlight && _reconnectTimer == null) {
       _resetReconnectBackoff();
     }
     await _recoverConnectionIfNeeded(forceProbe: true);
@@ -284,7 +296,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
     if (!ref.mounted || !available || _manuallyDisconnected) return;
     final activeHost = ref.read(hostsProvider).activeHost;
     if (activeHost.isLocal) return;
-    if (state.phase != ConnectionPhase.connecting) {
+    if (!_connectInFlight && _reconnectTimer == null) {
       _resetReconnectBackoff();
     }
     unawaited(_recoverConnectionIfNeeded(forceProbe: true));
@@ -294,7 +306,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
     if (!ref.mounted || _manuallyDisconnected) return;
     final hostsState = ref.read(hostsProvider);
     final host = hostsState.activeHost;
-    if (!hostsState.secretsHydrated && host.hasEncryptedSecrets) return;
+    if (!hostsState.activeHostHydrated) return;
 
     if (host.isLocal && !ref.read(runtimeStatusProvider).isRunning) {
       return;
@@ -308,12 +320,12 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
       return;
     }
 
-    if (state.phase == ConnectionPhase.connecting) {
+    if (_connectInFlight) {
       return;
     }
 
     if (state.phase == ConnectionPhase.error || state.phase == ConnectionPhase.disconnected || _client == null) {
-      await _connectForHost(host);
+      await _connectForHost(host, preserveBackoff: true);
       return;
     }
 
@@ -322,14 +334,14 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
     final client = _client;
 
     if (tunnel != null && tunnel.isClosed) {
-      await _connectForHost(host);
+      await _connectForHost(host, preserveBackoff: true);
       return;
     }
 
     if (client == null) return;
     final muxState = client.mux.state;
     if (muxState == DshConnectionState.closed || muxState == DshConnectionState.unauthorized) {
-      await _connectForHost(host);
+      await _connectForHost(host, preserveBackoff: true);
       return;
     }
     if (muxState != DshConnectionState.connected) {
@@ -337,7 +349,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
         final alive = await tunnel.probeAlive();
         if (!ref.mounted || gen != _generation) return;
         if (!alive) {
-          await _connectForHost(host);
+          await _connectForHost(host, preserveBackoff: true);
           return;
         }
       }
@@ -354,7 +366,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
         if (!probe.alive ||
             probe.health == DshHealth.unauthorized ||
             probe.health == DshHealth.unreachable) {
-          await _connectForHost(host);
+          await _connectForHost(host, preserveBackoff: true);
         } else if (probe.health == null) {
           client.mux.reconnect();
         }
@@ -364,7 +376,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
         final health = await client.connection.checkHealth(timeout: const Duration(seconds: 3));
         if (!ref.mounted || gen != _generation) return;
         if (health == DshHealth.unauthorized) {
-          await _connectForHost(host);
+          await _connectForHost(host, preserveBackoff: true);
         } else if (health == DshHealth.unreachable) {
           client.mux.reconnect();
         }
@@ -376,7 +388,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
       final alive = await tunnel.probeAlive();
       if (!ref.mounted || gen != _generation) return;
       if (!alive) {
-        await _connectForHost(host);
+        await _connectForHost(host, preserveBackoff: true);
       }
     }
   }
@@ -446,7 +458,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
     if (!ref.mounted || gen != _generation) return;
 
     final hostsState = ref.read(hostsProvider);
-    if (!hostsState.secretsHydrated && host.hasEncryptedSecrets) {
+    if (!hostsState.activeHostHydrated) {
       state = FeatherConnectionState(phase: ConnectionPhase.connecting, host: host);
       return;
     }
@@ -459,6 +471,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
       }
     }
 
+    _connectInFlight = true;
     state = FeatherConnectionState(phase: ConnectionPhase.connecting, host: host);
 
     FeatherSshTunnel? newTunnel;
@@ -515,22 +528,27 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
             throw const FormatException('Remote dsh web launch token is required.');
           }
 
-          newTunnel = await FeatherSshTunnel.open(
-            host: sshHost,
-            port: host.sshPort,
-            username: sshUsername,
-            password: host.sshPassword,
-            privateKeyPem: host.sshPrivateKey,
-            remotePort: host.remotePort,
-            prefs: _readSharedPrefsOrNull(),
-            onCancelHook: (cancel) {
-              if (!ref.mounted || gen != _generation) {
-                cancel();
-                return;
-              }
-              _cancelPendingTunnelOpen = cancel;
-            },
-          );
+          void cancelHook(void Function() cancel) {
+            if (!ref.mounted || gen != _generation) {
+              cancel();
+              return;
+            }
+            _cancelPendingTunnelOpen = cancel;
+          }
+
+          final opener = sshTunnelOpener;
+          newTunnel = opener != null
+              ? await opener(host, _readSharedPrefsOrNull(), cancelHook)
+              : await FeatherSshTunnel.open(
+                  host: sshHost,
+                  port: host.sshPort,
+                  username: sshUsername,
+                  password: host.sshPassword,
+                  privateKeyPem: host.sshPrivateKey,
+                  remotePort: host.remotePort,
+                  prefs: _readSharedPrefsOrNull(),
+                  onCancelHook: cancelHook,
+                );
           if (gen == _generation) {
             _cancelPendingTunnelOpen = null;
           }
@@ -556,11 +574,9 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
         return;
       }
 
-      // Start mux explicitly and wait for the initial ready generation cleanly,
-      // timing the handshake RTT without adding an extra round-trip request.
+      // `mux.ready()` starts the mux when idle and waits for the initial ready
+      // generation, timing the handshake RTT without an extra round-trip request.
       final connectStopwatch = Stopwatch()..start();
-      final startFuture = newClient.mux.start(timeout: _muxReadyTimeout);
-      unawaited(startFuture.then((_) {}, onError: (Object _) {}));
       await newClient.mux.ready(timeout: _muxReadyTimeout);
       connectStopwatch.stop();
       final initialLatencyMs = connectStopwatch.elapsedMilliseconds;
@@ -651,8 +667,8 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
       unawaited(_safeCloseTunnel(newTunnel));
       if (!ref.mounted || gen != _generation) return;
 
-      if (preserveBackoff &&
-          host.kind == HostKind.sshTunnel &&
+      if (host.kind == HostKind.sshTunnel &&
+          !_manuallyDisconnected &&
           !_isPermanentConnectionError(error) &&
           _scheduleTunnelReconnect(host, error)) {
         return;
@@ -663,6 +679,10 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
         host: _latestHostMetadata(host),
         errorMessage: formatFeatherError(error),
       );
+    } finally {
+      if (gen == _generation) {
+        _connectInFlight = false;
+      }
     }
   }
 
@@ -685,13 +705,12 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
 
   void _resetReconnectBackoff() {
     _tunnelReconnectAttempt = 0;
-    _slowReconnectAttempt = 0;
     _inSlowReconnectMode = false;
   }
 
   /// Schedules the next exponential-backoff SSH tunnel reconnect attempt
   /// (`1s -> 2s -> 4s -> 8s -> 15s`), then transitions to a capped slow-retry
-  /// interval (every 15s while foregrounded and not manually disconnected) so
+  /// interval (every 30s while foregrounded and not manually disconnected) so
   /// long server restarts recover automatically without permanently stranding
   /// the user in [ConnectionPhase.error].
   bool _scheduleTunnelReconnect(HostProfile host, Object? error) {
@@ -715,12 +734,6 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
       return true;
     }
 
-    if (_slowReconnectAttempt >= _maxSlowReconnectAttempts) {
-      _inSlowReconnectMode = false;
-      return false;
-    }
-
-    _slowReconnectAttempt++;
     _inSlowReconnectMode = true;
     final baseReason = error != null ? formatFeatherError(error) : 'SSH tunnel closed unexpectedly.';
     state = FeatherConnectionState(
@@ -755,6 +768,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
   }
 
   void _detachAndCloseActiveResources() {
+    _connectInFlight = false;
     _cancelReconnectTimer();
     _inFlightLatencyProbe = null;
     _inFlightLatencyConnGen = null;

@@ -1,0 +1,247 @@
+{
+  "version": "3.1.0",
+  "releaseTag": "v3.1.0",
+  "releaseDate": "2026-12-07",
+  "repository": {
+    "slug": "mjyoke1111/dsh-Go",
+    "url": "https://github.com/mjyoke1111/dsh-Go",
+    "releasesUrl": "https://github.com/mjyoke1111/dsh-Go/releases/latest",
+    "apiLatestUrl": "https://api.github.com/repos/mjyoke1111/dsh-Go/releases/latest",
+    "securityUrl": "https://github.com/mjyoke1111/dsh-Go/blob/main/SECURITY.md",
+    "creditsUrl": "https://github.com/mjyoke1111/dsh-Go/blob/main/CREDITS.md",
+    "docsUrl": "https://github.com/mjyoke1111/dsh-Go/blob/main/feather/README.md",
+    "licenseUrl": "https://github.com/mjyoke1111/dsh-Go/blob/main/LICENSE",
+    "upstreamUrl": "https://github.com/ccch1mneyyy/dsh-Go",
+    "harnessUrl": "https://github.com/deepseek-ai/deepseek-harness"
+  },
+  "runtime": {
+    "schemaVersion": 2,
+    "releaseTag": "runtime-arm64-v8a-r17",
+    "dshVersion": "0.2.2-rc.1",
+    "nodeVersion": "24.22.1",
+    "ubuntuVersion": "24.04.5",
+    "baseMiB": 89.63,
+    "engineMiB": 73.26,
+    "totalMiB": 162.89,
+    "deltaSavingsPercent": 55.5,
+    "extractorCompressedKb": 81.2,
+    "alignmentKb": 16
+  },
+  "platforms": {
+    "android": {
+      "id": "android",
+      "label": { "en": "Android", "zh": "Android" },
+      "arch": { "en": "arm64-v8a, Android 8.0+ (API 26+)", "zh": "arm64-v8a，Android 8.0+ (API 26+)" },
+      "distribution": "binary",
+      "artifactName": "dsh-feather-v3.1.0-android-arm64.apk",
+      "sizeLabel": "12.10 MB",
+      "sizeBytes": 12684913,
+      "checksumFile": "SHA256SUMS.txt",
+      "sha256": "ccb960e2c3902fba774e9612b46155d1391c5f2fe8d01ec23419379d659d86ad",
+      "downloadUrl": "https://github.com/mjyoke1111/dsh-Go/releases/download/v3.1.0/dsh-feather-v3.1.0-android-arm64.apk",
+      "ctaLabel": { "en": "Download Android APK", "zh": "下载 Android APK" },
+      "summary": {
+        "en": "Signed release APK with 6 minimal permissions, embedded ARMv8 hardware crypto, and on-demand Schema-2 local runtime.",
+        "zh": "签名发布 APK，仅需 6 项最小权限，内置 ARMv8 硬件加密与按需拉取的 Schema-2 分层本机运行时。"
+      },
+      "installCommand": "sha256sum -c --ignore-missing SHA256SUMS.txt\nadb install -r dsh-feather-v3.1.0-android-arm64.apk",
+      "credentialStore": { "en": "Android Keystore AES-256-GCM", "zh": "Android Keystore AES-256-GCM" },
+      "localEngine": { "en": "On-demand Schema-2 r17 (~163 MB fresh, ~73 MB deltas)", "zh": "按需拉取 Schema-2 r17（首次约 163 MB，增量约 73 MB）" },
+      "cryptoEngine": { "en": "libfeather_extract.so (81.2 KB, 43 ARMv8 SIMD APIs)", "zh": "libfeather_extract.so（81.2 KB，43 个 ARMv8 SIMD 接口）" }
+    },
+    "linux": {
+      "id": "linux",
+      "label": { "en": "Linux", "zh": "Linux" },
+      "arch": { "en": "x86_64 GTK3 desktop bundle", "zh": "x86_64 GTK3 桌面发行包" },
+      "distribution": "binary",
+      "artifactName": "dsh-feather-v3.1.0-linux-x64.tar.gz",
+      "sizeLabel": "13.78 MB",
+      "sizeBytes": 14446447,
+      "checksumFile": "SHA256SUMS.txt",
+      "sha256": "fdd16ec2b73949743955078fbb711a40d8da87527515d85745adaf349360b599",
+      "downloadUrl": "https://github.com/mjyoke1111/dsh-Go/releases/download/v3.1.0/dsh-feather-v3.1.0-linux-x64.tar.gz",
+      "ctaLabel": { "en": "Download Linux x64 tarball", "zh": "下载 Linux x64 压缩包" },
+      "summary": {
+        "en": "Relocatable GTK3 + Impeller desktop bundle shipping libfeather_crypto.so with automatic AES-NI and AVX2 dispatch.",
+        "zh": "可独立运行的 GTK3 + Impeller 桌面包，随附 libfeather_crypto.so 并自动启用 AES-NI 与 AVX2 加速。"
+      },
+      "installCommand": "sha256sum -c --ignore-missing SHA256SUMS.txt\ntar -xzf dsh-feather-v3.1.0-linux-x64.tar.gz\n./dsh-feather-v3.1.0-linux-x64/dsh_feather",
+      "credentialStore": { "en": "POSIX 0600 AES-256-GCM keyfile", "zh": "POSIX 0600 AES-256-GCM 密钥文件" },
+      "localEngine": { "en": "Host dsh web subprocess + Remote SSH/HTTP", "zh": "托管宿主机 dsh web 子进程 + 远程 SSH/HTTP" },
+      "cryptoEngine": { "en": "libfeather_crypto.so (94 KB, 43 AES-NI / AVX2 / SHA-NI APIs)", "zh": "libfeather_crypto.so（94 KB，43 个 AES-NI / AVX2 / SHA-NI 接口）" }
+    },
+    "macos": {
+      "id": "macos",
+      "label": { "en": "macOS", "zh": "macOS" },
+      "arch": { "en": "Apple Silicon & Intel, macOS 12+", "zh": "Apple Silicon 与 Intel，macOS 12+" },
+      "distribution": "source",
+      "artifactName": { "en": "feather/macos/ desktop runner", "zh": "feather/macos/ 桌面端工程" },
+      "sizeLabel": { "en": "Native source runner", "zh": "原生源码工程" },
+      "sizeBytes": 0,
+      "checksumFile": "SHA256SUMS.txt",
+      "sha256": {
+        "en": "Source build verified by signed Git tag",
+        "zh": "源码构建由 Git 发布标签校验"
+      },
+      "downloadUrl": "https://github.com/mjyoke1111/dsh-Go/tree/main/feather/macos",
+      "ctaLabel": { "en": "View macOS runner source", "zh": "查看 macOS 工程源码" },
+      "summary": {
+        "en": "Unsandboxed macOS desktop runner supervising host dsh web directly with adaptive split-pane layout and Cmd+K quick switcher.",
+        "zh": "完整 macOS 桌面工程，直接托管宿主机 dsh web 子进程，支持宽屏自适应分栏与 Cmd+K 快速切换。"
+      },
+      "installCommand": "git clone --branch v3.1.0 https://github.com/mjyoke1111/dsh-Go.git\ncd dsh-Go/feather\nflutter build macos --release --obfuscate --split-debug-info=build/symbols/macos",
+      "credentialStore": { "en": "POSIX 0600 AES-256-GCM keyfile", "zh": "POSIX 0600 AES-256-GCM 密钥文件" },
+      "localEngine": { "en": "Host dsh web subprocess + Remote SSH/HTTP", "zh": "托管宿主机 dsh web 子进程 + 远程 SSH/HTTP" },
+      "cryptoEngine": { "en": "Static C11 SIMD FFI (43 APIs) + 41x pure-Dart fallback", "zh": "静态编译 C11 SIMD FFI（43 个接口）+ 41 倍纯 Dart 回退" }
+    },
+    "windows": {
+      "id": "windows",
+      "label": { "en": "Windows", "zh": "Windows" },
+      "arch": { "en": "x86_64 Win32, Windows 10/11", "zh": "x86_64 Win32，Windows 10/11" },
+      "distribution": "source",
+      "artifactName": { "en": "feather/windows/ desktop runner", "zh": "feather/windows/ 桌面端工程" },
+      "sizeLabel": { "en": "Native source runner", "zh": "原生源码工程" },
+      "sizeBytes": 0,
+      "checksumFile": "SHA256SUMS.txt",
+      "sha256": {
+        "en": "Source build verified by signed Git tag",
+        "zh": "源码构建由 Git 发布标签校验"
+      },
+      "downloadUrl": "https://github.com/mjyoke1111/dsh-Go/tree/main/feather/windows",
+      "ctaLabel": { "en": "View Windows runner source", "zh": "查看 Windows 工程源码" },
+      "summary": {
+        "en": "Native Win32 CMake runner building standalone feather_crypto.dll with safe argument quoting and taskkill process-tree cleanup.",
+        "zh": "原生 Win32 CMake 工程，内建编译 feather_crypto.dll，提供安全参数转义与 taskkill 进程树清理。"
+      },
+      "installCommand": "git clone --branch v3.1.0 https://github.com/mjyoke1111/dsh-Go.git\ncd dsh-Go/feather\nflutter build windows --release --obfuscate --split-debug-info=build/symbols/windows",
+      "credentialStore": { "en": "User-scoped AES-256-GCM keyfile", "zh": "用户目录隔离 AES-256-GCM 密钥文件" },
+      "localEngine": { "en": "Host dsh web subprocess + Remote SSH/HTTP", "zh": "托管宿主机 dsh web 子进程 + 远程 SSH/HTTP" },
+      "cryptoEngine": { "en": "feather_crypto.dll (AES-NI / PCLMUL / AVX2)", "zh": "feather_crypto.dll（AES-NI / PCLMUL / AVX2）" }
+    },
+    "ios": {
+      "id": "ios",
+      "label": { "en": "iOS", "zh": "iOS" },
+      "arch": { "en": "arm64, iOS 14+", "zh": "arm64，iOS 14+" },
+      "distribution": "source",
+      "artifactName": { "en": "feather/ios/ mobile runner", "zh": "feather/ios/ 移动端工程" },
+      "sizeLabel": { "en": "Native source runner", "zh": "原生源码工程" },
+      "sizeBytes": 0,
+      "checksumFile": "SHA256SUMS.txt",
+      "sha256": {
+        "en": "Source build verified by signed Git tag",
+        "zh": "源码构建由 Git 发布标签校验"
+      },
+      "downloadUrl": "https://github.com/mjyoke1111/dsh-Go/tree/main/feather/ios",
+      "ctaLabel": { "en": "View iOS runner source", "zh": "查看 iOS 工程源码" },
+      "summary": {
+        "en": "Native Swift runner sealing remote SSH and HTTP credentials in Apple CryptoKit + Keychain for remote DeepSeek Harness hosts.",
+        "zh": "原生 Swift 工程，通过 Apple CryptoKit 与 Keychain 加密保护远程主机与 SSH 隧道凭据。"
+      },
+      "installCommand": "git clone --branch v3.1.0 https://github.com/mjyoke1111/dsh-Go.git\ncd dsh-Go/feather\nflutter build ios --release --no-codesign",
+      "credentialStore": { "en": "Apple CryptoKit + iOS Keychain", "zh": "Apple CryptoKit + iOS Keychain" },
+      "localEngine": { "en": "Remote SSH Tunnel & Direct HTTP/WS", "zh": "远程 SSH 隧道与 Direct HTTP/WS" },
+      "cryptoEngine": { "en": "Static C11 ARMv8 FFI (43 APIs) + native Swift Keychain", "zh": "静态编译 C11 ARMv8 FFI（43 个接口）+ 原生 Swift Keychain" }
+    }
+  },
+  "benchmarks": [
+    {
+      "id": "aes128gcm",
+      "label": { "en": "AES-128-GCM", "zh": "AES-128-GCM" },
+      "unit": "MB/s",
+      "lowerIsBetter": false,
+      "headline": {
+        "en": "Hardware-accelerated SSH tunnel crypto",
+        "zh": "硬件加速的 SSH 隧道加密吞吐"
+      },
+      "methodology": {
+        "en": "Verified v3.1.0 Colab measurements: x86_64 C11 8-way AES-NI reaches 3,765.9 MB/s (4,707x), end-to-end Dart FFI reaches 2,592.4 MB/s (3,107x vs PointyCastle 0.8 MB/s baseline), ARM64 C11 reaches 2,435.1 MB/s, and pure-Dart FastAesGcmCipher delivers 33.2 MB/s (41x).",
+        "zh": "v3.1.0 Colab 实测数据：x86_64 原生 C11 8 路 AES-NI 达 3,765.9 MB/s（4,707 倍），端到端 Dart FFI 达 2,592.4 MB/s（较 PointyCastle 0.8 MB/s 基线提速 3,107 倍），ARM64 原生 C11 达 2,435.1 MB/s，纯 Dart FastAesGcmCipher 回退达 33.2 MB/s（41 倍）。"
+      },
+      "entries": [
+        { "label": { "en": "x86_64 C11 8-way AES-NI (4,707x)", "zh": "x86_64 原生 C11 8 路 AES-NI（4,707 倍）" }, "value": 3765.9, "tier": "native" },
+        { "label": { "en": "End-to-End Dart FFI x86_64 (3,107x)", "zh": "端到端 Dart FFI x86_64（3,107 倍）" }, "value": 2592.4, "tier": "ffi" },
+        { "label": { "en": "ARM64 Native C11 (AES/PMULL)", "zh": "ARM64 原生 C11（AES/PMULL）" }, "value": 2435.1, "tier": "ffi" },
+        { "label": { "en": "Pure-Dart FastAesGcmCipher (41x)", "zh": "纯 Dart FastAesGcmCipher（41 倍）" }, "value": 33.2, "tier": "fast" },
+        { "label": { "en": "PointyCastle Baseline (1x)", "zh": "PointyCastle 原始基线（1 倍）" }, "value": 0.8, "tier": "baseline" }
+      ]
+    },
+    {
+      "id": "chacha20",
+      "label": { "en": "ChaCha20-Poly1305", "zh": "ChaCha20-Poly1305" },
+      "unit": "MB/s",
+      "lowerIsBetter": false,
+      "headline": {
+        "en": "Constant-time OpenSSH AEAD with 8-way AVX2 throughput",
+        "zh": "8 路 AVX2 驱动的恒定时间 OpenSSH AEAD"
+      },
+      "methodology": {
+        "en": "Verified v3.1.0 Colab measurements: x86_64 8-way AVX2 C11 reaches 1,143.7 MB/s (~91x faster than the 12.5 MB/s pure-Dart fallback) with constant-time Poly1305 verification before decryption.",
+        "zh": "v3.1.0 Colab 实测数据：x86_64 8 路 AVX2 C11 达 1,143.7 MB/s（较 12.5 MB/s 纯 Dart 回退提速约 91 倍），解密前执行恒定时间 Poly1305 标签校验。"
+      },
+      "entries": [
+        { "label": { "en": "x86_64 8-way AVX2 C11 (~91x)", "zh": "x86_64 8 路 AVX2 C11（约 91 倍）" }, "value": 1143.7, "tier": "native" },
+        { "label": { "en": "Pure-Dart ChaCha20-Poly1305 Fallback (1x)", "zh": "纯 Dart ChaCha20-Poly1305 回退（1 倍）" }, "value": 12.5, "tier": "baseline" }
+      ]
+    },
+    {
+      "id": "aesctr_hmac",
+      "label": { "en": "SHA-256 & HMAC", "zh": "SHA-256 与 HMAC" },
+      "unit": "MB/s",
+      "lowerIsBetter": false,
+      "headline": {
+        "en": "Hardware SHA-NI hashing and fused Encrypt-then-MAC",
+        "zh": "硬件 SHA-NI 哈希与融合 Encrypt-then-MAC"
+      },
+      "methodology": {
+        "en": "Verified v3.1.0 Colab measurements: x86_64 SHA-NI C11 reaches 1,513.4 MB/s, Dart FFI SHA-256 reaches 1,368.0 MB/s (23x-40x vs PointyCastle 33-58 MB/s), fused AES-CTR+HMAC256-ETM reaches 735.9 MB/s, and Dart FFI HMAC-SHA512 reaches 387.3 MB/s (71.7x vs PointyCastle 5.4 MB/s).",
+        "zh": "v3.1.0 Colab 实测数据：x86_64 SHA-NI C11 达 1,513.4 MB/s，Dart FFI SHA-256 达 1,368.0 MB/s（较 PointyCastle 33-58 MB/s 提速 23-40 倍），融合 AES-CTR+HMAC256-ETM 达 735.9 MB/s，Dart FFI HMAC-SHA512 达 387.3 MB/s（较 PointyCastle 5.4 MB/s 提速 71.7 倍）。"
+      },
+      "entries": [
+        { "label": { "en": "x86_64 SHA-NI C11 SHA-256", "zh": "x86_64 原生 SHA-NI C11 SHA-256" }, "value": 1513.4, "tier": "native" },
+        { "label": { "en": "Dart FFI SHA-256 (23x-40x vs PointyCastle)", "zh": "Dart FFI SHA-256（较 PointyCastle 提速 23-40 倍）" }, "value": 1368.0, "tier": "ffi" },
+        { "label": { "en": "Fused AES-CTR + HMAC-SHA256 ETM", "zh": "融合 AES-CTR + HMAC-SHA256 ETM" }, "value": 735.9, "tier": "ffi" },
+        { "label": { "en": "Dart FFI HMAC-SHA512 (71.7x vs PointyCastle)", "zh": "Dart FFI HMAC-SHA512（较 PointyCastle 提速 71.7 倍）" }, "value": 387.3, "tier": "fast" },
+        { "label": { "en": "PointyCastle HMAC-SHA512 Baseline (1x)", "zh": "PointyCastle HMAC-SHA512 基线（1 倍）" }, "value": 5.4, "tier": "baseline" }
+      ]
+    },
+    {
+      "id": "x25519",
+      "label": { "en": "X25519 KEX", "zh": "X25519 密钥交换" },
+      "unit": "us/op",
+      "lowerIsBetter": true,
+      "headline": {
+        "en": "Sub-millisecond Curve25519 SSH key exchange",
+        "zh": "亚毫秒级 Curve25519 SSH 密钥交换握手"
+      },
+      "methodology": {
+        "en": "Verified v3.1.0 Colab RFC 7748 measurements (lower latency is better): x86_64 C11 takes 47.3 us/op (21,154 ops/s) and end-to-end Dart FFI takes 52 us/op (15.2x faster than pure-Dart TweetNaCl at 790 us/op).",
+        "zh": "v3.1.0 Colab RFC 7748 实测数据（耗时越低越快）：x86_64 原生 C11 仅需 47.3 us/op（21,154 ops/s），端到端 Dart FFI 仅需 52 us/op（较纯 Dart TweetNaCl 790 us/op 提速 15.2 倍）。"
+      },
+      "entries": [
+        { "label": { "en": "x86_64 C11 Native (21,154 ops/s)", "zh": "x86_64 原生 C11（21,154 ops/s）" }, "value": 47.3, "tier": "native" },
+        { "label": { "en": "End-to-End Dart FFI (15.2x faster)", "zh": "端到端 Dart FFI（提速 15.2 倍）" }, "value": 52, "tier": "ffi" },
+        { "label": { "en": "Pure-Dart TweetNaCl Baseline (1x)", "zh": "纯 Dart TweetNaCl 基线（1 倍）" }, "value": 790, "tier": "baseline" }
+      ]
+    },
+    {
+      "id": "footprint",
+      "label": { "en": "APK Footprint", "zh": "安装包体积" },
+      "unit": "MB",
+      "lowerIsBetter": true,
+      "headline": {
+        "en": "Featherweight Android APK via Zopfli and strict pruning",
+        "zh": "Zopfli 压缩与严格裁剪造就极轻 Android 安装包"
+      },
+      "methodology": {
+        "en": "Signed release artifact sizes (lower is better). DSH Feather Android ARM64 is 12.10 MB (-94.6% vs upstream 222.71 MB), including libfeather_extract.so (81.2 KB, 43 SIMD crypto APIs) and ART Baseline Profile.",
+        "zh": "签名发布产物实际大小（越小越轻）。DSH Feather Android ARM64 仅 12.10 MB（较上游 222.71 MB 缩减 94.6%），已包含 libfeather_extract.so（81.2 KB，43 个 SIMD 加密接口）与 ART Baseline Profile。"
+      },
+      "entries": [
+        { "label": { "en": "DSH Feather Android ARM64 (-94.6%)", "zh": "DSH Feather Android ARM64（缩减 94.6%）" }, "value": 12.1, "tier": "native" },
+        { "label": { "en": "DSH Feather Linux x64 Desktop Tarball", "zh": "DSH Feather Linux x64 桌面压缩包" }, "value": 13.78, "tier": "ffi" },
+        { "label": { "en": "Schema-2 Engine-Only Delta Update", "zh": "Schema-2 引擎增量更新包" }, "value": 73.26, "tier": "fast" },
+        { "label": { "en": "Upstream Monolithic Android APK", "zh": "上游全量打包 Android APK" }, "value": 222.71, "tier": "baseline" }
+      ]
+    }
+  ]
+}

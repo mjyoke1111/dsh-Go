@@ -32,6 +32,7 @@ class ChatItemView extends StatelessWidget {
   const ChatItemView({
     super.key,
     required this.item,
+    this.maxContentWidth,
     this.isLastAssistant = false,
     this.running,
     this.isSearchMatch = false,
@@ -42,6 +43,7 @@ class ChatItemView extends StatelessWidget {
   });
 
   final ChatItem item;
+  final double? maxContentWidth;
   final bool isLastAssistant;
   final bool? running;
   final bool isSearchMatch;
@@ -55,6 +57,7 @@ class ChatItemView extends StatelessWidget {
     final Widget child = switch (item) {
       final UserChatItem u => UserBubble(
         item: u,
+        maxContentWidth: maxContentWidth,
         running: running,
         onEdit: onEditUserMessage != null ? () => onEditUserMessage!(u) : null,
         onBranch: onBranchFromItem != null ? () => onBranchFromItem!(u) : null,
@@ -100,122 +103,121 @@ class ChatItemView extends StatelessWidget {
 
 /// Optimistic local echo bubble for a prompt currently in flight or failed.
 class PendingUserMessageBubble extends ConsumerWidget {
-  const PendingUserMessageBubble({super.key, required this.message});
+  const PendingUserMessageBubble({
+    super.key,
+    required this.message,
+    this.maxContentWidth,
+  });
 
   final PendingUserMessage message;
+  final double? maxContentWidth;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.featherColors;
     final hasError = message.error != null && _hasNonWhitespace(message.error!);
     final trimmedText = message.text.trim();
+    final availWidth = math.max(0.0, (maxContentWidth ?? MediaQuery.sizeOf(context).width) - 32.0);
+    final maxWidth = math.min(availWidth * 0.78, 640.0);
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final availWidth = constraints.hasBoundedWidth
-              ? constraints.maxWidth
-              : MediaQuery.sizeOf(context).width;
-          final maxWidth = math.min(availWidth * 0.78, 640.0);
-          return Align(
-            alignment: Alignment.centerRight,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: maxWidth),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  if (message.imageCount > 0 || message.fileCount > 0)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        alignment: WrapAlignment.end,
-                        children: [
-                          if (message.imageCount > 0)
-                            _SentAttachmentTag(
-                              icon: Icons.image_outlined,
-                              label:
-                                  '${message.imageCount} ${message.imageCount == 1 ? 'image' : 'images'}',
-                            ),
-                          if (message.fileCount > 0)
-                            _SentAttachmentTag(
-                              icon: Icons.description_outlined,
-                              label: '${message.fileCount} ${message.fileCount == 1 ? 'file' : 'files'}',
-                            ),
-                        ],
-                      ),
-                    ),
-                  if (trimmedText.isNotEmpty)
-                    Container(
-                      decoration: BoxDecoration(
-                        color: c.userBubble.withValues(alpha: hasError ? 1.0 : 0.82),
-                        borderRadius: BorderRadius.circular(18),
-                        border: hasError
-                            ? Border.all(color: c.danger.withValues(alpha: 0.55), width: 1)
-                            : null,
-                      ),
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                      child: Text(
-                        trimmedText,
-                        style: TextStyle(fontSize: 15, height: 1.55, color: c.ink),
-                      ),
-                    ),
-                  const SizedBox(height: 5),
-                  if (!hasError)
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        SizedBox.square(
-                          dimension: 10,
-                          child: CircularProgressIndicator(strokeWidth: 1.5, color: c.inkMuted),
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: maxWidth),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              if (message.imageCount > 0 || message.fileCount > 0)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    alignment: WrapAlignment.end,
+                    children: [
+                      if (message.imageCount > 0)
+                        _SentAttachmentTag(
+                          icon: Icons.image_outlined,
+                          label:
+                              '${message.imageCount} ${message.imageCount == 1 ? 'image' : 'images'}',
                         ),
-                        const SizedBox(width: 6),
-                        Text('Sending...', style: TextStyle(fontSize: 11.5, color: c.inkMuted)),
-                      ],
-                    )
-                  else
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Text(
-                          message.error!.trim(),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: TextAlign.end,
-                          style: TextStyle(fontSize: 11.5, color: c.danger),
+                      if (message.fileCount > 0)
+                        _SentAttachmentTag(
+                          icon: Icons.description_outlined,
+                          label: '${message.fileCount} ${message.fileCount == 1 ? 'file' : 'files'}',
                         ),
-                        const SizedBox(height: 5),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 4,
-                          alignment: WrapAlignment.end,
-                          children: [
-                            _InlineChipAction(
-                              label: 'Retry',
-                              icon: Icons.refresh_rounded,
-                              color: c.accent,
-                              onTap: () => unawaited(
-                                ref.read(chatProvider.notifier).retryPendingMessage(message.requestId),
-                              ),
-                            ),
-                            _InlineChipAction(
-                              label: 'Dismiss',
-                              icon: Icons.close_rounded,
-                              color: c.inkSecondary,
-                              onTap: () =>
-                                  ref.read(chatProvider.notifier).dismissPendingMessage(message.requestId),
-                            ),
-                          ],
+                    ],
+                  ),
+                ),
+              if (trimmedText.isNotEmpty)
+                Container(
+                  decoration: BoxDecoration(
+                    color: c.userBubble.withValues(alpha: hasError ? 1.0 : 0.82),
+                    borderRadius: BorderRadius.circular(18),
+                    border: hasError
+                        ? Border.all(color: c.danger.withValues(alpha: 0.55), width: 1)
+                        : null,
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  child: Text(
+                    trimmedText,
+                    style: TextStyle(fontSize: 15, height: 1.55, color: c.ink),
+                  ),
+                ),
+              const SizedBox(height: 5),
+              if (!hasError)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox.square(
+                      dimension: 10,
+                      child: CircularProgressIndicator(strokeWidth: 1.5, color: c.inkMuted),
+                    ),
+                    const SizedBox(width: 6),
+                    Text('Sending...', style: TextStyle(fontSize: 11.5, color: c.inkMuted)),
+                  ],
+                )
+              else
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Text(
+                      message.error!.trim(),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.end,
+                      style: TextStyle(fontSize: 11.5, color: c.danger),
+                    ),
+                    const SizedBox(height: 5),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      alignment: WrapAlignment.end,
+                      children: [
+                        _InlineChipAction(
+                          label: 'Retry',
+                          icon: Icons.refresh_rounded,
+                          color: c.accent,
+                          onTap: () => unawaited(
+                            ref.read(chatProvider.notifier).retryPendingMessage(message.requestId),
+                          ),
+                        ),
+                        _InlineChipAction(
+                          label: 'Dismiss',
+                          icon: Icons.close_rounded,
+                          color: c.inkSecondary,
+                          onTap: () =>
+                              ref.read(chatProvider.notifier).dismissPendingMessage(message.requestId),
                         ),
                       ],
                     ),
-                ],
-              ),
-            ),
-          );
-        },
+                  ],
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -269,12 +271,14 @@ class UserBubble extends StatelessWidget {
   const UserBubble({
     super.key,
     required this.item,
+    this.maxContentWidth,
     this.running,
     this.onEdit,
     this.onBranch,
   });
 
   final UserChatItem item;
+  final double? maxContentWidth;
   final bool? running;
   final VoidCallback? onEdit;
   final VoidCallback? onBranch;
@@ -444,69 +448,63 @@ class UserBubble extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.featherColors;
     final hasText = _hasNonWhitespace(item.text);
+    final availWidth = math.max(0.0, (maxContentWidth ?? MediaQuery.sizeOf(context).width) - 32.0);
+    final maxWidth = math.min(availWidth * 0.78, 640.0);
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final availWidth = constraints.hasBoundedWidth
-              ? constraints.maxWidth
-              : MediaQuery.sizeOf(context).width;
-          final maxWidth = math.min(availWidth * 0.78, 640.0);
-          return Align(
-            alignment: Alignment.centerRight,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: maxWidth),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  if (item.images.isNotEmpty || item.files.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        alignment: WrapAlignment.end,
-                        children: [
-                          for (final img in item.images)
-                            _SentAttachmentTag(
-                              icon: Icons.image_outlined,
-                              label: img.name ?? 'image',
-                            ),
-                          for (final file in item.files)
-                            _SentAttachmentTag(
-                              icon: Icons.description_outlined,
-                              label: file.name ?? 'file',
-                            ),
-                        ],
-                      ),
-                    ),
-                  if (hasText)
-                    GestureDetector(
-                      onSecondaryTapUp: (details) => unawaited(
-                        _showContextMenu(context, details.globalPosition),
-                      ),
-                      child: Material(
-                        color: c.userBubble,
-                        borderRadius: BorderRadius.circular(18),
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(18),
-                          onLongPress: () => unawaited(_showActions(context)),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                            child: Text(
-                              item.text.trim(),
-                              style: TextStyle(fontSize: 15, height: 1.55, color: c.ink),
-                            ),
-                          ),
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: maxWidth),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              if (item.images.isNotEmpty || item.files.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    alignment: WrapAlignment.end,
+                    children: [
+                      for (final img in item.images)
+                        _SentAttachmentTag(
+                          icon: Icons.image_outlined,
+                          label: img.name ?? 'image',
+                        ),
+                      for (final file in item.files)
+                        _SentAttachmentTag(
+                          icon: Icons.description_outlined,
+                          label: file.name ?? 'file',
+                        ),
+                    ],
+                  ),
+                ),
+              if (hasText)
+                GestureDetector(
+                  onSecondaryTapUp: (details) => unawaited(
+                    _showContextMenu(context, details.globalPosition),
+                  ),
+                  child: Material(
+                    color: c.userBubble,
+                    borderRadius: BorderRadius.circular(18),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(18),
+                      onLongPress: () => unawaited(_showActions(context)),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                        child: Text(
+                          item.text.trim(),
+                          style: TextStyle(fontSize: 15, height: 1.55, color: c.ink),
                         ),
                       ),
                     ),
-                ],
-              ),
-            ),
-          );
-        },
+                  ),
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -645,12 +643,27 @@ class _AssistantActionStrip extends ConsumerWidget {
     if (runningOverride != null) {
       running = runningOverride!;
       hasLiveTail = false;
-    } else {
+    } else if (isLastAssistant) {
       final state = ref.watch(chatProvider.select((s) => (s.running, s.liveTailItems.isNotEmpty)));
       running = state.$1;
       hasLiveTail = state.$2;
+    } else {
+      running = false;
+      hasLiveTail = false;
     }
     final effectiveLastAssistant = isLastAssistant && !hasLiveTail;
+    final VoidCallback? branchTap;
+    if (onBranch == null || running) {
+      branchTap = null;
+    } else if (!isLastAssistant && runningOverride == null) {
+      branchTap = () {
+        if (!ref.read(chatProvider).running) {
+          onBranch!();
+        }
+      };
+    } else {
+      branchTap = onBranch;
+    }
 
     return Padding(
       padding: const EdgeInsets.only(top: 6),
@@ -670,7 +683,7 @@ class _AssistantActionStrip extends ConsumerWidget {
             _TurnActionButton(
               icon: Icons.call_split_rounded,
               label: 'Branch',
-              onTap: running ? null : onBranch,
+              onTap: branchTap,
             ),
           if (effectiveLastAssistant) const _AssistantTelemetryPill(),
         ],
