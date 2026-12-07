@@ -281,10 +281,26 @@ Future<HostTestResult> _testSshTunnel(
 
   FeatherSshTunnel? tunnel;
   DshConnection? connection;
+  final internalCancel = HostTestCancelToken();
+  cancelToken?.onCancel(internalCancel.cancel);
+  var timedOut = false;
+  final timeoutTimer = Timer(timeout, () {
+    timedOut = true;
+    internalCancel.cancel();
+  });
+
+  HostTestResult timeoutResult([String? detail]) => HostTestResult(
+    ok: false,
+    latency: stopwatch.elapsed,
+    summary: tunnel == null
+        ? 'SSH connection timed out after ${_formatTimeout(timeout)}'
+        : 'SSH connected, but DSH timed out on remote port ${host.remotePort}',
+    detail: detail ?? '$sshUsername@$sshHost:${host.sshPort}',
+  );
 
   try {
     final sshBudget = _remainingBudget(stopwatch, timeout);
-    tunnel = await FeatherSshTunnel.open(
+    final openFuture = FeatherSshTunnel.open(
       host: sshHost,
       port: host.sshPort,
       username: sshUsername,
@@ -293,12 +309,31 @@ Future<HostTestResult> _testSshTunnel(
       remotePort: host.remotePort,
       timeout: sshBudget,
       prefs: prefs,
-      onCancelHook: cancelToken?.onCancel,
-    ).timeout(sshBudget);
+      onCancelHook: internalCancel.onCancel,
+    );
+    unawaited(
+      openFuture.then(
+        (opened) {
+          if (internalCancel.isCancelled && !identical(tunnel, opened)) {
+            unawaited(opened.close().catchError((Object _) {}));
+          }
+        },
+        onError: (Object _) {},
+      ),
+    );
+    tunnel = await openFuture.timeout(
+      sshBudget,
+      onTimeout: () {
+        timedOut = true;
+        internalCancel.cancel();
+        throw TimeoutException('SSH connection timed out', timeout);
+      },
+    );
 
     final activeTunnel = tunnel;
-    cancelToken?.onCancel(() => unawaited(activeTunnel.close()));
+    internalCancel.onCancel(() => unawaited(activeTunnel.close().catchError((Object _) {})));
     if (cancelToken?.isCancelled ?? false) return _cancelledResult(stopwatch);
+    if (timedOut) return timeoutResult();
 
     final httpBudget = _remainingBudget(stopwatch, timeout);
     connection = DshConnection(
@@ -308,12 +343,13 @@ Future<HostTestResult> _testSshTunnel(
       requestTimeout: httpBudget,
     );
     final activeConnection = connection;
-    cancelToken?.onCancel(() => activeConnection.close(force: true));
+    internalCancel.onCancel(() => activeConnection.close(force: true));
 
     final remoteToken = _extractToken(host.remoteToken);
     if (remoteToken != null && remoteToken.isNotEmpty) {
       await activeConnection.login(remoteToken).timeout(_remainingBudget(stopwatch, timeout));
       if (cancelToken?.isCancelled ?? false) return _cancelledResult(stopwatch);
+      if (timedOut) return timeoutResult();
       final elapsed = stopwatch.elapsed;
       return HostTestResult(
         ok: true,
@@ -326,6 +362,7 @@ Future<HostTestResult> _testSshTunnel(
     final healthBudget = _remainingBudget(stopwatch, timeout);
     final health = await activeConnection.checkHealth(timeout: healthBudget).timeout(healthBudget);
     if (cancelToken?.isCancelled ?? false) return _cancelledResult(stopwatch);
+    if (timedOut) return timeoutResult();
     final elapsed = stopwatch.elapsed;
     return switch (health) {
       DshHealth.ok => HostTestResult(
@@ -349,6 +386,7 @@ Future<HostTestResult> _testSshTunnel(
     };
   } on DshException catch (error) {
     if (cancelToken?.isCancelled ?? false) return _cancelledResult(stopwatch);
+    if (timedOut) return timeoutResult(error.message);
     return _formatDshFailure(
       error,
       latency: stopwatch.elapsed,
@@ -358,6 +396,7 @@ Future<HostTestResult> _testSshTunnel(
     );
   } on SSHKeyDecryptError catch (error) {
     if (cancelToken?.isCancelled ?? false) return _cancelledResult(stopwatch);
+    if (timedOut) return timeoutResult(error.message);
     return HostTestResult(
       ok: false,
       latency: stopwatch.elapsed,
@@ -366,6 +405,7 @@ Future<HostTestResult> _testSshTunnel(
     );
   } on SSHKeyDecodeError catch (error) {
     if (cancelToken?.isCancelled ?? false) return _cancelledResult(stopwatch);
+    if (timedOut) return timeoutResult(error.message);
     return HostTestResult(
       ok: false,
       latency: stopwatch.elapsed,
@@ -374,6 +414,7 @@ Future<HostTestResult> _testSshTunnel(
     );
   } on SSHAuthError catch (error) {
     if (cancelToken?.isCancelled ?? false) return _cancelledResult(stopwatch);
+    if (timedOut) return timeoutResult(error.message);
     return HostTestResult(
       ok: false,
       latency: stopwatch.elapsed,
@@ -382,6 +423,7 @@ Future<HostTestResult> _testSshTunnel(
     );
   } on SSHHandshakeError catch (error) {
     if (cancelToken?.isCancelled ?? false) return _cancelledResult(stopwatch);
+    if (timedOut) return timeoutResult(error.message);
     return HostTestResult(
       ok: false,
       latency: stopwatch.elapsed,
@@ -390,6 +432,7 @@ Future<HostTestResult> _testSshTunnel(
     );
   } on SSHDisconnectError catch (error) {
     if (cancelToken?.isCancelled ?? false) return _cancelledResult(stopwatch);
+    if (timedOut) return timeoutResult(error.message);
     return HostTestResult(
       ok: false,
       latency: stopwatch.elapsed,
@@ -398,6 +441,7 @@ Future<HostTestResult> _testSshTunnel(
     );
   } on SSHSocketError catch (error) {
     if (cancelToken?.isCancelled ?? false) return _cancelledResult(stopwatch);
+    if (timedOut) return timeoutResult(error.error.toString());
     final inner = error.error;
     if (inner is SocketException) {
       return _formatSocketFailure(
@@ -414,6 +458,7 @@ Future<HostTestResult> _testSshTunnel(
     );
   } on SSHError catch (error) {
     if (cancelToken?.isCancelled ?? false) return _cancelledResult(stopwatch);
+    if (timedOut) return timeoutResult(error.toString());
     return HostTestResult(
       ok: false,
       latency: stopwatch.elapsed,
@@ -422,6 +467,7 @@ Future<HostTestResult> _testSshTunnel(
     );
   } on SocketException catch (error) {
     if (cancelToken?.isCancelled ?? false) return _cancelledResult(stopwatch);
+    if (timedOut) return timeoutResult(error.message);
     return _formatSocketFailure(
       error,
       latency: stopwatch.elapsed,
@@ -429,16 +475,10 @@ Future<HostTestResult> _testSshTunnel(
     );
   } on TimeoutException catch (error) {
     if (cancelToken?.isCancelled ?? false) return _cancelledResult(stopwatch);
-    return HostTestResult(
-      ok: false,
-      latency: stopwatch.elapsed,
-      summary: tunnel == null
-          ? 'SSH connection timed out after ${_formatTimeout(timeout)}'
-          : 'SSH connected, but DSH timed out on remote port ${host.remotePort}',
-      detail: error.message ?? '$sshUsername@$sshHost:${host.sshPort}',
-    );
+    return timeoutResult(error.message);
   } on Object catch (error) {
     if (cancelToken?.isCancelled ?? false) return _cancelledResult(stopwatch);
+    if (timedOut) return timeoutResult();
     return HostTestResult(
       ok: false,
       latency: stopwatch.elapsed,
@@ -446,6 +486,8 @@ Future<HostTestResult> _testSshTunnel(
       detail: error.toString(),
     );
   } finally {
+    timeoutTimer.cancel();
+    internalCancel.cancel();
     stopwatch.stop();
     connection?.close(force: true);
     if (tunnel != null) {

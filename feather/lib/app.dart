@@ -7,6 +7,7 @@ import 'runtime/engine_hibernate.dart';
 import 'state/chat_state.dart';
 import 'state/connection_state.dart';
 import 'state/drafts_state.dart';
+import 'state/sessions_state.dart';
 import 'state/settings_state.dart';
 import 'theme/feather_theme.dart';
 import 'ui/chat/chat_page.dart';
@@ -44,6 +45,8 @@ class _FeatherAppState extends ConsumerState<FeatherApp> with WidgetsBindingObse
       unawaited(ref.read(connectionProvider.notifier).onAppResumed());
     } else if (state == AppLifecycleState.paused) {
       unawaited(ref.read(draftsProvider.notifier).flushNow());
+      unawaited(ref.read(chatProvider.notifier).flushCacheNow());
+      unawaited(ref.read(sessionsProvider.notifier).flushCacheNow());
       PaintingBinding.instance.imageCache.clear();
     } else if (state == AppLifecycleState.hidden || state == AppLifecycleState.detached) {
       PaintingBinding.instance.imageCache.clear();

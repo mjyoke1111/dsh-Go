@@ -6,11 +6,11 @@
 
 <p align="center">
   <b>Inspired by DeepSeek Harness</b><br>
-  12.42 MB 极致轻量的 Android 移动客户端：官方 DeepSeek / DSH Desktop 风格界面、内置 55.1 KB 原生 C/JNI Zstandard 多线程解压引擎的 SHA-256 校验本机 Linux / Node.js / DSH 运行时（`r16`，实测 `2.82s` / `272.6 MiB/s` 解压完整 31,602 项 rootfs），以及 Keystore 加密 + TOFU 校验的 SSH Tunnel / Direct HTTP 远程连接。
+  12.49 MB 极致轻量的 Android 移动客户端：官方 DeepSeek / DSH Desktop 风格界面、内置 55.2 KB 原生 C/JNI Zstandard 多线程解压引擎的 SHA-256 校验本机 Linux / Node.js / DSH 运行时（`r16`，实测 `2.82s` / `272.6 MiB/s` 解压完整 31,602 项 rootfs），以及 Keystore 加密 + TOFU 校验的 SSH Tunnel / Direct HTTP 远程连接。
 </p>
 
 <p align="center">
-  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="APK 12.42 MB (-94.4%)" src="https://img.shields.io/badge/APK-12.42%20MB%20(-94.4%25)-415FF2?style=flat-square&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="APK 12.49 MB (-94.4%)" src="https://img.shields.io/badge/APK-12.49%20MB%20(-94.4%25)-415FF2?style=flat-square&labelColor=1F2937"></a>
   <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="Android 8+" src="https://img.shields.io/badge/Android-8%2B%20arm64-0F766E?style=flat-square&logo=android&logoColor=white&labelColor=1F2937"></a>
   <a href="feather/android/app/src/main/AndroidManifest.xml"><img alt="6 Minimal Permissions" src="https://img.shields.io/badge/%E6%9D%83%E9%99%90-6%20%E9%A1%B9%E6%9C%80%E5%B0%8F%E9%9B%86-15803D?style=flat-square&labelColor=1F2937"></a>
   <a href="LICENSE"><img alt="许可证 AGPL-3.0" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-AGPL--3.0-0F766E?style=flat-square&labelColor=1F2937"></a>
@@ -25,21 +25,21 @@
 
 | 维度 | 上游基线 (`app/`) | DSH Feather v2 (`feather/`) |
 | --- | --- | --- |
-| Release APK 体积 | `222.71 MB` | **`12.42 MB`（相比上游减少 94.4%；移除 `image_picker` 与重复字体，新增 55.1 KB 原生 Zstd 解压器与 ART Baseline Profile，较 v2.3.0 更轻）** |
+| Release APK 体积 | `222.71 MB` | **`12.49 MB`（相比上游减少 94.4%；内置 55.2 KB 原生 Zstd 解压器与 ART Baseline Profile，1,300 项全栈自动化测试验证）** |
 | Android 权限数量 | 含无障碍 / 悬浮窗 / 语音 / 相机 / 存储等 | **仅 6 项最小权限（Play Protect 友好）** |
 | 本机 Linux / Node / DSH 运行时 | 打包进 APK | **按需下载 `runtime-arm64-v8a-r16`（`.tar.zst` Zstandard + HTTP Range 断点续传 + SHA-256 强校验）** |
 | 签名与升级 | 开发版临时密钥 | **持久化 Release Keystore（跨版本无缝覆盖升级）** |
 | 界面风格 | 拟物玻璃 + 桌宠 + 语音 | **官方 DeepSeek / DSH Desktop 极简平面风格** |
 
-- **12.42 MB 极简安装包（`-94.4%`）与按需 `r16` Zstandard 本机运行时**：
-  - APK 仅内置 5 个总计约 `0.25 MB` 的 PRoot / Tawcroot 辅助二进制与 **`55.1 KB` 压缩体积的 16 KB 对齐原生 C/JNI Zstd+Tar 解压器（`libfeather_extract.so`）**；移除 `image_picker`（统一由 `file_picker` 处理图片选择）与重复 `JetBrainsMono-Regular.ttf`（复用 `gpt_markdown` 内置字体），开启 Dart `--obfuscate --split-debug-info`、R8 全量优化与 ART Baseline Profile（`baseline.prof`）。
+- **12.49 MB 极简安装包（`-94.4%`）与按需 `r16` Zstandard 本机运行时**：
+  - APK 仅内置 5 个总计约 `0.25 MB` 的 PRoot / Tawcroot 辅助二进制与 **`55.2 KB` 压缩体积的 16 KB 对齐原生 C/JNI Zstd+Tar 解压器（`libfeather_extract.so`）**；移除 `image_picker`（统一由 `file_picker` 处理图片选择）与重复 `JetBrainsMono-Regular.ttf`（复用 `gpt_markdown` 内置字体），开启 Dart `--obfuscate --split-debug-info`、R8 全量优化与 ART Baseline Profile（`baseline.prof`）。
   - 需要本机运行 Agent 时，一键按需拉取固定版本 **`runtime-arm64-v8a-r16`**（`164.73 MiB` `rootfs-arm64-v8a.tar.zst`，Ubuntu 24.04 + Node.js 24.22.1 + DSH CLI + 3 项上游 LLM SSE 修复），支持 **HTTP `Range` 分段并行续传**与 **manifest + rootfs 双重 SHA-256 校验**；`zstd -dc` 实测较 `xz -dc` 解压提速 **`6.16×`**，原生 C 解压器实测仅用 **`2.82s`（`272.6 MiB/s`）** 解压完整 `805.9 MB / 31,602` 项真实 `r16` rootfs（`aarch64` 合成压测达 `209.3 MiB/s` / `44,745 files/s`）。若只连接远程服务器，则无需下载任何本机运行时。
 - **Play Protect 友好的 6 项最小权限审计**：
   - 彻底移除无障碍服务（Accessibility）、悬浮窗（Overlay）、手机操控、相机、麦克风、位置及媒体/存储读取权限，并通过 `tools:node="remove"` 阻止第三方插件隐式合并敏感权限。
   - 最终清单严格仅包含 6 项必要权限：`INTERNET`、`ACCESS_NETWORK_STATE`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_SPECIAL_USE`、`POST_NOTIFICATIONS`、`WAKE_LOCK`。
 - **官方 DeepSeek / DSH Desktop 风格日常体验**：
   - **克制冷静的平面视觉**：哑光纯纸浅色（`#FFFFFF` / `#F7F8FA`）与深炭黑（`#13151A` / `#1A1D24`）双主题、1px 锐利分隔线、零模糊/阴影、零开屏等待，启动直入对话画布。
-  - **高频效率工具（v2.4.0 Desktop-Class Power UX）**：输入框旁一键 **`DeepThink`** 深度思考切换胶囊、**0ms 乐观消息即显**、**按会话自动持久化草稿**、**全屏可缩放代码查看器（`A-`/`A+` + 行号槽 + 双向滚动 + 一键复制）**、**全局本地缓存内容搜索与命中摘要**、**内置与自定义 Prompt 模板（空态快捷胶囊 + `/templates`）**、**实时性能与诊断页（`/perf`：原生解压器状态、语法缓存命中率、Node 24 编译缓存清理与 SSH TOFU 指纹管理）**、扩展 **`/` 斜杠命令面板**（`/templates`、`/perf`、`/export`、`/logs`）、**对话内搜索跳转**、**重新生成 / 编辑重发 / 分支对话**、实时 **TTFT · tok/s 与紧凑 Token 遥测**、顶部可折叠 **`Tasks`** 任务条、悬浮回底 `↓` 与可开关触觉反馈。
+  - **高频效率工具（v2.5.0 Desktop-Class Power UX & WCAG AA）**：输入框旁一键 **`DeepThink`** 深度思考切换胶囊、**0ms 乐观消息即显**、**按主机隔离持久化草稿**、**可搜索模型选择器**、**可编辑自定义 Provider**、**全屏可缩放 + 自动换行代码查看器（`A-`/`A+` + `Wrap` + 行号槽 + 一键复制）**、**思考块一键复制与展开状态保留**、**全局本地缓存内容搜索与命中摘要**、**内置与自定义 Prompt 模板（空态快捷胶囊 + `/templates`）**、**实时性能与诊断页（`/perf`：原生解压器状态、语法缓存命中率、Node 24 编译缓存清理与 SSH TOFU 指纹管理）**、**实时可刷新引擎日志页**、扩展 **`/` 斜杠命令面板**（`/templates`、`/perf`、`/export`、`/logs`）、**对话内搜索多轮精准跳转与加载历史零跳动**、**重新生成 / 编辑重发 / 分支对话**、实时 **TTFT · tok/s 与紧凑 Token 遥测**、硬件键盘快捷键（`Ctrl/Cmd+Enter`、`Esc`）与 **320px 小屏 + WCAG AA 暗/浅色高对比度适配**。
   - **完整 Agent 工作流**：支持模型与推理强度切换、流式思考折叠块、工具调用卡片、敏感命令审批与交互式提问、图片与文件附件上传以及历史消息分页加载。
 - **SSH Tunnel 与 Direct HTTP 远程主机**：
   - 内置纯 Dart `dartssh2` SSH 端口转发（支持密码与 PEM 私钥导入）及 Direct HTTP/WS 直连。
@@ -54,7 +54,7 @@
 
 系统要求：**Android 8.0（API 26）及以上**，64 位 **`arm64-v8a`** 设备。
 
-1. 前往 [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases) 下载最新正式版本（如 `v2.4.0`）的 `dsh-feather-v<version>-android-arm64.apk` 及 `SHA256SUMS.txt` 校验文件。
+1. 前往 [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases) 下载最新正式版本（如 `v2.5.0`）的 `dsh-feather-v<version>-android-arm64.apk` 及 `SHA256SUMS.txt` 校验文件。
 2. 应用包名为 `io.github.mjyoke1111.dsh_feather`（应用名 `DSH Feather`），使用持久化 Release 密钥签名，可直接覆盖升级并可与官方 DSH Go 共存。
 3. 打开应用即可：
    - **远程模式**：点击顶部主机栏或「Connect Remote / SSH Host」，填写 Direct HTTP / Launch URL 或 SSH Tunnel 参数，点击 **Test Connection** 验证通过后保存即可对话；

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -43,13 +44,33 @@ class EngineHostControlSheet extends ConsumerWidget {
     final c = context.featherColors;
     final hostsState = ref.watch(hostsProvider);
     final runtime = ref.watch(runtimeStatusProvider);
-    final isConnected = ref.watch(connectionProvider.select((conn) => conn.isConnected));
+    final (connPhase, isConnected, connError) = ref.watch(
+      connectionProvider.select((conn) => (conn.phase, conn.isConnected, conn.errorMessage)),
+    );
+    final isConnecting = connPhase == ConnectionPhase.connecting;
     final hibernated = ref.watch(engineHibernatedProvider);
     final host = hostsState.activeHost;
+    final runtimeError = host.isLocal ? runtime.errorMessage?.trim() : null;
+    final activeError = (runtimeError != null && runtimeError.isNotEmpty)
+        ? runtimeError
+        : (connError?.trim().isNotEmpty == true ? connError!.trim() : null);
+    final busyLabel = host.isLocal
+        ? switch (runtime.phase) {
+            RuntimePhase.starting => 'Starting...',
+            RuntimePhase.stopping => 'Stopping...',
+            _ => null,
+          }
+        : null;
 
-    return ConstrainedBox(
-      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.78),
-      child: Column(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final screenHeight = MediaQuery.sizeOf(context).height;
+        final maxSheetHeight = constraints.hasBoundedHeight
+            ? math.min(constraints.maxHeight, screenHeight * 0.78)
+            : screenHeight * 0.78;
+        return ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: math.max(0.0, maxSheetHeight)),
+          child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -57,8 +78,14 @@ class EngineHostControlSheet extends ConsumerWidget {
             padding: const EdgeInsets.fromLTRB(16, 14, 10, 12),
             child: Row(
               children: [
-                Text('Host & Engine', style: Theme.of(context).textTheme.titleMedium),
-                const Spacer(),
+                Expanded(
+                  child: Text(
+                    'Host & Engine',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                ),
                 IconButton(
                   tooltip: 'Close',
                   onPressed: () => Navigator.of(context).pop(),
@@ -105,6 +132,53 @@ class EngineHostControlSheet extends ConsumerWidget {
                             Text(runtime.detail!, style: FeatherStyle.mono(fontSize: 11, color: c.inkSecondary)),
                           ],
                         ],
+                        if (busyLabel != null) ...[
+                          const SizedBox(height: 10),
+                          Row(
+                            children: [
+                              SizedBox.square(
+                                dimension: 14,
+                                child: CircularProgressIndicator(strokeWidth: 1.8, color: c.accent),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  busyLabel,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: c.inkSecondary),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                        if (activeError != null) ...[
+                          const SizedBox(height: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                            decoration: BoxDecoration(
+                              color: c.danger.withValues(alpha: 0.08),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: c.danger.withValues(alpha: 0.3), width: 1),
+                            ),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 1),
+                                  child: Icon(Icons.error_outline_rounded, size: 14, color: c.danger),
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    activeError,
+                                    style: TextStyle(fontSize: 12, height: 1.35, color: c.danger),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 10),
                         Wrap(
                           spacing: 8,
@@ -146,10 +220,21 @@ class EngineHostControlSheet extends ConsumerWidget {
                                 ),
                             ] else ...[
                               FilledButton(
-                                onPressed: () => unawaited(ref.read(connectionProvider.notifier).reconnect()),
-                                child: Text(isConnected ? 'Reconnect' : 'Connect'),
+                                onPressed: isConnecting
+                                    ? null
+                                    : () => unawaited(ref.read(connectionProvider.notifier).reconnect()),
+                                child: Text(
+                                  isConnecting
+                                      ? 'Connecting...'
+                                      : (isConnected ? 'Reconnect' : 'Connect'),
+                                ),
                               ),
-                              if (isConnected)
+                              if (isConnecting)
+                                OutlinedButton(
+                                  onPressed: () => unawaited(ref.read(connectionProvider.notifier).disconnect()),
+                                  child: const Text('Cancel'),
+                                )
+                              else if (isConnected)
                                 OutlinedButton(
                                   onPressed: () => unawaited(ref.read(connectionProvider.notifier).disconnect()),
                                   child: const Text('Disconnect'),
@@ -189,7 +274,7 @@ class EngineHostControlSheet extends ConsumerWidget {
                                         ? Icons.check_circle_rounded
                                         : Icons.circle_outlined,
                                     size: 17,
-                                    color: hostsState.hosts[i].id == hostsState.activeHostId ? c.accent : c.border,
+                                    color: hostsState.hosts[i].id == hostsState.activeHostId ? c.accent : c.inkMuted,
                                   ),
                                   const SizedBox(width: 10),
                                   Expanded(
@@ -209,7 +294,11 @@ class EngineHostControlSheet extends ConsumerWidget {
                     ),
                   ),
                   const SizedBox(height: 10),
-                  Row(
+                  Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 8,
+                    runSpacing: 4,
                     children: [
                       TextButton.icon(
                         onPressed: () {
@@ -219,7 +308,6 @@ class EngineHostControlSheet extends ConsumerWidget {
                         icon: const Icon(Icons.add_rounded, size: 17),
                         label: const Text('Add Host'),
                       ),
-                      const Spacer(),
                       TextButton(
                         onPressed: () {
                           Navigator.of(context).pop();
@@ -235,6 +323,8 @@ class EngineHostControlSheet extends ConsumerWidget {
           ),
         ],
       ),
+        );
+      },
     );
   }
 }

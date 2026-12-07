@@ -114,7 +114,7 @@ Java_io_github_mjyoke1111_dsh_1feather_runtime_NativeExtractor_nativeExtractZstd
 
     feather_extract_options_t opts;
     opts.worker_threads = (int)workers;
-    opts.progress_interval_bytes = 1024u * 1024u;
+    opts.progress_interval_bytes = 512u * 1024u;
     opts.progress_cb = jni_progress_trampoline;
     opts.progress_user_data = &progress_ctx;
 

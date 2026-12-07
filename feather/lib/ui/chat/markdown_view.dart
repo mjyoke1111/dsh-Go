@@ -180,6 +180,8 @@ abstract final class FeatherSyntaxCache {
 
   static final Map<(String, Brightness, String), TextSpan> _entries =
       <(String, Brightness, String), TextSpan>{};
+  static final Map<(String, Brightness, String), TextSpan> _styledCache =
+      <(String, Brightness, String), TextSpan>{};
 
   /// Live telemetry counters for [DiagnosticsController] and unit tests.
   static int hits = 0;
@@ -193,6 +195,7 @@ abstract final class FeatherSyntaxCache {
   /// Clears all cached syntax-highlighted spans (called on memory pressure and tests).
   static void clear() {
     _entries.clear();
+    _styledCache.clear();
     hits = 0;
     misses = 0;
   }
@@ -215,8 +218,32 @@ abstract final class FeatherSyntaxCache {
     _entries.remove(key);
     _entries[key] = span;
     if (_entries.length > capacity) {
-      _entries.remove(_entries.keys.first);
+      final evicted = _entries.keys.first;
+      _entries.remove(evicted);
+      _styledCache.remove(evicted);
     }
+  }
+
+  static TextSpan _applyBaseStyle(
+    (String, Brightness, String) key,
+    TextSpan tokenSpan,
+    TextStyle baseStyle,
+  ) {
+    if (tokenSpan.style == baseStyle) return tokenSpan;
+    final prevStyled = _styledCache[key];
+    if (prevStyled != null &&
+        prevStyled.style == baseStyle &&
+        identical(prevStyled.children, tokenSpan.children) &&
+        prevStyled.text == tokenSpan.text) {
+      return prevStyled;
+    }
+    final styled = TextSpan(
+      text: tokenSpan.text,
+      children: tokenSpan.children,
+      style: baseStyle,
+    );
+    _styledCache[key] = styled;
+    return styled;
   }
 
   static TextSpan highlight({
@@ -227,11 +254,13 @@ abstract final class FeatherSyntaxCache {
   }) {
     final key = keyFor(lang, brightness, code);
     final cached = get(key);
-    if (cached != null) return cached;
+    if (cached != null) return _applyBaseStyle(key, cached, baseStyle);
 
-    TextSpan span;
+    // Store style-independent token spans so zooming in fullscreen never
+    // leaks font size or typography into inline code blocks.
+    TextSpan tokenSpan;
     if (!_ensureLanguageRegistered(lang)) {
-      span = TextSpan(text: code, style: baseStyle);
+      tokenSpan = TextSpan(text: code);
     } else {
       try {
         final result = _highlight.highlight(code: code, language: lang);
@@ -241,36 +270,28 @@ abstract final class FeatherSyntaxCache {
         );
         result.render(renderer);
         final rendered = renderer.span;
-        span = rendered != null
-            ? TextSpan(style: baseStyle, children: [rendered])
-            : TextSpan(text: code, style: baseStyle);
+        tokenSpan = rendered != null ? TextSpan(children: [rendered]) : TextSpan(text: code);
       } catch (_) {
-        span = TextSpan(text: code, style: baseStyle);
+        tokenSpan = TextSpan(text: code);
       }
     }
-    put(key, span);
-    return span;
+    put(key, tokenSpan);
+    return _applyBaseStyle(key, tokenSpan, baseStyle);
   }
 
   /// Returns a syntax-highlighted [TextSpan] styled with [baseStyle], reusing
-  /// cached token spans in O(1) when zooming font sizes in fullscreen view.
+  /// cached style-independent token spans in O(1) when zooming font sizes.
   static TextSpan highlightWithStyle({
     required String lang,
     required Brightness brightness,
     required String code,
     required TextStyle baseStyle,
   }) {
-    final cached = highlight(
+    return highlight(
       lang: lang,
       brightness: brightness,
       code: code,
       baseStyle: baseStyle,
-    );
-    if (cached.style == baseStyle) return cached;
-    return TextSpan(
-      text: cached.text,
-      children: cached.children,
-      style: baseStyle,
     );
   }
 }
@@ -308,14 +329,6 @@ class FeatherMarkdownView extends StatefulWidget {
     if (token == null || token.isEmpty) return null;
     final mapped = _languageAliases[token] ?? token;
     return _languageLoaders.containsKey(mapped) ? mapped : null;
-  }
-
-  static void _onLinkTap(String url, String title) {
-    final uri = Uri.tryParse(url.trim());
-    if (uri == null) return;
-    final scheme = uri.scheme.toLowerCase();
-    if (scheme != 'http' && scheme != 'https' && scheme != 'mailto') return;
-    unawaited(launchUrl(uri, mode: LaunchMode.externalApplication));
   }
 
   static Widget _codeBuilder(BuildContext context, String name, String code, bool closed) {
@@ -443,6 +456,31 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
     }
   }
 
+  void _handleLinkTap(String url, String title) {
+    unawaited(_openMarkdownUrl(url));
+  }
+
+  Future<void> _openMarkdownUrl(String url) async {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null) return;
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https' && scheme != 'mailto') return;
+    try {
+      final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!launched && mounted) {
+        ScaffoldMessenger.maybeOf(context)
+          ?..hideCurrentSnackBar()
+          ..showSnackBar(const SnackBar(content: Text('Could not open link.')));
+      }
+    } on Object {
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)
+          ?..hideCurrentSnackBar()
+          ..showSnackBar(const SnackBar(content: Text('Could not open link.')));
+      }
+    }
+  }
+
   GptMarkdown _buildMarkdown(String data, TextStyle bodyStyle, {required bool live}) {
     return GptMarkdown(
       data,
@@ -451,7 +489,7 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
       isStreaming: false,
       animation: GptMarkdownAnimation.none,
       blockAnimation: GptMarkdownBlockAnimation.none,
-      onLinkTap: FeatherMarkdownView._onLinkTap,
+      onLinkTap: _handleLinkTap,
       codeBuilder: FeatherMarkdownView._codeBuilder,
       checkboxBuilder: FeatherMarkdownView._checkboxBuilder,
     );
@@ -583,6 +621,7 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
   String? _cachedCode;
   String? _cachedLanguage;
   Brightness? _cachedBrightness;
+  Color? _cachedInkColor;
   bool? _cachedDeferred;
   String _cachedLabel = 'text';
 
@@ -622,6 +661,7 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
         _cachedCode == code &&
         _cachedLanguage == widget.language &&
         _cachedBrightness == _brightness &&
+        _cachedInkColor == _inkColor &&
         _cachedDeferred == deferred) {
       return;
     }
@@ -634,6 +674,7 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
     _cachedCode = code;
     _cachedLanguage = widget.language;
     _cachedBrightness = _brightness;
+    _cachedInkColor = _inkColor;
     _cachedDeferred = deferred;
 
     final baseStyle = FeatherStyle.mono(fontSize: 12.5, height: 1.5, color: _inkColor);

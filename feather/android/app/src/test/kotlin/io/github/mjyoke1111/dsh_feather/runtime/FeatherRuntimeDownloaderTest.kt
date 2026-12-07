@@ -454,6 +454,11 @@ class FeatherRuntimeDownloaderTest {
         val progressSeen = CountDownLatch(1)
         val receivedRanges = CopyOnWriteArrayList<String?>()
 
+        val singleAttemptDownloader = FeatherRuntimeDownloader(
+            maxRetries = 1,
+            retryBaseDelayMs = 1L,
+        )
+
         withServer(
             configure = { server ->
                 server.createContext("/rootfs.tar.xz") { exchange ->
@@ -479,7 +484,7 @@ class FeatherRuntimeDownloaderTest {
             },
         ) { baseUrl ->
             assertThrows(IOException::class.java) {
-                downloader.downloadFile(
+                singleAttemptDownloader.downloadFile(
                     urlString = "$baseUrl/rootfs.tar.xz",
                     targetFile = target,
                     expectedSha256 = expectedSha,
@@ -497,7 +502,7 @@ class FeatherRuntimeDownloaderTest {
             assertTrue("Expected partial file > 0 bytes after drop, got $savedBytes", savedBytes > 0L)
             assertTrue("Expected partial file < payload size, got $savedBytes", savedBytes < payload.size.toLong())
 
-            downloader.downloadFile(
+            singleAttemptDownloader.downloadFile(
                 urlString = "$baseUrl/rootfs.tar.xz",
                 targetFile = target,
                 expectedSha256 = expectedSha,
@@ -917,8 +922,11 @@ class FeatherRuntimeDownloaderTest {
         val staging = File(tempDir, "staging-missing-native")
         val invoked = AtomicBoolean(false)
 
-        // JVM unit test host does not load Android's arm64 libfeather_extract.so.
-        assertFalse(NativeExtractor.isAvailable)
+        // When the host JNI library is absent (e.g. non-Linux host), loadError must be populated;
+        // regardless of host JNI availability, injected nativeAvailable={ false } tests the error path.
+        if (!NativeExtractor.isAvailable) {
+            assertNotNull(NativeExtractor.loadError)
+        }
 
         val err = assertThrows(IOException::class.java) {
             downloader.extractArchive(

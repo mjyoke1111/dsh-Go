@@ -31,10 +31,13 @@ Future<void> main() async {
 
   final results = await Future.wait<Object?>([
     SharedPreferences.getInstance(),
-    MethodChannelRuntimeBridge().getStatus().then<RuntimeStatus?>(
-      (status) => status,
-      onError: (Object _) => null,
-    ),
+    MethodChannelRuntimeBridge()
+        .getStatus()
+        .timeout(const Duration(seconds: 2))
+        .then<RuntimeStatus?>(
+          (status) => status,
+          onError: (Object _) => null,
+        ),
   ]);
   final prefs = results[0]! as SharedPreferences;
   final initialStatus = results[1] as RuntimeStatus?;

@@ -168,14 +168,24 @@ class FeatherDiagnosticsState {
 
 /// Riverpod controller powering `DiagnosticsPage` and `/perf` maintenance actions.
 class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
-  int _generation = 0;
+  int _readGen = 0;
+  int _actionGen = 0;
+  int _compileCacheClearedGen = 0;
   int _refreshCount = 0;
+  bool _refreshing = false;
+  bool _purgingCompileCache = false;
+
+  bool get _isBusy => _refreshing || _purgingCompileCache;
 
   @override
   FeatherDiagnosticsState build() {
-    _generation = 0;
+    _readGen = 0;
+    _actionGen = 0;
+    _compileCacheClearedGen = 0;
     _refreshCount = 0;
-    final initial = _snapshotLocal(loading: false);
+    _refreshing = false;
+    _purgingCompileCache = false;
+    final initial = _snapshotLocal(loading: false, allowInitChat: false);
     Future<void>.microtask(() {
       if (!ref.mounted || _refreshCount > 0) return;
       unawaited(refresh());
@@ -183,25 +193,47 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
     return initial;
   }
 
+  /// Clears [FeatherDiagnosticsState.lastActionMessage].
+  void clearActionMessage() {
+    if (state.lastActionMessage == null) return;
+    state = state.copyWith(clearLastActionMessage: true);
+  }
+
   /// Refreshes native runtime metrics and all in-process cache / SSH stats.
   Future<void> refresh() async {
     _refreshCount++;
-    final gen = ++_generation;
+    final readGen = ++_readGen;
+    final actionGenAtStart = _actionGen;
+    _refreshing = true;
     state = _snapshotLocal(
       loading: true,
       native: state.native,
       lastActionMessage: state.lastActionMessage,
     );
 
-    final raw = await ref.read(diagnosticsBridgeProvider).fetchDiagnostics();
-    if (!ref.mounted || gen != _generation) return;
+    try {
+      final raw = await ref.read(diagnosticsBridgeProvider).fetchDiagnostics();
+      if (!ref.mounted || readGen != _readGen) return;
 
-    final parsed = raw == null ? null : RuntimeDiagnostics.fromMap(raw);
-    state = _snapshotLocal(
-      loading: false,
-      native: parsed,
-      lastActionMessage: state.lastActionMessage,
-    );
+      var parsed = raw == null ? null : RuntimeDiagnostics.fromMap(raw);
+      if (parsed != null && _compileCacheClearedGen > actionGenAtStart) {
+        parsed = parsed.copyWith(compileCacheBytes: 0, compileCacheFiles: 0);
+      }
+      _refreshing = false;
+      state = _snapshotLocal(
+        loading: _isBusy,
+        native: parsed,
+        lastActionMessage: state.lastActionMessage,
+      );
+    } on Object {
+      if (!ref.mounted || readGen != _readGen) return;
+      _refreshing = false;
+      state = _snapshotLocal(
+        loading: _isBusy,
+        native: state.native,
+        lastActionMessage: state.lastActionMessage,
+      );
+    }
   }
 
   /// Clears in-memory LRU transcript cache and `FeatherSyntaxCache`.
@@ -214,7 +246,7 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
     FeatherSyntaxCache.clear();
     if (!ref.mounted) return;
     state = _snapshotLocal(
-      loading: state.loading,
+      loading: _isBusy,
       native: state.native,
       lastActionMessage: 'Cleared in-memory transcript and syntax caches.',
     );
@@ -222,31 +254,50 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
 
   /// Deletes the on-device Node 24 compile cache via native bridge.
   Future<void> purgeCompileCache() async {
-    final gen = ++_generation;
-    final freed = await ref.read(diagnosticsBridgeProvider).clearCompileCache();
-    if (!ref.mounted || gen != _generation) return;
-
-    if (freed == null) {
-      state = _snapshotLocal(
-        loading: false,
-        native: state.native,
-        lastActionMessage: 'Compile cache is only available on the Android runtime.',
-      );
-      return;
-    }
-
-    final updatedNative = state.native?.copyWith(
-      compileCacheBytes: 0,
-      compileCacheFiles: 0,
-    );
-    final message = freed > 0
-        ? 'Cleared Node compile cache (${formatDiagnosticsBytes(freed)} freed).'
-        : 'Node compile cache was already empty.';
+    final actionGen = ++_actionGen;
+    _purgingCompileCache = true;
     state = _snapshotLocal(
-      loading: false,
-      native: updatedNative,
-      lastActionMessage: message,
+      loading: true,
+      native: state.native,
+      lastActionMessage: state.lastActionMessage,
     );
+
+    try {
+      final freed = await ref.read(diagnosticsBridgeProvider).clearCompileCache();
+      if (!ref.mounted || actionGen != _actionGen) return;
+
+      _purgingCompileCache = false;
+      if (freed == null) {
+        state = _snapshotLocal(
+          loading: _isBusy,
+          native: state.native,
+          lastActionMessage: 'Compile cache is only available on the Android runtime.',
+        );
+        return;
+      }
+
+      _compileCacheClearedGen = actionGen;
+      final updatedNative = state.native?.copyWith(
+        compileCacheBytes: 0,
+        compileCacheFiles: 0,
+      );
+      final message = freed > 0
+          ? 'Cleared Node compile cache (${formatDiagnosticsBytes(freed)} freed).'
+          : 'Node compile cache was already empty.';
+      state = _snapshotLocal(
+        loading: _isBusy,
+        native: updatedNative,
+        lastActionMessage: message,
+      );
+    } on Object {
+      if (!ref.mounted || actionGen != _actionGen) return;
+      _purgingCompileCache = false;
+      state = _snapshotLocal(
+        loading: _isBusy,
+        native: state.native,
+        lastActionMessage: 'Failed to clear Node compile cache.',
+      );
+    }
   }
 
   /// Removes a single TOFU-pinned SSH host key by `host:port`.
@@ -256,7 +307,7 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
     await removeKnownSshHost(prefs, hostPort);
     if (!ref.mounted) return;
     state = _snapshotLocal(
-      loading: state.loading,
+      loading: _isBusy,
       native: state.native,
       lastActionMessage: 'Removed pinned SSH host $hostPort.',
     );
@@ -269,7 +320,7 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
     await clearKnownSshHosts(prefs);
     if (!ref.mounted) return;
     state = _snapshotLocal(
-      loading: state.loading,
+      loading: _isBusy,
       native: state.native,
       lastActionMessage: 'Cleared all pinned SSH host keys.',
     );
@@ -279,13 +330,14 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
     required bool loading,
     RuntimeDiagnostics? native,
     String? lastActionMessage,
+    bool allowInitChat = true,
   }) {
     final prefs = _tryReadPrefs();
     final knownHosts = prefs == null ? const <KnownSshHost>[] : listKnownSshHosts(prefs);
     return FeatherDiagnosticsState(
       loading: loading,
       native: native,
-      memoryTranscriptCount: _readMemoryTranscriptCount(),
+      memoryTranscriptCount: _readMemoryTranscriptCount(allowInitChat: allowInitChat),
       syntaxCacheEntries: FeatherSyntaxCache.length,
       syntaxCacheHits: FeatherSyntaxCache.hits,
       syntaxCacheMisses: FeatherSyntaxCache.misses,
@@ -304,8 +356,11 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
     }
   }
 
-  int _readMemoryTranscriptCount() {
+  int _readMemoryTranscriptCount({bool allowInitChat = true}) {
     try {
+      if (!allowInitChat && !ref.read(chatProvider.exists)) {
+        return 0;
+      }
       return ref.read(chatProvider.notifier).memoryCacheCount;
     } on Object {
       return 0;

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
@@ -31,9 +32,18 @@ class ModelPickerSheet extends ConsumerStatefulWidget {
 }
 
 class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
+  final TextEditingController _searchController = TextEditingController();
+  String _searchQuery = '';
   bool _refreshing = false;
   bool _selecting = false;
+  String? _selectingModelKey;
   String? _localError;
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
 
   Future<void> _refresh() async {
     if (_refreshing) return;
@@ -58,6 +68,7 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
     if (_selecting) return false;
     setState(() {
       _selecting = true;
+      _selectingModelKey = '$provider::$model';
       _localError = null;
     });
     try {
@@ -71,7 +82,12 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
       if (mounted) setState(() => _localError = '$e');
       return false;
     } finally {
-      if (mounted) setState(() => _selecting = false);
+      if (mounted) {
+        setState(() {
+          _selecting = false;
+          _selectingModelKey = null;
+        });
+      }
     }
   }
 
@@ -103,210 +119,344 @@ class _ModelPickerSheetState extends ConsumerState<ModelPickerSheet> {
     final activeModelId = currentModel ?? catalog?.defaultSelection?.model;
     final activeEffort = currentReasoningEffort ?? catalog?.defaultSelection?.reasoningEffort;
     final selectedInfo = _activeModelInfo(catalog, currentProvider, currentModel);
+    final screenHeight = MediaQuery.sizeOf(context).height;
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
 
-    return ConstrainedBox(
-      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.78),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 10, 12),
-            child: Row(
-              children: [
-                Text('Model', style: Theme.of(context).textTheme.titleMedium),
-                const Spacer(),
-                if (isConnected)
-                  IconButton(
-                    onPressed: _refreshing ? null : _refresh,
-                    tooltip: 'Refresh models',
-                    icon: _refreshing
-                        ? SizedBox.square(
-                            dimension: 16,
-                            child: CircularProgressIndicator(strokeWidth: 1.8, color: c.accent),
-                          )
-                        : Icon(Icons.refresh_rounded, size: 20, color: c.inkSecondary),
+    final query = _searchQuery.trim().toLowerCase();
+    final filteredGroups = catalog == null
+        ? const <({String name, List<ModelInfo> models})>[]
+        : [
+            for (final group in catalog.groups)
+              if (query.isEmpty || group.name.toLowerCase().contains(query))
+                (name: group.name, models: group.models)
+              else ...[
+                if (group.models.any(
+                  (m) =>
+                      m.name.toLowerCase().contains(query) ||
+                      m.id.toLowerCase().contains(query) ||
+                      m.provider.toLowerCase().contains(query),
+                ))
+                  (
+                    name: group.name,
+                    models: [
+                      for (final m in group.models)
+                        if (m.name.toLowerCase().contains(query) ||
+                            m.id.toLowerCase().contains(query) ||
+                            m.provider.toLowerCase().contains(query))
+                          m,
+                    ],
                   ),
-                IconButton(
-                  onPressed: () => Navigator.of(context).pop(),
-                  tooltip: 'Close',
-                  icon: Icon(Icons.close_rounded, size: 20, color: c.inkSecondary),
-                ),
               ],
-            ),
-          ),
-          Divider(color: c.border, height: 1),
-          if (_localError != null)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              color: c.danger.withValues(alpha: 0.08),
-              child: Text(_localError!, style: TextStyle(fontSize: 12.5, color: c.danger)),
-            ),
-          if (selectedInfo != null && selectedInfo.efforts.isNotEmpty) ...[
+          ];
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final ancestorConsumedInset =
+            constraints.hasBoundedHeight && constraints.maxHeight <= screenHeight - bottomInset + 1.0;
+        final effectiveBottomInset = ancestorConsumedInset
+            ? 0.0
+            : (constraints.hasBoundedHeight
+                ? math.min(bottomInset, math.max(0.0, constraints.maxHeight))
+                : bottomInset);
+        final usableHeight = constraints.hasBoundedHeight
+            ? math.max(0.0, constraints.maxHeight - effectiveBottomInset)
+            : math.max(0.0, screenHeight - bottomInset);
+        final preferredMax = math.min(usableHeight * 0.85, screenHeight * 0.8);
+        final sheetMaxHeight = math.min(
+          usableHeight,
+          math.max(math.min(160.0, usableHeight), preferredMax),
+        );
+
+        return Padding(
+          padding: EdgeInsets.only(bottom: effectiveBottomInset),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: sheetMaxHeight),
+            child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              padding: const EdgeInsets.fromLTRB(16, 14, 10, 12),
+              child: Row(
                 children: [
-                  Row(
-                    children: [
-                      Icon(Icons.psychology_alt_outlined, size: 15, color: c.accent),
-                      const SizedBox(width: 6),
-                      Text(
-                        'DeepThink / Reasoning',
-                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: c.ink),
-                      ),
-                    ],
+                  Expanded(
+                    child: Text(
+                      'Model',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
                   ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      for (final effort in selectedInfo.efforts)
-                        _EffortChip(
-                          label: effort.name,
-                          selected: (activeEffort ?? selectedInfo.defaultEffort) == effort.id,
-                          onTap: _selecting
-                              ? null
-                              : () => unawaited(
-                                  _select(
-                                    provider: selectedInfo.provider,
-                                    model: selectedInfo.id,
-                                    reasoningEffort: effort.id,
-                                  ),
-                                ),
-                        ),
-                    ],
+                  if (_selecting) ...[
+                    SizedBox.square(
+                      dimension: 14,
+                      child: CircularProgressIndicator(strokeWidth: 1.7, color: c.accent),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  if (isConnected)
+                    IconButton(
+                      onPressed: _refreshing ? null : _refresh,
+                      tooltip: 'Refresh models',
+                      icon: _refreshing
+                          ? SizedBox.square(
+                              dimension: 16,
+                              child: CircularProgressIndicator(strokeWidth: 1.8, color: c.accent),
+                            )
+                          : Icon(Icons.refresh_rounded, size: 20, color: c.inkSecondary),
+                    ),
+                  IconButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    tooltip: 'Close',
+                    icon: Icon(Icons.close_rounded, size: 20, color: c.inkSecondary),
                   ),
                 ],
               ),
             ),
             Divider(color: c.border, height: 1),
-          ],
-          if (catalog == null || catalog.groups.isEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 28, 20, 24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.key_outlined, size: 28, color: c.inkMuted),
-                  const SizedBox(height: 10),
-                  Text(
-                    isConnected ? 'No models available' : 'Engine not connected',
-                    style: Theme.of(context).textTheme.titleSmall,
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    isConnected
-                        ? 'Add your DeepSeek API key or a custom provider in Settings to enable models.'
-                        : 'Start the local engine or connect to a remote host first.',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 13, height: 1.45, color: c.inkSecondary),
-                  ),
-                  const SizedBox(height: 16),
-                  FilledButton(
-                    onPressed: () {
-                      Navigator.of(context).pop();
-                      widget.onOpenSettings();
-                    },
-                    child: const Text('Open Settings → API Keys'),
-                  ),
-                ],
+            if (_localError != null)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                color: c.danger.withValues(alpha: 0.08),
+                child: Text(_localError!, style: TextStyle(fontSize: 12.5, color: c.danger)),
               ),
-            )
-          else
-            Flexible(
-              child: ListView(
-                shrinkWrap: true,
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-                children: [
-                  for (final group in catalog.groups) ...[
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4, bottom: 8, left: 2),
-                      child: Text(
-                        group.name,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: c.inkMuted,
-                          letterSpacing: 0.2,
+            if (catalog != null && catalog.groups.isNotEmpty) ...[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+                child: TextField(
+                  controller: _searchController,
+                  onChanged: (value) => setState(() => _searchQuery = value),
+                  style: TextStyle(fontSize: 13.5, color: c.ink),
+                  decoration: InputDecoration(
+                    hintText: 'Filter models...',
+                    fillColor: c.surface,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                    prefixIcon: Icon(Icons.search_rounded, size: 17, color: c.inkMuted),
+                    prefixIconConstraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                    suffixIcon: _searchQuery.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: 'Clear filter',
+                            onPressed: () {
+                              _searchController.clear();
+                              setState(() => _searchQuery = '');
+                            },
+                            icon: Icon(Icons.close_rounded, size: 16, color: c.inkMuted),
+                          ),
+                  ),
+                ),
+              ),
+              Divider(color: c.border, height: 1),
+            ],
+            if (selectedInfo != null && selectedInfo.efforts.isNotEmpty) ...[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(Icons.psychology_alt_outlined, size: 15, color: c.accent),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            'DeepThink / Reasoning',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: c.ink),
+                          ),
                         ),
-                      ),
+                      ],
                     ),
-                    DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: c.surface,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: c.border, width: 1),
-                      ),
-                      child: Column(
-                        children: [
-                          for (var i = 0; i < group.models.length; i++) ...[
-                            if (i > 0) Divider(color: c.border, height: 1),
-                            _ModelRow(
-                              model: group.models[i],
-                              selected: group.models[i].provider == activeProvider &&
-                                  group.models[i].id == activeModelId,
-                              onTap: _selecting
-                                  ? null
-                                  : () async {
-                                      final target = group.models[i];
-                                      final keptEffort = target.efforts.any((e) => e.id == activeEffort)
-                                          ? activeEffort
-                                          : target.defaultEffort;
-                                      final ok = await _select(
-                                        provider: target.provider,
-                                        model: target.id,
-                                        reasoningEffort: keptEffort,
-                                      );
-                                      if (ok && context.mounted && target.efforts.isEmpty) {
-                                        Navigator.of(context).pop();
-                                      }
-                                    },
-                            ),
-                          ],
-                        ],
-                      ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final effort in selectedInfo.efforts)
+                          _EffortChip(
+                            label: effort.name,
+                            selected: (activeEffort ?? selectedInfo.defaultEffort) == effort.id,
+                            onTap: _selecting
+                                ? null
+                                : () => unawaited(
+                                    _select(
+                                      provider: selectedInfo.provider,
+                                      model: selectedInfo.id,
+                                      reasoningEffort: effort.id,
+                                    ),
+                                  ),
+                          ),
+                      ],
                     ),
-                    const SizedBox(height: 12),
                   ],
-                  if (catalog.failures.isNotEmpty) ...[
-                    for (final failure in catalog.failures)
+                ),
+              ),
+              Divider(color: c.border, height: 1),
+            ],
+            if (catalog == null || catalog.groups.isEmpty)
+              Flexible(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(20, 28, 20, 24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.key_outlined, size: 28, color: c.inkMuted),
+                      const SizedBox(height: 10),
+                      Text(
+                        isConnected ? 'No models available' : 'Engine not connected',
+                        textAlign: TextAlign.center,
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        isConnected
+                            ? 'Add your DeepSeek API key or a custom provider in Settings to enable models.'
+                            : 'Start the local engine or connect to a remote host first.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontSize: 13, height: 1.45, color: c.inkSecondary),
+                      ),
+                      const SizedBox(height: 16),
+                      FilledButton(
+                        onPressed: () {
+                          Navigator.of(context).pop();
+                          widget.onOpenSettings();
+                        },
+                        child: const Text('Open Settings → API Keys'),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            else if (filteredGroups.isEmpty)
+              Flexible(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(20, 24, 20, 24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.search_off_rounded, size: 26, color: c.inkMuted),
+                      const SizedBox(height: 8),
+                      Text(
+                        'No models matching "${_searchQuery.trim()}"',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontSize: 13, color: c.inkSecondary),
+                      ),
+                      const SizedBox(height: 10),
+                      TextButton(
+                        onPressed: () {
+                          _searchController.clear();
+                          setState(() => _searchQuery = '');
+                        },
+                        child: const Text('Clear filter'),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            else
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                  children: [
+                    for (final group in filteredGroups) ...[
                       Padding(
-                        padding: const EdgeInsets.only(bottom: 6),
+                        padding: const EdgeInsets.only(top: 4, bottom: 8, left: 2),
                         child: Text(
-                          '${failure.name}: ${failure.message}',
-                          style: TextStyle(fontSize: 12, color: c.warning),
+                          group.name,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: c.inkMuted,
+                            letterSpacing: 0.2,
+                          ),
                         ),
                       ),
-                  ],
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: TextButton.icon(
-                      onPressed: () {
-                        Navigator.of(context).pop();
-                        widget.onOpenSettings();
-                      },
-                      icon: const Icon(Icons.tune_rounded, size: 16),
-                      label: const Text('Manage API keys & custom providers'),
+                      DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: c.surface,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: c.border, width: 1),
+                        ),
+                        child: Column(
+                          children: [
+                            for (var i = 0; i < group.models.length; i++) ...[
+                              if (i > 0) Divider(color: c.border, height: 1),
+                              _ModelRow(
+                                model: group.models[i],
+                                selected: group.models[i].provider == activeProvider &&
+                                    group.models[i].id == activeModelId,
+                                switching: _selectingModelKey ==
+                                    '${group.models[i].provider}::${group.models[i].id}',
+                                onTap: _selecting
+                                    ? null
+                                    : () async {
+                                        final target = group.models[i];
+                                        final keptEffort = target.efforts.any((e) => e.id == activeEffort)
+                                            ? activeEffort
+                                            : target.defaultEffort;
+                                        final ok = await _select(
+                                          provider: target.provider,
+                                          model: target.id,
+                                          reasoningEffort: keptEffort,
+                                        );
+                                        if (ok && context.mounted && target.efforts.isEmpty) {
+                                          Navigator.of(context).pop();
+                                        }
+                                      },
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
+                    if (catalog.failures.isNotEmpty) ...[
+                      for (final failure in catalog.failures)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: Text(
+                            '${failure.name}: ${failure.message}',
+                            style: TextStyle(fontSize: 12, color: c.warning),
+                          ),
+                        ),
+                    ],
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        onPressed: () {
+                          Navigator.of(context).pop();
+                          widget.onOpenSettings();
+                        },
+                        icon: const Icon(Icons.tune_rounded, size: 16),
+                        label: const Text('Manage API keys & custom providers'),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-        ],
-      ),
+          ],
+        ),
+          ),
+        );
+      },
     );
   }
 }
 
 class _ModelRow extends StatelessWidget {
-  const _ModelRow({required this.model, required this.selected, required this.onTap});
+  const _ModelRow({
+    required this.model,
+    required this.selected,
+    required this.onTap,
+    this.switching = false,
+  });
 
   final ModelInfo model;
   final bool selected;
   final VoidCallback? onTap;
+  final bool switching;
 
   @override
   Widget build(BuildContext context) {
@@ -357,11 +507,17 @@ class _ModelRow extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 10),
-            Icon(
-              selected ? Icons.check_circle_rounded : Icons.circle_outlined,
-              size: 18,
-              color: selected ? c.accent : c.border,
-            ),
+            if (switching)
+              SizedBox.square(
+                dimension: 16,
+                child: CircularProgressIndicator(strokeWidth: 1.8, color: c.accent),
+              )
+            else
+              Icon(
+                selected ? Icons.check_circle_rounded : Icons.circle_outlined,
+                size: 18,
+                color: selected ? c.accent : c.inkMuted,
+              ),
           ],
         ),
       ),

@@ -33,6 +33,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'background_session_read.dart';
 import 'carrier.dart';
 import 'connection.dart';
 import 'errors.dart';
@@ -167,7 +168,11 @@ class DsBotHttpTransport implements DsBotTransport {
       },
       onCancel: () async {
         cancelled = true;
-        request?.abort();
+        final activeRequest = request;
+        if (activeRequest != null) {
+          unawaited(activeRequest.done.then<void>((_) {}, onError: (Object _, StackTrace _) {}));
+          activeRequest.abort();
+        }
         await lines?.cancel();
       },
     );
@@ -177,10 +182,7 @@ class DsBotHttpTransport implements DsBotTransport {
   void _applyHost(HttpHeaders headers) {
     final override = connection.hostHeader;
     if (override == null) return;
-    final parsed = Uri.tryParse('http://$override');
-    if (parsed == null || parsed.host.isEmpty) return;
-    headers.host = parsed.host;
-    headers.port = parsed.hasPort ? parsed.port : 80;
+    applyHostHeader(headers, override, scheme: connection.baseUri.scheme);
   }
 
   @override

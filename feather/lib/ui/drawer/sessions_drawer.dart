@@ -56,6 +56,7 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
   }
 
   Future<void> _deleteSession(SessionSummary session) async {
+    final c = context.featherColors;
     final title = (session.title?.trim().isNotEmpty ?? false) ? session.title!.trim() : 'Untitled chat';
     final confirmed = await showDialog<bool>(
       context: context,
@@ -65,6 +66,10 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
         actions: [
           TextButton(onPressed: () => Navigator.of(dialogContext).pop(false), child: const Text('Cancel')),
           FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: c.danger,
+              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+            ),
             onPressed: () => Navigator.of(dialogContext).pop(true),
             child: const Text('Delete'),
           ),
@@ -77,6 +82,7 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
 
   Future<void> _showSessionActions(SessionSummary session) async {
     final c = context.featherColors;
+    final isConnected = ref.read(connectionProvider).isConnected;
     final action = await showModalBottomSheet<String>(
       context: context,
       useSafeArea: true,
@@ -84,18 +90,43 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
         padding: const EdgeInsets.fromLTRB(8, 10, 8, 14),
         child: Column(
           mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (!isConnected)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
+                child: Text(
+                  'Connect to a host to rename or delete chats.',
+                  style: TextStyle(fontSize: 12, color: c.inkMuted),
+                ),
+              ),
             ListTile(
-              leading: Icon(Icons.drive_file_rename_outline_rounded, size: 20, color: c.ink),
-              title: Text('Rename', style: TextStyle(fontSize: 14.5, color: c.ink)),
+              enabled: isConnected,
+              leading: Icon(
+                Icons.drive_file_rename_outline_rounded,
+                size: 20,
+                color: isConnected ? c.ink : c.inkMuted,
+              ),
+              title: Text(
+                'Rename',
+                style: TextStyle(fontSize: 14.5, color: isConnected ? c.ink : c.inkMuted),
+              ),
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-              onTap: () => Navigator.of(sheetContext).pop('rename'),
+              onTap: isConnected ? () => Navigator.of(sheetContext).pop('rename') : null,
             ),
             ListTile(
-              leading: Icon(Icons.delete_outline_rounded, size: 20, color: c.danger),
-              title: Text('Delete', style: TextStyle(fontSize: 14.5, color: c.danger)),
+              enabled: isConnected,
+              leading: Icon(
+                Icons.delete_outline_rounded,
+                size: 20,
+                color: isConnected ? c.danger : c.inkMuted,
+              ),
+              title: Text(
+                'Delete',
+                style: TextStyle(fontSize: 14.5, color: isConnected ? c.danger : c.inkMuted),
+              ),
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-              onTap: () => Navigator.of(sheetContext).pop('delete'),
+              onTap: isConnected ? () => Navigator.of(sheetContext).pop('delete') : null,
             ),
           ],
         ),
@@ -111,8 +142,23 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<String>(sessionsProvider.select((s) => s.searchQuery), (_, next) {
+      if (_searchController.text != next) {
+        _searchController.value = TextEditingValue(
+          text: next,
+          selection: TextSelection.collapsed(offset: next.length),
+        );
+      }
+      final nextHasQuery = next.isNotEmpty;
+      if (nextHasQuery != _hasQuery) {
+        setState(() => _hasQuery = nextHasQuery);
+      }
+    });
+
     final c = context.featherColors;
-    final loading = ref.watch(sessionsProvider.select((s) => s.loading));
+    final (loading, sessionsError) = ref.watch(
+      sessionsProvider.select((s) => (s.loading, s.error)),
+    );
     final isConnected = ref.watch(connectionProvider.select((conn) => conn.isConnected));
 
     return Drawer(
@@ -198,6 +244,7 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
                     suffixIcon: !_hasQuery
                         ? null
                         : IconButton(
+                            tooltip: 'Clear search',
                             onPressed: () {
                               _searchController.clear();
                               ref.read(sessionsProvider.notifier).setSearchQuery('');
@@ -212,6 +259,36 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
               ),
               const SizedBox(height: 10),
               Divider(color: c.border, height: 1),
+              if (sessionsError != null && sessionsError.trim().isNotEmpty)
+                Container(
+                  padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
+                  decoration: BoxDecoration(
+                    color: c.danger.withValues(alpha: 0.08),
+                    border: Border(bottom: BorderSide(color: c.danger.withValues(alpha: 0.25), width: 1)),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(Icons.error_outline_rounded, size: 14, color: c.danger),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Text(
+                          sessionsError.trim(),
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 12, height: 1.35, color: c.danger),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Dismiss error',
+                        visualDensity: VisualDensity.compact,
+                        constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                        padding: EdgeInsets.zero,
+                        onPressed: () => ref.read(sessionsProvider.notifier).clearError(),
+                        icon: Icon(Icons.close_rounded, size: 15, color: c.danger),
+                      ),
+                    ],
+                  ),
+                ),
 
               // Isolated, memoized grouped sessions list
               Expanded(
@@ -287,6 +364,7 @@ class _DrawerSessionsListState extends ConsumerState<_DrawerSessionsList> {
     final c = context.featherColors;
     final sessionsState = ref.watch(sessionsProvider);
     final activeId = ref.watch(activeSessionIdProvider);
+    final activeHostId = ref.watch(hostsProvider.select((h) => h.activeHostId));
     final isConnected = ref.watch(connectionProvider.select((conn) => conn.isConnected));
     ref.watch(draftsProvider);
     final draftsNotifier = ref.read(draftsProvider.notifier);
@@ -342,7 +420,7 @@ class _DrawerSessionsListState extends ConsumerState<_DrawerSessionsList> {
           key: ValueKey<String>(item.sessionId),
           session: item,
           active: item.sessionId == activeId,
-          hasDraft: draftsNotifier.hasDraft(item.sessionId),
+          hasDraft: draftsNotifier.hasDraft(item.sessionId, hostId: activeHostId),
           searchSnippet: snippet,
           onTap: () {
             ref.read(activeSessionIdProvider.notifier).select(item.sessionId);
@@ -615,12 +693,19 @@ class _SessionRow extends StatelessWidget {
                   ),
                 ],
                 const SizedBox(width: 2),
-                InkWell(
-                  onTap: onMore,
-                  borderRadius: BorderRadius.circular(6),
-                  child: Padding(
-                    padding: const EdgeInsets.all(4),
-                    child: Icon(Icons.more_horiz_rounded, size: 16, color: c.inkMuted),
+                Tooltip(
+                  message: 'Chat options',
+                  child: Semantics(
+                    button: true,
+                    label: 'Chat options for $title',
+                    child: InkWell(
+                      onTap: onMore,
+                      borderRadius: BorderRadius.circular(6),
+                      child: Padding(
+                        padding: const EdgeInsets.all(4),
+                        child: Icon(Icons.more_horiz_rounded, size: 16, color: c.inkMuted),
+                      ),
+                    ),
                   ),
                 ),
               ],

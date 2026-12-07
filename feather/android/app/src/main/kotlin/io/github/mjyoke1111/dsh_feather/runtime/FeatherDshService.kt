@@ -30,6 +30,16 @@ class FeatherDshService : Service() {
     private val wakeLockLock = Any()
     private var wakeLock: PowerManager.WakeLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val wakeLockRenewRunnable = Runnable {
+        if (activeInstance !== this) return@Runnable
+        val controller = FeatherRuntimeController.get(this)
+        if (controller.shouldHoldWakeLock()) {
+            controller.renewWakeLockIfNeeded()
+            reconcileWakeLock()
+        } else {
+            releaseWakeLock()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -37,12 +47,25 @@ class FeatherDshService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 desiredForeground = false
+                currentStatusText = STOPPING_NOTIFICATION_TEXT
+                // Keep foreground notification visible until controller.stop() finishes teardown
+                // off the UI thread, then stop foreground and self cleanly.
+                ensureChannel(this)
+                startForegroundCompat(buildNotification(this))
                 releaseWakeLock()
                 unregisterNetworkCallback()
-                if (activeInstance === this) activeInstance = null
-                stopForegroundCompat()
-                stopSelf()
-                FeatherRuntimeController.get(this).stop()
+                val service = this
+                FeatherRuntimeController.get(this).stop(
+                    onStopped = {
+                        mainHandler.post {
+                            if (!desiredForeground) {
+                                if (activeInstance === service) activeInstance = null
+                                service.stopForegroundCompat()
+                                service.stopSelf(startId)
+                            }
+                        }
+                    },
+                )
                 return START_NOT_STICKY
             }
             ACTION_START, null -> {
@@ -89,7 +112,9 @@ class FeatherDshService : Service() {
                         acquire(WAKELOCK_TIMEOUT_MS)
                     }
                 }
+                scheduleWakeLockRenewal()
             } else {
+                cancelWakeLockRenewal()
                 wakeLock?.let { if (it.isHeld) it.release() }
                 wakeLock = null
             }
@@ -98,9 +123,19 @@ class FeatherDshService : Service() {
 
     private fun releaseWakeLock() {
         synchronized(wakeLockLock) {
+            cancelWakeLockRenewal()
             wakeLock?.let { if (it.isHeld) it.release() }
             wakeLock = null
         }
+    }
+
+    private fun scheduleWakeLockRenewal() {
+        mainHandler.removeCallbacks(wakeLockRenewRunnable)
+        mainHandler.postDelayed(wakeLockRenewRunnable, WAKELOCK_RENEW_INTERVAL_MS)
+    }
+
+    private fun cancelWakeLockRenewal() {
+        mainHandler.removeCallbacks(wakeLockRenewRunnable)
     }
 
     private fun startForegroundCompat(notification: Notification) {
@@ -154,8 +189,10 @@ class FeatherDshService : Service() {
         private const val CHANNEL_ID = "dsh_feather_runtime"
         private const val NOTIFICATION_ID = 3080
         private const val WAKELOCK_TAG = "DSHFeather:ActiveTurn"
-        private const val WAKELOCK_TIMEOUT_MS = 30L * 60L * 1000L
+        private const val WAKELOCK_TIMEOUT_MS = WakeLockPolicy.DEFAULT_TIMEOUT_MS
+        private const val WAKELOCK_RENEW_INTERVAL_MS = WakeLockPolicy.DEFAULT_RENEW_THRESHOLD_MS
         private const val NOTIFICATION_TEXT = "DSH Feather · Local engine active"
+        private const val STOPPING_NOTIFICATION_TEXT = "DSH Feather · Stopping local engine..."
 
         private val mainHandler = Handler(Looper.getMainLooper())
         @Volatile private var activeInstance: FeatherDshService? = null

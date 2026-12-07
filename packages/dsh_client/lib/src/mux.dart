@@ -211,10 +211,10 @@ class DshMux {
     _activeConnectToken = null;
     final link = _link;
     if (link != null) {
-      _handleLoss(link, const DshCarrierLostException('reconnect requested'));
-      unawaited(link.close(4000, 'reconnect requested'));
+      _handleLoss(link, const DshCarrierLostException('reconnect requested'), willReconnect: true);
+      _closeLink(link, 4000, 'reconnect requested');
     }
-    // The loss above queues a backed-off retry; an explicit reconnect goes now.
+    // An explicit reconnect starts a fresh attempt immediately without backoff.
     _attempt = 0;
     _retryTimer?.cancel();
     _retryTimer = null;
@@ -325,11 +325,11 @@ class DshMux {
     }
     if (_activeConnectToken == token) _activeConnectToken = null;
     if (_closed) {
-      unawaited(link.close(1000, 'client closed'));
+      _closeLink(link, 1000, 'client closed');
       return;
     }
     if (token != _connectToken) {
-      unawaited(link.close(4000, 'connect superseded'));
+      _closeLink(link, 4000, 'connect superseded');
       return;
     }
     _link = link;
@@ -352,13 +352,20 @@ class DshMux {
         'payload': {'args': <String, Object?>{}},
       });
     }
-    link.open(eventsId, hostEventsEndpoint, {'args': <String, Object?>{}});
+    try {
+      link.open(eventsId, hostEventsEndpoint, {'args': <String, Object?>{}});
+    } on Object catch (error) {
+      _handleLoss(link, DshCarrierLostException('mux open failed: $error'));
+      _closeLink(link, 4000, 'send failed');
+      return;
+    }
+    if (!_isLive(link) || token != _connectToken) return;
     _readyTimer?.cancel();
     _readyTimer = Timer(options.readyTimeout, () {
       if (_link == link && _generation == null) {
         _lastError = const DshTransportException('Host did not send ready on \$events in time');
         _handleLoss(link, const DshCarrierLostException('ready timeout'));
-        unawaited(link.close(4001, 'ready timeout'));
+        _closeLink(link, 4001, 'ready timeout');
       }
     });
   }
@@ -395,7 +402,7 @@ class DshMux {
           '$failure',
         ),
       );
-      unawaited(link.close(4003, r'$events closed'));
+      _closeLink(link, 4003, r'$events closed');
       return;
     }
     final event = HostEvent.fromFrame(frame['value']);
@@ -415,11 +422,13 @@ class DshMux {
         if (!waiter.isCompleted) waiter.complete(generation);
       }
       _readyWaiters.clear();
-      final pending = [..._pendingOpens];
-      _pendingOpens.clear();
-      for (final stream in pending) {
+      while (_pendingOpens.isNotEmpty) {
+        if (!_isLive(link)) return;
+        final stream = _pendingOpens.first;
+        _pendingOpens.remove(stream);
         if (!stream.isClosed) _sendOpen(link, stream);
       }
+      if (!_isLive(link)) return;
       if (!_generations.isClosed) _generations.add(generation);
       _publishHostEvent(event);
       return;
@@ -442,11 +451,11 @@ class DshMux {
   void _protocolFailure(DshMuxLink link, String reason) {
     _lastError = DshProtocolException(reason);
     _handleLoss(link, DshCarrierLostException('protocol failure: $reason'));
-    unawaited(link.close(4002, 'invalid Remote stream frame'));
+    _closeLink(link, 4002, 'invalid Remote stream frame');
   }
 
   /// Cleans up after [link] is gone; ignores links already replaced.
-  void _handleLoss(DshMuxLink link, DshException failure) {
+  void _handleLoss(DshMuxLink link, DshException failure, {bool willReconnect = false}) {
     if (link != _link) return;
     _link = null;
     _eventsStreamId = null;
@@ -459,6 +468,10 @@ class DshMux {
       stream._fail(failure);
     }
     if (_closed) return;
+    if (willReconnect) {
+      _setState(_everConnected ? DshConnectionState.reconnecting : DshConnectionState.connecting);
+      return;
+    }
     if (_running && options.autoReconnect) {
       _setState(DshConnectionState.reconnecting);
       _scheduleRetry();
@@ -499,14 +512,30 @@ class DshMux {
   }
 
   void _sendOpen(DshMuxLink link, MuxStream stream) {
+    if (!_isLive(link)) return;
     stream._carrier = link;
     _streams[stream.streamId] = stream;
     if (_hasExternalTracer) {
       _trace({'type': 'open', 'streamId': stream.streamId, 'endpoint': stream.endpoint, 'payload': stream._payload});
     }
-    link.open(stream.streamId, stream.endpoint, stream._payload);
+    try {
+      link.open(stream.streamId, stream.endpoint, stream._payload);
+    } on Object catch (error) {
+      _handleLoss(link, DshCarrierLostException('mux open failed: $error'));
+      _closeLink(link, 4000, 'send failed');
+      return;
+    }
+    if (!_isLive(link) || stream.isClosed) return;
     stream._opened = true;
     stream._flushUplink();
+  }
+
+  void _closeLink(DshMuxLink link, int code, String reason) {
+    try {
+      unawaited(link.close(code, reason).catchError((Object _) {}));
+    } on Object {
+      // Link is already closing or closed.
+    }
   }
 
   bool get _hasExternalTracer => carrier is! DshHttpCarrier && carrier.tracer != null;
@@ -576,27 +605,46 @@ class MuxStream {
     _cancelled = true;
     _mux._pendingOpens.remove(this);
     _mux._streams.remove(streamId);
-    final link = _carrier;
-    if (_opened && _mux._isLive(link)) {
-      if (_mux._hasExternalTracer) _mux._traceOut({'type': 'cancel', 'streamId': streamId});
-      link!.cancel(streamId);
+    try {
+      final link = _carrier;
+      if (_opened && link != null && _mux._isLive(link)) {
+        if (_mux._hasExternalTracer) _mux._traceOut({'type': 'cancel', 'streamId': streamId});
+        try {
+          link.cancel(streamId);
+        } on Object catch (error) {
+          _mux._handleLoss(link, DshCarrierLostException('mux cancel failed: $error'));
+          _mux._closeLink(link, 4000, 'send failed');
+        }
+      }
+    } finally {
+      // Not awaited: `close()` on a never-listened controller never completes.
+      if (!_controller.isClosed) unawaited(_controller.close());
     }
-    // Not awaited: `close()` on a never-listened controller never completes.
-    if (!_controller.isClosed) unawaited(_controller.close());
   }
 
   void _flushUplink() {
     final link = _carrier;
-    if (!_opened || !_mux._isLive(link)) return;
-    for (final frame in _uplink) {
+    if (!_opened || link == null || !_mux._isLive(link)) return;
+    while (_uplink.isNotEmpty) {
+      if (!_mux._isLive(link) || isClosed) {
+        _uplink.clear();
+        return;
+      }
+      final frame = _uplink.removeAt(0);
       if (_mux._hasExternalTracer) _mux._traceOut(frame);
-      if (frame['type'] == 'item') {
-        link!.sendItem(streamId, frame['value']);
-      } else {
-        link!.endUplink(streamId);
+      try {
+        if (frame['type'] == 'item') {
+          link.sendItem(streamId, frame['value']);
+        } else {
+          link.endUplink(streamId);
+        }
+      } on Object catch (error) {
+        _uplink.clear();
+        _mux._handleLoss(link, DshCarrierLostException('mux send failed: $error'));
+        _mux._closeLink(link, 4000, 'send failed');
+        return;
       }
     }
-    _uplink.clear();
   }
 
   void _deliver(Map<String, Object?> frame) {

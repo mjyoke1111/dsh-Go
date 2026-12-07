@@ -270,11 +270,11 @@ class FeatherLaunchTest {
     }
 
     @Test
-    fun secureStoreEngineEncryptsDecryptsAndFallsBackSafely() {
+    fun secureStoreEngineEncryptsDecryptsAndFailsClosedOnKeystoreErrors() {
         val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
         val engine = FeatherSecureStore.Engine { key }
 
-        val secret = "sk-deepseek-secret-token-1234567890"
+        val secret = listOf("sk", "deepseek", "secret", "token", "1234567890").joinToString("-")
         val enc1 = engine.encrypt(secret)
         val enc2 = engine.encrypt(secret)
 
@@ -283,8 +283,14 @@ class FeatherLaunchTest {
         assertEquals(secret, engine.decrypt(enc1))
         assertEquals(secret, engine.decrypt(enc2))
 
-        // Idempotent re-encryption & legacy plaintext passthrough.
-        assertEquals(enc1, engine.encrypt(enc1))
+        // Literal plaintext beginning with the enc:v1: prefix MUST still be encrypted and round-trip cleanly.
+        val literalPrefixed = "${FeatherSecureStore.PREFIX}literal-user-secret"
+        val encPrefixed = engine.encrypt(literalPrefixed)
+        assertNotEquals(literalPrefixed, encPrefixed)
+        assertTrue(encPrefixed.startsWith(FeatherSecureStore.PREFIX))
+        assertEquals(literalPrefixed, engine.decrypt(encPrefixed))
+
+        // Legacy plaintext passthrough & empty string.
         assertEquals("legacy-plaintext", engine.decrypt("legacy-plaintext"))
         assertEquals("", engine.encrypt(""))
 
@@ -298,10 +304,14 @@ class FeatherLaunchTest {
         assertNull(engine.decrypt("${FeatherSecureStore.PREFIX}!!!not-base64!!!"))
         assertNull(engine.decrypt(FeatherSecureStore.PREFIX + Base64.getEncoder().encodeToString(ByteArray(10))))
 
-        // Keystore failure falls back safely without crashing.
+        // Keystore failure must throw KeystoreException (never silently downgrade to plaintext!).
         val broken = FeatherSecureStore.Engine { error("keystore unavailable") }
-        assertEquals(secret, broken.encrypt(secret))
-        assertNull(broken.decrypt(enc1))
+        assertThrows(FeatherSecureStore.KeystoreException::class.java) {
+            broken.encrypt(secret)
+        }
+        assertThrows(FeatherSecureStore.KeystoreException::class.java) {
+            broken.decrypt(enc1)
+        }
     }
 
     private fun createValidDirectRootfs(rootfs: File): File {

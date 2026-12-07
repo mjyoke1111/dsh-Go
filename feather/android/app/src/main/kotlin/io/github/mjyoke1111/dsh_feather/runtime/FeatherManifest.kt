@@ -84,8 +84,12 @@ data class FeatherManifest(
                     }
                     val rootfsFormat = json.str("rootfsFormat")
                     if (rootfsFormat.isNotEmpty()) {
-                        require(rootfsFormat.lowercase() in SUPPORTED_FORMATS) {
+                        val normalizedFormat = rootfsFormat.lowercase()
+                        require(normalizedFormat in SUPPORTED_FORMATS) {
                             "Unsupported Schema 1 rootfsFormat: $rootfsFormat"
+                        }
+                        require(rootfs.endsWith(".$normalizedFormat", ignoreCase = true)) {
+                            "Manifest rootfsFormat ($rootfsFormat) does not match rootfs archive extension ($rootfs)"
                         }
                     }
                     val sha = json.str("rootfsSha256").ifEmpty { null }
@@ -139,19 +143,46 @@ data class FeatherManifest(
                 else -> throw IllegalArgumentException("Unsupported manifest schema: $schema")
             }
 
+            if (json.has("launch") && !json.isNull("launch") && json.optJSONObject("launch") == null) {
+                throw IllegalArgumentException("Invalid manifest launch section: expected JSON object")
+            }
             val launch = json.optJSONObject("launch") ?: JSONObject()
+            if (launch.has("argv") && !launch.isNull("argv") && launch.optJSONArray("argv") == null) {
+                throw IllegalArgumentException("Invalid manifest launch.argv: expected JSON array")
+            }
             val argvJson = launch.optJSONArray("argv")
-            val argv = if (argvJson != null) {
-                List(argvJson.length()) { index -> argvJson.getString(index) }
-            } else {
-                emptyList()
+            val argv = try {
+                if (argvJson != null) {
+                    List(argvJson.length()) { index ->
+                        val item = argvJson.opt(index)
+                        if (item !is String) {
+                            throw IllegalArgumentException("Invalid manifest launch.argv[$index]: expected string")
+                        }
+                        item
+                    }
+                } else {
+                    emptyList()
+                }
+            } catch (e: JSONException) {
+                throw IllegalArgumentException("Invalid manifest launch.argv: ${e.message}", e)
+            }
+            if (launch.has("env") && !launch.isNull("env") && launch.optJSONObject("env") == null) {
+                throw IllegalArgumentException("Invalid manifest launch.env: expected JSON object")
             }
             val envJson = launch.optJSONObject("env") ?: JSONObject()
             val env = linkedMapOf<String, String>()
-            val keys = envJson.keys()
-            while (keys.hasNext()) {
-                val key = keys.next()
-                env[key] = envJson.getString(key)
+            try {
+                val keys = envJson.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val value = envJson.opt(key)
+                    if (value !is String) {
+                        throw IllegalArgumentException("Invalid manifest launch.env[$key]: expected string")
+                    }
+                    env[key] = value
+                }
+            } catch (e: JSONException) {
+                throw IllegalArgumentException("Invalid manifest launch.env: ${e.message}", e)
             }
 
             return FeatherManifest(

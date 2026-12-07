@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
@@ -104,11 +105,15 @@ class _ChatPageState extends ConsumerState<ChatPage> {
   Future<void> _addAndSelectHost() async {
     final host = await showHostEditorSheet(context);
     if (host == null || !mounted) return;
-    await ref.read(hostsProvider.notifier).saveHost(host);
-    if (!mounted) return;
-    await ref.read(hostsProvider.notifier).selectHost(host.id);
-    if (!mounted) return;
-    ref.read(engineHibernatedProvider.notifier).onActiveHostChanged(host.isLocal);
+    try {
+      await ref.read(hostsProvider.notifier).saveHost(host);
+      if (!mounted) return;
+      await ref.read(hostsProvider.notifier).selectHost(host.id);
+      if (!mounted) return;
+      ref.read(engineHibernatedProvider.notifier).onActiveHostChanged(host.isLocal);
+    } on Object catch (e) {
+      _showSnack('Could not save host securely: $e');
+    }
   }
 
   Future<void> _showEngineAndHostSheet() {
@@ -236,6 +241,18 @@ class _ChatPageState extends ConsumerState<ChatPage> {
     final activeMatch = matchCount > 0 ? matches[clampedCursor] : null;
     final matchKeySet = matchCount > 0 ? <String>{for (final m in matches) m.key} : const <String>{};
 
+    final (hasTodos, hasPendingOverlay, hasTopBanner) = ref.watch(
+      chatProvider.select(
+        (s) => (
+          s.todos.isNotEmpty,
+          s.pendingApprovals.isNotEmpty || s.pendingQuestions.isNotEmpty,
+          (s.error?.trim().isNotEmpty ?? false) ||
+              (s.commandNotice?.trim().isNotEmpty ?? false) ||
+              s.isCachedPreview,
+        ),
+      ),
+    );
+
     return Scaffold(
       drawer: SessionsDrawer(
         onOpenSettings: _openSettings,
@@ -248,51 +265,113 @@ class _ChatPageState extends ConsumerState<ChatPage> {
         onNewChat: _startNewChat,
         onMenuAction: _handleMenuAction,
       ),
-      body: Column(
-        children: [
-          if (_searchOpen)
-            ChatSearchBar(
-              controller: _searchController,
-              focusNode: _searchFocusNode,
-              hasQuery: trimmedSearch.isNotEmpty,
-              matchCount: matchCount,
-              currentMatchIndex: clampedCursor,
-              onChanged: _onSearchQueryChanged,
-              onPrevious: () => _stepSearchMatch(-1, matchCount),
-              onNext: () => _stepSearchMatch(1, matchCount),
-              onClose: _closeSearch,
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          final availH = constraints.hasBoundedHeight
+              ? constraints.maxHeight
+              : math.max(0.0, MediaQuery.sizeOf(context).height - MediaQuery.viewInsetsOf(context).bottom);
+          final isCompactHeight = availH < 300;
+          final textScale = MediaQuery.textScalerOf(context).scale(14.0) / 14.0;
+          final composerReserve = 136.0 + (textScale > 1.0 ? (textScale - 1.0) * 52.0 : 0.0);
+          final tasksHeaderReserve = hasTodos ? (42.0 * math.max(1.0, textScale)) : 0.0;
+          final searchReserve = _searchOpen ? 50.0 : 0.0;
+          final topBannerReserve = hasTopBanner ? 44.0 : 0.0;
+          final remainingForOverlays = math.max(
+            0.0,
+            availH - composerReserve - tasksHeaderReserve - searchReserve - topBannerReserve,
+          );
+
+          final double maxTasksHeight;
+          final double maxPendingHeight;
+          if (hasTodos && hasPendingOverlay) {
+            final desiredTasks = isCompactHeight
+                ? math.min(80.0, availH * 0.16)
+                : math.min(200.0, availH * 0.28);
+            final desiredPending = isCompactHeight
+                ? math.min(120.0, availH * 0.34)
+                : math.min(340.0, availH * 0.42);
+            final totalDesired = desiredTasks + desiredPending;
+            if (totalDesired > remainingForOverlays && totalDesired > 0) {
+              final scale = remainingForOverlays / totalDesired;
+              maxTasksHeight = desiredTasks * scale;
+              maxPendingHeight = desiredPending * scale;
+            } else {
+              maxTasksHeight = desiredTasks;
+              maxPendingHeight = desiredPending;
+            }
+          } else if (hasTodos) {
+            final cap = isCompactHeight ? 80.0 : 200.0;
+            final ratio = isCompactHeight ? 0.24 : 0.28;
+            maxTasksHeight = math.min(remainingForOverlays, math.min(cap, availH * ratio));
+            maxPendingHeight = 0.0;
+          } else if (hasPendingOverlay) {
+            final cap = isCompactHeight ? 120.0 : 340.0;
+            maxTasksHeight = 0.0;
+            maxPendingHeight = math.min(remainingForOverlays, math.min(cap, availH * 0.42));
+          } else {
+            maxTasksHeight = 0.0;
+            maxPendingHeight = 0.0;
+          }
+
+          final maxPaletteHeight = math.max(
+            0.0,
+            math.min(
+              isCompactHeight ? 110.0 : 220.0,
+              math.min(
+                availH * (isCompactHeight ? 0.26 : 0.32),
+                math.max(36.0, availH - composerReserve - 16.0),
+              ),
             ),
-          const ChatErrorBanner(),
-          const ChatCommandNoticeBanner(),
-          const ChatCachedPreviewBanner(),
-          const ChatTasksSection(),
-          Expanded(
-            child: ChatMessageList(
-              onViewLogs: () => showEngineLogsSheet(context, ref),
-              onConnectRemote: _addAndSelectHost,
-              onOpenSettings: _openSettings,
-              onEditUserMessage: _onEditUserMessage,
-              onRegenerate: _onRegenerate,
-              onBranchFromItem: (item) => unawaited(_onBranchFromItem(item)),
-              searchMatchKeys: matchKeySet,
-              activeSearchMatchKey: activeMatch?.key,
-              activeSearchItemIndex: activeMatch?.itemIndex ?? -1,
-              searchTotalItems: searchItems.length,
-              searchScrollNonce: _searchScrollNonce,
-            ),
-          ),
-          const ChatPendingOverlays(),
-          ComposerBar(
-            onOpenSettings: _openSettings,
-            editingMessage: _editingMessage,
-            onCancelEdit: _onCancelEdit,
-            onOpenSearch: _openSearch,
-            onCopyMarkdown: _copyMarkdown,
-            onNewChat: _startNewChat,
-            onOpenDiagnostics: _openDiagnostics,
-            onViewLogs: () => unawaited(showEngineLogsSheet(context, ref)),
-          ),
-        ],
+          );
+
+          return Column(
+            children: [
+              if (_searchOpen)
+                ChatSearchBar(
+                  controller: _searchController,
+                  focusNode: _searchFocusNode,
+                  hasQuery: trimmedSearch.isNotEmpty,
+                  matchCount: matchCount,
+                  currentMatchIndex: clampedCursor,
+                  onChanged: _onSearchQueryChanged,
+                  onPrevious: () => _stepSearchMatch(-1, matchCount),
+                  onNext: () => _stepSearchMatch(1, matchCount),
+                  onClose: _closeSearch,
+                ),
+              const ChatErrorBanner(),
+              const ChatCommandNoticeBanner(),
+              const ChatCachedPreviewBanner(),
+              ChatTasksSection(maxExpandedHeight: maxTasksHeight),
+              Expanded(
+                child: ChatMessageList(
+                  onViewLogs: () => showEngineLogsSheet(context, ref),
+                  onConnectRemote: _addAndSelectHost,
+                  onOpenSettings: _openSettings,
+                  onEditUserMessage: _onEditUserMessage,
+                  onRegenerate: _onRegenerate,
+                  onBranchFromItem: (item) => unawaited(_onBranchFromItem(item)),
+                  searchMatchKeys: matchKeySet,
+                  activeSearchMatchKey: activeMatch?.key,
+                  activeSearchItemIndex: activeMatch?.itemIndex ?? -1,
+                  searchTotalItems: searchItems.length,
+                  searchScrollNonce: _searchScrollNonce,
+                ),
+              ),
+              ChatPendingOverlays(maxHeight: maxPendingHeight),
+              ComposerBar(
+                onOpenSettings: _openSettings,
+                editingMessage: _editingMessage,
+                onCancelEdit: _onCancelEdit,
+                onOpenSearch: _openSearch,
+                onCopyMarkdown: _copyMarkdown,
+                onNewChat: _startNewChat,
+                onOpenDiagnostics: _openDiagnostics,
+                onViewLogs: () => unawaited(showEngineLogsSheet(context, ref)),
+                maxPaletteHeight: maxPaletteHeight,
+              ),
+            ],
+          );
+        },
       ),
     );
   }

@@ -13,7 +13,13 @@ String formatTranscriptMarkdown({
 
   final trimmedTitle = title?.trim();
   if (trimmedTitle != null && trimmedTitle.isNotEmpty) {
-    addSection('# $trimmedTitle');
+    final singleLineTitle = trimmedTitle
+        .replaceAll(RegExp(r'[\r\n]+'), ' ')
+        .replaceAll(RegExp(r'\s{2,}'), ' ')
+        .trim();
+    if (singleLineTitle.isNotEmpty) {
+      addSection('# $singleLineTitle');
+    }
   }
 
   for (final item in items) {
@@ -45,9 +51,13 @@ String formatTranscriptMarkdown({
         final text = item.text.trim();
         final section = StringBuffer('## Assistant');
         if (reasoning.isNotEmpty) {
+          final escapedReasoning = reasoning.replaceAllMapped(
+            RegExp(r'</\s*details\s*>', caseSensitive: false),
+            (match) => '&lt;/${match.group(0)!.substring(2)}',
+          );
           section
             ..write('\n\n<details>\n<summary>Thought process</summary>\n\n')
-            ..write(reasoning)
+            ..write(escapedReasoning)
             ..write('\n</details>');
         }
         if (text.isNotEmpty) {
@@ -62,7 +72,19 @@ String formatTranscriptMarkdown({
         addSection('> Tool `$toolName` (${item.status.name})');
 
       case NoticeChatItem():
-        addSection('> Note (${item.kind}): ${item.text.trim()}');
+        final noticeLines = item.text
+            .trim()
+            .replaceAll('\r\n', '\n')
+            .replaceAll('\r', '\n')
+            .split('\n');
+        final firstLine = noticeLines.isEmpty ? '' : noticeLines.first;
+        final section = StringBuffer('> Note (${item.kind}): $firstLine');
+        for (var i = 1; i < noticeLines.length; i++) {
+          section
+            ..write('\n> ')
+            ..write(noticeLines[i]);
+        }
+        addSection(section.toString());
     }
   }
 

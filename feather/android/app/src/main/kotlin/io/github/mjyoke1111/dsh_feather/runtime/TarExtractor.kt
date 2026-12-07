@@ -14,6 +14,8 @@ import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Paths
+import java.nio.file.attribute.PosixFilePermission
+import java.util.EnumSet
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ExecutorService
@@ -132,30 +134,39 @@ class TarExtractor(
             }
             zeroBlocks = 0
             val type = header[156].toInt().toChar()
-            var size = paxSize ?: parseNumber(header, 124, 12)
+            val hdrSize = parseNumber(header, 124, 12)
+            if (hdrSize < 0L) throw IOException("Negative tar entry size: $hdrSize")
+            if (!verifyChecksum(header)) throw IOException("Invalid tar header checksum")
+            if (hdrSize > Long.MAX_VALUE - BLOCK) throw IOException("Overflowing tar entry size: $hdrSize")
+
+            // Extended headers MUST use their own header size, never a pending PAX size.
             when (type) {
                 'L' -> {
-                    longName = readString(input, size)
+                    longName = readString(input, hdrSize)
                     continue
                 }
                 'K' -> {
-                    longLink = readString(input, size)
+                    longLink = readString(input, hdrSize)
                     continue
                 }
                 'x' -> {
-                    val pax = parsePax(readString(input, size))
-                    paxPath = pax["path"]
-                    paxLink = pax["linkpath"]
-                    paxSize = pax["size"]?.toLongOrNull()
+                    val pax = parsePax(readExtBytes(input, hdrSize))
+                    pax["path"]?.let { paxPath = it }
+                    pax["linkpath"]?.let { paxLink = it }
+                    if ("size" in pax) {
+                        paxSize = parsePaxSize(pax.getValue("size"))
+                    }
                     continue
                 }
                 'g' -> {
-                    if (size < 0L) throw IOException("Negative tar global header size: $size")
-                    skip(input, padded(size))
+                    skip(input, padded(hdrSize))
                     continue
                 }
             }
-            if (size < 0L) throw IOException("Negative tar entry size: $size")
+            var size = paxSize ?: hdrSize
+            if (size < 0L || size > Long.MAX_VALUE - BLOCK) {
+                throw IOException("Invalid tar entry size: $size")
+            }
             val name = paxPath ?: longName ?: headerName(header)
             val link = paxLink ?: longLink ?: cString(header, 157, 100)
             longName = null
@@ -163,7 +174,8 @@ class TarExtractor(
             paxPath = null
             paxLink = null
             paxSize = null
-            val mode = parseNumber(header, 100, 8).toInt() and 0xFFF
+            val modeVal = runCatching { parseNumber(header, 100, 8) }.getOrDefault(0L)
+            val mode = if (modeVal < 0L) 0 else (modeVal.toInt() and 0xFFF)
             val target = resolve(name)
             if (target == null) {
                 skip(input, padded(size))
@@ -171,7 +183,18 @@ class TarExtractor(
             }
             when (type) {
                 '5' -> {
-                    if (target.path in inFlightPaths) flushWriterPool()
+                    val targetPath = target.toPath()
+                    if (!freshRoot || target.path in writtenPaths || target.path in inFlightPaths) {
+                        flushWriterPool()
+                        if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS) &&
+                            !Files.isDirectory(targetPath, LinkOption.NOFOLLOW_LINKS)
+                        ) {
+                            if (!target.delete() && Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                                throw IOException("Failed to remove non-directory before mkdir: ${target.path}")
+                            }
+                            evictPathPrefix(target.path)
+                        }
+                    }
                     ensureDir(target)
                     deferredDirModes += target to (if (mode == 0) 0x1ED else mode) // 0755
                 }
@@ -182,24 +205,36 @@ class TarExtractor(
                         deleteIfExists(target)
                         createSymlink(link, target)
                         evictPathPrefix(target.path)
+                        if (freshRoot) writtenPaths.add(target.path)
                     }
                 }
                 '1' -> {
                     flushWriterPool()
                     if (link.indexOf('\u0000') < 0) {
                         val source = resolve(link)
-                        target.parentFile?.let(::ensureDir)
-                        deleteIfExists(target)
                         if (source != null) {
                             val sourcePath = source.toPath()
                             if (!Files.isSymbolicLink(sourcePath) &&
-                                Files.isRegularFile(sourcePath, LinkOption.NOFOLLOW_LINKS) &&
-                                source.canonicalPath.startsWith("$rootCanonical/")
+                                Files.isRegularFile(sourcePath, LinkOption.NOFOLLOW_LINKS)
                             ) {
-                                FileInputStream(source).use { src ->
-                                    FileOutputStream(target).use { src.copyTo(it, IO_BUFFER_SIZE) }
+                                val realSource = source.canonicalFile
+                                if (realSource.path.startsWith("$rootCanonical/")) {
+                                    target.parentFile?.let(::ensureDir)
+                                    if (realSource.path != target.path) {
+                                        val srcMode = readPosixMode(realSource)
+                                        val effectiveMode = when {
+                                            mode != 0 -> mode
+                                            srcMode != 0 -> srcMode
+                                            else -> 0x1A4
+                                        }
+                                        deleteIfExists(target)
+                                        FileInputStream(realSource).use { src ->
+                                            FileOutputStream(target).use { src.copyTo(it, IO_BUFFER_SIZE) }
+                                        }
+                                        if (freshRoot) writtenPaths.add(target.path)
+                                        chmod(target, effectiveMode)
+                                    }
                                 }
-                                chmod(target, if (mode == 0) 0x1A4 else mode)
                             }
                         }
                     }
@@ -291,7 +326,7 @@ class TarExtractor(
                 val fd = Os.open(
                     target.path,
                     OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_TRUNC or OsConstants.O_NOFOLLOW,
-                    mode,
+                    mode and 0x1FF,
                 )
                 try {
                     var off = 0
@@ -305,7 +340,16 @@ class TarExtractor(
                         if (written <= 0) throw IOException("Short write to ${target.path}")
                         off += written
                     }
-                    runCatching { Os.fchmod(fd, mode) }
+                    try {
+                        Os.fchmod(fd, mode)
+                    } catch (e: ErrnoException) {
+                        if ((mode and 0xE00) != 0 &&
+                            (e.errno == OsConstants.EPERM || e.errno == OsConstants.EINVAL || e.errno == OsConstants.ENOTSUP)
+                        ) {
+                            runCatching { Os.fchmod(fd, mode and 0x1FF) }
+                        }
+                    } catch (_: Throwable) {
+                    }
                 } finally {
                     runCatching { Os.close(fd) }
                 }
@@ -391,9 +435,9 @@ class TarExtractor(
         return BUCKET_SIZES.lastIndex
     }
 
-    /** Maps an archive path into [root]; rejects NUL bytes and any path escaping [root]. */
+    /** Maps an archive path into [root]; rejects absolute paths, NUL bytes, and any path escaping [root]. */
     private fun resolve(name: String): File? {
-        if (name.indexOf('\u0000') >= 0) return null
+        if (name.isEmpty() || name[0] == '/' || name.indexOf('\u0000') >= 0) return null
         val segments = ArrayList<String>()
         for (part in name.split('/')) {
             when {
@@ -435,8 +479,20 @@ class TarExtractor(
 
     private fun ensureDir(dir: File) {
         val path = dir.path
-        if (!createdDirs.add(path)) return
-        dir.mkdirs()
+        if (path in createdDirs) return
+        if (inFlightPaths.isNotEmpty() && inFlightPaths.any { it == path || path.startsWith("$it/") }) {
+            flushWriterPool()
+        }
+        val nioPath = dir.toPath()
+        if (!Files.isDirectory(nioPath, LinkOption.NOFOLLOW_LINKS)) {
+            if (Files.exists(nioPath, LinkOption.NOFOLLOW_LINKS)) {
+                throw IOException("Cannot create directory over existing non-directory: $path")
+            }
+            if (!dir.mkdirs() && !Files.isDirectory(nioPath, LinkOption.NOFOLLOW_LINKS)) {
+                throw IOException("Failed to create directory: $path")
+            }
+        }
+        createdDirs.add(path)
         if (path == rootCanonical) return
         if (freshRoot) writtenPaths.add(path)
         var cur = dir.parentFile
@@ -502,8 +558,51 @@ class TarExtractor(
     private fun chmod(file: File, mode: Int) {
         try {
             Os.chmod(file.path, mode)
+            return
+        } catch (e: ErrnoException) {
+            if ((mode and 0xE00) != 0 &&
+                (e.errno == OsConstants.EPERM || e.errno == OsConstants.EINVAL || e.errno == OsConstants.ENOTSUP)
+            ) {
+                runCatching { Os.chmod(file.path, mode and 0x1FF) }
+            }
+            return
+        } catch (_: Throwable) {
+            // Non-Android JVM fallback (e.g. host Linux unit tests).
+        }
+        runCatching {
+            val perms = EnumSet.noneOf(PosixFilePermission::class.java)
+            if ((mode and 0x100) != 0) perms.add(PosixFilePermission.OWNER_READ)
+            if ((mode and 0x080) != 0) perms.add(PosixFilePermission.OWNER_WRITE)
+            if ((mode and 0x040) != 0) perms.add(PosixFilePermission.OWNER_EXECUTE)
+            if ((mode and 0x020) != 0) perms.add(PosixFilePermission.GROUP_READ)
+            if ((mode and 0x010) != 0) perms.add(PosixFilePermission.GROUP_WRITE)
+            if ((mode and 0x008) != 0) perms.add(PosixFilePermission.GROUP_EXECUTE)
+            if ((mode and 0x004) != 0) perms.add(PosixFilePermission.OTHERS_READ)
+            if ((mode and 0x002) != 0) perms.add(PosixFilePermission.OTHERS_WRITE)
+            if ((mode and 0x001) != 0) perms.add(PosixFilePermission.OTHERS_EXECUTE)
+            Files.setPosixFilePermissions(file.toPath(), perms)
+        }
+    }
+
+    private fun readPosixMode(file: File): Int {
+        try {
+            return Os.lstat(file.path).st_mode and 0xFFF
         } catch (_: Throwable) {
         }
+        return runCatching {
+            val perms = Files.getPosixFilePermissions(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+            var m = 0
+            if (PosixFilePermission.OWNER_READ in perms) m = m or 0x100
+            if (PosixFilePermission.OWNER_WRITE in perms) m = m or 0x080
+            if (PosixFilePermission.OWNER_EXECUTE in perms) m = m or 0x040
+            if (PosixFilePermission.GROUP_READ in perms) m = m or 0x020
+            if (PosixFilePermission.GROUP_WRITE in perms) m = m or 0x010
+            if (PosixFilePermission.GROUP_EXECUTE in perms) m = m or 0x008
+            if (PosixFilePermission.OTHERS_READ in perms) m = m or 0x004
+            if (PosixFilePermission.OTHERS_WRITE in perms) m = m or 0x002
+            if (PosixFilePermission.OTHERS_EXECUTE in perms) m = m or 0x001
+            m
+        }.getOrElse { if (file.canExecute()) 0x1ED else 0x1A4 }
     }
 
     private fun headerName(h: ByteArray): String {
@@ -520,28 +619,87 @@ class TarExtractor(
     }
 
     private fun parseNumber(h: ByteArray, off: Int, len: Int): Long {
-        if (h[off].toInt() and 0x80 != 0) { // GNU base-256 (signed)
-            val negative = (h[off].toInt() and 0x40) != 0
-            var v = if (negative) -1L else 0L
-            v = (v shl 7) or (h[off].toLong() and 0x7F)
-            for (i in off + 1 until off + len) v = (v shl 8) or (h[i].toLong() and 0xFF)
+        if (len == 0) return 0L
+        val first = h[off].toInt() and 0xFF
+        if ((first and 0x80) != 0) { // GNU base-256 (signed)
+            if ((first and 0x40) != 0) return -1L
+            var v = (first and 0x7F).toLong()
+            for (i in off + 1 until off + len) {
+                if (v > (Long.MAX_VALUE ushr 8)) {
+                    throw IOException("Overflowing GNU base-256 tar header number")
+                }
+                v = (v shl 8) or (h[i].toLong() and 0xFFL)
+            }
             return v
         }
-        val s = cString(h, off, len).trim()
-        return if (s.isEmpty()) 0L else s.toLong(8)
+        var i = off
+        val end = off + len
+        while (i < end && (h[i] == ' '.code.toByte() || h[i] == 0.toByte())) i++
+        var v = 0L
+        var sawDigit = false
+        while (i < end) {
+            val b = h[i].toInt() and 0xFF
+            if (b == 0 || b == ' '.code) break
+            if (b < '0'.code || b > '7'.code) {
+                throw IOException("Invalid octal digit in tar header field")
+            }
+            sawDigit = true
+            val d = (b - '0'.code).toLong()
+            if (v > (Long.MAX_VALUE - d) / 8L) {
+                throw IOException("Overflowing octal tar header number")
+            }
+            v = (v shl 3) or d
+            i++
+        }
+        return if (sawDigit) v else 0L
     }
 
-    private fun parsePax(text: String): Map<String, String> {
+    private fun verifyChecksum(h: ByteArray): Boolean {
+        val expected = try {
+            parseNumber(h, 148, 8)
+        } catch (_: IOException) {
+            return false
+        }
+        if (expected < 0L) return false
+        var unsignedSum = 0L
+        var signedSum = 0L
+        for (i in 0 until BLOCK) {
+            val b = if (i in 148 until 156) ' '.code.toByte() else h[i]
+            unsignedSum += (b.toInt() and 0xFF).toLong()
+            signedSum += b.toLong()
+        }
+        return expected == unsignedSum || expected == signedSum
+    }
+
+    private fun parsePax(bytes: ByteArray): Map<String, String> {
         val out = HashMap<String, String>()
         var i = 0
-        val bytes = text.toByteArray(Charsets.UTF_8)
         while (i < bytes.size) {
             var sp = i
             while (sp < bytes.size && bytes[sp] != ' '.code.toByte()) sp++
-            val len = String(bytes, i, sp - i, Charsets.US_ASCII).toIntOrNull() ?: break
-            val recordLen = len - (sp - i) - 2 // minus trailing \n
-            if (recordLen < 0 || sp + 1 + recordLen > bytes.size) break
-            val record = String(bytes, sp + 1, recordLen, Charsets.UTF_8)
+            if (sp == i || sp >= bytes.size) break
+            var lenLong = 0L
+            var badLen = false
+            for (j in i until sp) {
+                val c = bytes[j].toInt() and 0xFF
+                if (c < '0'.code || c > '9'.code) {
+                    badLen = true
+                    break
+                }
+                val d = (c - '0'.code).toLong()
+                if (lenLong > (Int.MAX_VALUE.toLong() - d) / 10L) {
+                    badLen = true
+                    break
+                }
+                lenLong = lenLong * 10L + d
+            }
+            if (badLen) break
+            val len = lenLong.toInt()
+            val headerPrefixLen = sp - i
+            if (len < headerPrefixLen + 2 || len > bytes.size - i) break
+            if (bytes[i + len - 1] != '\n'.code.toByte()) break
+            val kvLen = len - headerPrefixLen - 2 // exclude trailing '\n'
+            val record = String(bytes, sp + 1, kvLen, Charsets.UTF_8)
             val eq = record.indexOf('=')
             if (eq > 0) out[record.substring(0, eq)] = record.substring(eq + 1)
             i += len
@@ -549,13 +707,36 @@ class TarExtractor(
         return out
     }
 
-    private fun readString(input: InputStream, size: Long): String {
+    private fun parsePaxSize(raw: String): Long {
+        if (raw.isEmpty()) throw IOException("Empty PAX size record")
+        if (raw[0] == '-') throw IOException("Negative PAX tar entry size: $raw")
+        var v = 0L
+        for (c in raw) {
+            if (c < '0' || c > '9') throw IOException("Malformed PAX size record: $raw")
+            val d = (c - '0').toLong()
+            if (v > (Long.MAX_VALUE - d) / 10L) {
+                throw IOException("Overflowing PAX size record: $raw")
+            }
+            v = v * 10L + d
+        }
+        if (v > Long.MAX_VALUE - BLOCK) {
+            throw IOException("Overflowing PAX size record: $raw")
+        }
+        return v
+    }
+
+    private fun readExtBytes(input: InputStream, size: Long): ByteArray {
         if (size !in 1L..MAX_HEADER_STRING_BYTES) {
             throw IOException("Invalid tar extended header length: $size")
         }
         val buf = ByteArray(size.toInt())
         if (!readFully(input, buf)) throw IOException("truncated tar header data")
         skip(input, padded(size) - size)
+        return buf
+    }
+
+    private fun readString(input: InputStream, size: Long): String {
+        val buf = readExtBytes(input, size)
         var end = buf.size
         while (end > 0 && buf[end - 1].toInt() == 0) end--
         return String(buf, 0, end, Charsets.UTF_8)

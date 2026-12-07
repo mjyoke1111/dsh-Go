@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:dsh_client/dsh_client.dart' show DshLaunchUrl;
@@ -12,31 +13,39 @@ import '../../state/hosts_state.dart';
 import '../../state/shared_prefs_provider.dart';
 import '../../theme/feather_theme.dart';
 
+typedef HostProfileTester = Future<HostTestResult> Function(
+  HostProfile host, {
+  HostTestCancelToken? cancelToken,
+  SharedPreferences? prefs,
+});
+
 /// Shows a clean modal sheet to add or edit a Direct HTTP/WS or SSH Tunnel host.
 Future<HostProfile?> showHostEditorSheet(
   BuildContext context, {
   HostProfile? existing,
   SharedPreferences? prefs,
+  HostProfileTester? hostTester,
 }) {
   return showModalBottomSheet<HostProfile>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
-    builder: (sheetContext) => _HostEditorSheet(existing: existing, prefs: prefs),
+    builder: (sheetContext) => HostEditorSheet(existing: existing, prefs: prefs, hostTester: hostTester),
   );
 }
 
-class _HostEditorSheet extends ConsumerStatefulWidget {
-  const _HostEditorSheet({this.existing, this.prefs});
+class HostEditorSheet extends ConsumerStatefulWidget {
+  const HostEditorSheet({super.key, this.existing, this.prefs, this.hostTester});
 
   final HostProfile? existing;
   final SharedPreferences? prefs;
+  final HostProfileTester? hostTester;
 
   @override
-  ConsumerState<_HostEditorSheet> createState() => _HostEditorSheetState();
+  ConsumerState<HostEditorSheet> createState() => _HostEditorSheetState();
 }
 
-class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
+class _HostEditorSheetState extends ConsumerState<HostEditorSheet> {
   late HostKind _kind;
   late final TextEditingController _nameController;
   late final TextEditingController _urlController;
@@ -51,6 +60,7 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
 
   bool _usePrivateKey = false;
   bool _obscureSecret = true;
+  bool _obscureRemoteToken = true;
   bool _testing = false;
   HostTestCancelToken? _testCancelToken;
   HostTestResult? _testResult;
@@ -74,10 +84,15 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
     _usePrivateKey = (e?.sshPrivateKey?.trim().isNotEmpty ?? false);
   }
 
-  @override
-  void dispose() {
+  void _cancelPendingTest() {
     _testCancelToken?.cancel();
     _testCancelToken = null;
+    _testing = false;
+  }
+
+  @override
+  void dispose() {
+    _cancelPendingTest();
     _nameController.dispose();
     _urlController.dispose();
     _tokenController.dispose();
@@ -144,6 +159,13 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
       if (token.isEmpty && (uri.queryParameters['token']?.isNotEmpty ?? false)) {
         token = uri.queryParameters['token']!;
       }
+      if (token.isEmpty) {
+        setState(() {
+          _error = 'Enter a launch token or paste a dsh web URL containing ?token=...';
+          _testResult = null;
+        });
+        return null;
+      }
       final cleanUri = Uri(
         scheme: uri.scheme,
         host: uri.host,
@@ -156,7 +178,7 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
         name: name.isEmpty ? cleanUri.host : name,
         kind: HostKind.directHttp,
         url: rawUrl,
-        token: token.isEmpty ? null : token,
+        token: token,
       );
     }
 
@@ -258,11 +280,18 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
     });
 
     try {
-      final result = await testHostProfile(
-        draft,
-        cancelToken: cancelToken,
-        prefs: _readSharedPrefsOrNull(),
-      );
+      final hostTester = widget.hostTester;
+      final result = hostTester != null
+          ? await hostTester(
+              draft,
+              cancelToken: cancelToken,
+              prefs: _readSharedPrefsOrNull(),
+            )
+          : await testHostProfile(
+              draft,
+              cancelToken: cancelToken,
+              prefs: _readSharedPrefsOrNull(),
+            );
       if (!mounted || cancelToken.isCancelled) return;
       setState(() => _testResult = result);
     } catch (e) {
@@ -287,19 +316,39 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
   void _save() {
     final profile = _buildDraftProfile();
     if (profile == null) return;
-    Navigator.of(context).pop(profile);
+    final nav = Navigator.of(context);
+    if (nav.canPop()) nav.pop(profile);
   }
 
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
+    final screenHeight = MediaQuery.sizeOf(context).height;
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
 
-    return Padding(
-      padding: EdgeInsets.only(bottom: bottomInset),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.88),
-        child: Column(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final ancestorConsumedInset =
+            constraints.hasBoundedHeight && constraints.maxHeight <= screenHeight - bottomInset + 1.0;
+        final effectiveBottomInset = ancestorConsumedInset
+            ? 0.0
+            : (constraints.hasBoundedHeight
+                ? math.min(bottomInset, math.max(0.0, constraints.maxHeight))
+                : bottomInset);
+        final usableHeight = constraints.hasBoundedHeight
+            ? math.max(0.0, constraints.maxHeight - effectiveBottomInset)
+            : math.max(0.0, screenHeight - bottomInset);
+        final preferredMax = math.min(usableHeight * 0.92, screenHeight * 0.88);
+        final sheetMaxHeight = math.min(
+          usableHeight,
+          math.max(math.min(180.0, usableHeight), preferredMax),
+        );
+
+        return Padding(
+          padding: EdgeInsets.only(bottom: effectiveBottomInset),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: sheetMaxHeight),
+            child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -307,12 +356,16 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
               padding: const EdgeInsets.fromLTRB(16, 14, 10, 12),
               child: Row(
                 children: [
-                  Text(
-                    widget.existing == null ? 'Add Host' : 'Edit Host',
-                    style: Theme.of(context).textTheme.titleMedium,
+                  Expanded(
+                    child: Text(
+                      widget.existing == null ? 'Add Host' : 'Edit Host',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
                   ),
-                  const Spacer(),
                   IconButton(
+                    tooltip: 'Close',
                     onPressed: () => Navigator.of(context).pop(),
                     icon: Icon(Icons.close_rounded, size: 20, color: c.inkSecondary),
                   ),
@@ -330,11 +383,16 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
                       leftLabel: 'Direct HTTP / WS',
                       rightLabel: 'SSH Tunnel',
                       rightSelected: _kind == HostKind.sshTunnel,
-                      onChanged: (isSsh) => setState(() {
-                        _kind = isSsh ? HostKind.sshTunnel : HostKind.directHttp;
-                        _error = null;
-                        _testResult = null;
-                      }),
+                      onChanged: (isSsh) {
+                        final nextKind = isSsh ? HostKind.sshTunnel : HostKind.directHttp;
+                        if (nextKind == _kind) return;
+                        _cancelPendingTest();
+                        setState(() {
+                          _kind = nextKind;
+                          _error = null;
+                          _testResult = null;
+                        });
+                      },
                     ),
                     const SizedBox(height: 14),
                     TextField(
@@ -365,6 +423,7 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
                         decoration: InputDecoration(
                           labelText: 'Launch token (optional if in URL)',
                           suffixIcon: IconButton(
+                            tooltip: _obscureSecret ? 'Show launch token' : 'Hide launch token',
                             onPressed: () => setState(() => _obscureSecret = !_obscureSecret),
                             icon: Icon(
                               _obscureSecret ? Icons.visibility_outlined : Icons.visibility_off_outlined,
@@ -377,7 +436,7 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
                       Row(
                         children: [
                           Expanded(
-                            flex: 3,
+                            flex: 5,
                             child: TextField(
                               controller: _sshHostController,
                               autocorrect: false,
@@ -389,6 +448,7 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
                           ),
                           const SizedBox(width: 10),
                           Expanded(
+                            flex: 2,
                             child: TextField(
                               controller: _sshPortController,
                               keyboardType: TextInputType.number,
@@ -411,11 +471,15 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
                         leftLabel: 'Password',
                         rightLabel: 'Private Key (PEM)',
                         rightSelected: _usePrivateKey,
-                        onChanged: (useKey) => setState(() {
-                          _usePrivateKey = useKey;
-                          _error = null;
-                          _testResult = null;
-                        }),
+                        onChanged: (useKey) {
+                          if (useKey == _usePrivateKey) return;
+                          _cancelPendingTest();
+                          setState(() {
+                            _usePrivateKey = useKey;
+                            _error = null;
+                            _testResult = null;
+                          });
+                        },
                       ),
                       const SizedBox(height: 12),
                       if (!_usePrivateKey)
@@ -428,6 +492,7 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
                           decoration: InputDecoration(
                             labelText: 'SSH Password',
                             suffixIcon: IconButton(
+                              tooltip: _obscureSecret ? 'Show password' : 'Hide password',
                               onPressed: () => setState(() => _obscureSecret = !_obscureSecret),
                               icon: Icon(
                                 _obscureSecret ? Icons.visibility_outlined : Icons.visibility_off_outlined,
@@ -447,7 +512,7 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
                           style: FeatherStyle.mono(fontSize: 11.5, color: c.ink),
                           decoration: const InputDecoration(
                             labelText: 'SSH Private Key (PEM)',
-                            hintText: '-----BEGIN OPENSSH PRIVATE KEY-----',
+                            hintText: 'Paste OpenSSH or PEM private key',
                             alignLabelWithHint: true,
                           ),
                         ),
@@ -465,24 +530,33 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
                       Row(
                         children: [
                           Expanded(
+                            flex: 2,
                             child: TextField(
                               controller: _remotePortController,
                               keyboardType: TextInputType.number,
-                              decoration: const InputDecoration(labelText: 'Remote DSH Port'),
+                              decoration: const InputDecoration(labelText: 'Port'),
                             ),
                           ),
                           const SizedBox(width: 10),
                           Expanded(
-                            flex: 2,
+                            flex: 5,
                             child: TextField(
                               controller: _remoteTokenController,
-                              obscureText: _obscureSecret,
+                              obscureText: _obscureRemoteToken,
                               autocorrect: false,
                               enableSuggestions: false,
                               enableIMEPersonalizedLearning: false,
-                              decoration: const InputDecoration(
+                              decoration: InputDecoration(
                                 labelText: 'Remote Launch Token',
                                 hintText: 'Token or dsh web URL',
+                                suffixIcon: IconButton(
+                                  tooltip: _obscureRemoteToken ? 'Show remote launch token' : 'Hide remote launch token',
+                                  onPressed: () => setState(() => _obscureRemoteToken = !_obscureRemoteToken),
+                                  icon: Icon(
+                                    _obscureRemoteToken ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+                                    size: 18,
+                                  ),
+                                ),
                               ),
                             ),
                           ),
@@ -565,17 +639,19 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
                                         child: CircularProgressIndicator(strokeWidth: 1.7, color: c.accent),
                                       ),
                                       const SizedBox(width: 8),
-                                      const Text('Testing...'),
+                                      const Flexible(
+                                        child: Text('Testing...', maxLines: 1, overflow: TextOverflow.ellipsis),
+                                      ),
                                     ],
                                   )
-                                : const Text('Test Connection'),
+                                : const Text('Test Connection', maxLines: 1, overflow: TextOverflow.ellipsis),
                           ),
                         ),
                         const SizedBox(width: 10),
                         Expanded(
                           child: FilledButton(
                             onPressed: _testing ? null : _save,
-                            child: const Text('Save'),
+                            child: const Text('Save', maxLines: 1, overflow: TextOverflow.ellipsis),
                           ),
                         ),
                       ],
@@ -586,7 +662,9 @@ class _HostEditorSheetState extends ConsumerState<_HostEditorSheet> {
             ),
           ],
         ),
-      ),
+          ),
+        );
+      },
     );
   }
 }
@@ -616,7 +694,7 @@ class _SegmentPair extends StatelessWidget {
             duration: FeatherStyle.animFast,
             curve: FeatherStyle.animCurve,
             alignment: Alignment.center,
-            padding: const EdgeInsets.symmetric(vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
             decoration: BoxDecoration(
               color: selected ? c.bg : Colors.transparent,
               borderRadius: BorderRadius.circular(8),
@@ -624,6 +702,8 @@ class _SegmentPair extends StatelessWidget {
             ),
             child: Text(
               label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 13,
                 fontWeight: selected ? FontWeight.w600 : FontWeight.w500,

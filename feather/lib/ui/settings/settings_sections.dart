@@ -52,7 +52,16 @@ Future<void> _openValidatedUrl(
     _showSettingsSnack(context, 'Blocked untrusted update host.');
     return;
   }
-  await launchUrl(uri, mode: LaunchMode.externalApplication);
+  try {
+    final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (!launched && context.mounted) {
+      _showSettingsSnack(context, 'Could not open link.');
+    }
+  } on Object {
+    if (context.mounted) {
+      _showSettingsSnack(context, 'Could not open link.');
+    }
+  }
 }
 
 /// 1. Isolated API Keys & Providers section.
@@ -67,9 +76,24 @@ class _ApiKeysAndProvidersSectionState extends ConsumerState<ApiKeysAndProviders
   final TextEditingController _deepseekKeyController = TextEditingController();
   bool _obscureKey = true;
   bool _savingKey = false;
+  bool _hasKeyInput = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _deepseekKeyController.addListener(_onKeyChanged);
+  }
+
+  void _onKeyChanged() {
+    final nextHasKey = _deepseekKeyController.text.trim().isNotEmpty;
+    if (nextHasKey != _hasKeyInput) {
+      setState(() => _hasKeyInput = nextHasKey);
+    }
+  }
 
   @override
   void dispose() {
+    _deepseekKeyController.removeListener(_onKeyChanged);
     _deepseekKeyController.dispose();
     super.dispose();
   }
@@ -105,6 +129,7 @@ class _ApiKeysAndProvidersSectionState extends ConsumerState<ApiKeysAndProviders
   }
 
   Future<void> _confirmRemoveProvider(ProviderProfile profile) async {
+    final c = context.featherColors;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -113,6 +138,10 @@ class _ApiKeysAndProvidersSectionState extends ConsumerState<ApiKeysAndProviders
         actions: [
           TextButton(onPressed: () => Navigator.of(dialogContext).pop(false), child: const Text('Cancel')),
           FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: c.danger,
+              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+            ),
             onPressed: () => Navigator.of(dialogContext).pop(true),
             child: const Text('Remove'),
           ),
@@ -173,8 +202,15 @@ class _ApiKeysAndProvidersSectionState extends ConsumerState<ApiKeysAndProviders
                   children: [
                     Row(
                       children: [
-                        Text('DeepSeek API Key', style: Theme.of(context).textTheme.titleSmall),
-                        const Spacer(),
+                        Expanded(
+                          child: Text(
+                            'DeepSeek API Key',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
                         _StatusTag(
                           label: deepseekKeyConfigured ? 'Configured' : 'Not set',
                           color: deepseekKeyConfigured ? c.success : c.inkMuted,
@@ -199,6 +235,7 @@ class _ApiKeysAndProvidersSectionState extends ConsumerState<ApiKeysAndProviders
                         hintText: deepseekKeyConfigured ? 'Replace key (sk-...)' : 'sk-...',
                         fillColor: c.bg,
                         suffixIcon: IconButton(
+                          tooltip: _obscureKey ? 'Show API key' : 'Hide API key',
                           onPressed: () => setState(() => _obscureKey = !_obscureKey),
                           icon: Icon(
                             _obscureKey ? Icons.visibility_outlined : Icons.visibility_off_outlined,
@@ -212,7 +249,7 @@ class _ApiKeysAndProvidersSectionState extends ConsumerState<ApiKeysAndProviders
                       children: [
                         Expanded(
                           child: FilledButton(
-                            onPressed: _savingKey ? null : _saveDeepSeekKey,
+                            onPressed: (_savingKey || !_hasKeyInput) ? null : _saveDeepSeekKey,
                             child: const Text('Save Key'),
                           ),
                         ),
@@ -234,6 +271,7 @@ class _ApiKeysAndProvidersSectionState extends ConsumerState<ApiKeysAndProviders
                 if (i > 0) Divider(color: c.border, height: 1),
                 _ProviderRow(
                   profile: customProviders[i],
+                  onEdit: () => unawaited(showCustomProviderSheet(context, existing: customProviders[i])),
                   onDelete: () => unawaited(_confirmRemoveProvider(customProviders[i])),
                 ),
               ],
@@ -296,6 +334,7 @@ class LocalEngineSection extends ConsumerWidget {
   }
 
   Future<void> _confirmUninstall(BuildContext context, WidgetRef ref) async {
+    final c = context.featherColors;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -307,6 +346,10 @@ class LocalEngineSection extends ConsumerWidget {
         actions: [
           TextButton(onPressed: () => Navigator.of(dialogContext).pop(false), child: const Text('Cancel')),
           FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: c.danger,
+              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+            ),
             onPressed: () => Navigator.of(dialogContext).pop(true),
             child: const Text('Uninstall'),
           ),
@@ -339,8 +382,15 @@ class LocalEngineSection extends ConsumerWidget {
                   children: [
                     Row(
                       children: [
-                        Text('On-Device Runtime', style: Theme.of(context).textTheme.titleSmall),
-                        const Spacer(),
+                        Expanded(
+                          child: Text(
+                            'On-Device Runtime',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
                         _StatusTag(
                           label: _enginePhaseLabel(runtime.phase, hibernated),
                           color: _enginePhaseColor(c, runtime.phase, hibernated),
@@ -467,10 +517,17 @@ class HostsAndSshSection extends ConsumerWidget {
   Future<void> _addOrEditHost(BuildContext context, WidgetRef ref, [HostProfile? existing]) async {
     final saved = await showHostEditorSheet(context, existing: existing);
     if (saved == null || !context.mounted) return;
-    await ref.read(hostsProvider.notifier).saveHost(saved);
+    try {
+      await ref.read(hostsProvider.notifier).saveHost(saved);
+    } on Object catch (e) {
+      if (context.mounted) {
+        _showSettingsSnack(context, 'Could not save host securely: $e');
+      }
+    }
   }
 
   Future<void> _confirmRemoveHost(BuildContext context, WidgetRef ref, HostProfile host) async {
+    final c = context.featherColors;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -479,6 +536,10 @@ class HostsAndSshSection extends ConsumerWidget {
         actions: [
           TextButton(onPressed: () => Navigator.of(dialogContext).pop(false), child: const Text('Cancel')),
           FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: c.danger,
+              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+            ),
             onPressed: () => Navigator.of(dialogContext).pop(true),
             child: const Text('Delete'),
           ),
@@ -486,7 +547,13 @@ class HostsAndSshSection extends ConsumerWidget {
       ),
     );
     if (confirmed != true || !context.mounted) return;
-    await ref.read(hostsProvider.notifier).removeHost(host.id);
+    try {
+      await ref.read(hostsProvider.notifier).removeHost(host.id);
+    } on Object catch (e) {
+      if (context.mounted) {
+        _showSettingsSnack(context, 'Could not remove host: $e');
+      }
+    }
   }
 
   @override
@@ -795,9 +862,13 @@ class _SectionHeader extends StatelessWidget {
       padding: const EdgeInsets.only(left: 2, bottom: 8),
       child: Row(
         children: [
-          Text(
-            title,
-            style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: c.inkSecondary),
+          Flexible(
+            child: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: c.inkSecondary),
+            ),
           ),
           if (trailing != null) ...[
             const SizedBox(width: 8),
@@ -876,9 +947,14 @@ class _MonoMeta extends StatelessWidget {
 }
 
 class _ProviderRow extends StatelessWidget {
-  const _ProviderRow({required this.profile, required this.onDelete});
+  const _ProviderRow({
+    required this.profile,
+    required this.onEdit,
+    required this.onDelete,
+  });
 
   final ProviderProfile profile;
+  final VoidCallback onEdit;
   final VoidCallback onDelete;
 
   @override
@@ -896,7 +972,12 @@ class _ProviderRow extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(profile.label, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: c.ink)),
+                Text(
+                  profile.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: c.ink),
+                ),
                 const SizedBox(height: 2),
                 Text(
                   subtitleParts.join(' · '),
@@ -915,8 +996,15 @@ class _ProviderRow extends StatelessWidget {
             ),
           ),
           IconButton(
+            onPressed: onEdit,
+            tooltip: 'Edit provider',
+            visualDensity: VisualDensity.compact,
+            icon: Icon(Icons.edit_outlined, size: 18, color: c.inkSecondary),
+          ),
+          IconButton(
             onPressed: onDelete,
             tooltip: 'Remove provider',
+            visualDensity: VisualDensity.compact,
             icon: Icon(Icons.delete_outline_rounded, size: 19, color: c.inkMuted),
           ),
         ],
@@ -957,7 +1045,7 @@ class _HostRow extends StatelessWidget {
             Icon(
               active ? Icons.check_circle_rounded : Icons.circle_outlined,
               size: 18,
-              color: active ? c.accent : c.border,
+              color: active ? c.accent : c.inkMuted,
             ),
             const SizedBox(width: 10),
             Icon(icon, size: 18, color: active ? c.accent : c.inkSecondary),

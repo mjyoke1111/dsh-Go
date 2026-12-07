@@ -607,11 +607,7 @@ class DshConnection {
     final unsubscribe = abort?._listen(() {
       if (settled) return;
       unawaited(responseBody?.cancel().catchError((Object _) {}));
-      try {
-        request?.abort(const DshClosedException('HTTP request cancelled'));
-      } catch (_) {
-        /* Already closed. */
-      }
+      _abortRequest(request, const DshClosedException('HTTP request cancelled'));
       if (!cancelled.isCompleted) cancelled.completeError(const DshClosedException('HTTP request cancelled'));
     });
     Future<DshHttpResponse> run() async {
@@ -621,15 +617,13 @@ class DshConnection {
       if (deadlineError != null) {
         // openUrl can finish after the exchange deadline (for example, while
         // queued for a connection). Own the aborted request without sending it.
-        unawaited(req.done.then<void>((_) {}, onError: (Object _, StackTrace _) {}));
-        req.abort(deadlineError);
+        _abortRequest(req, deadlineError);
         throw deadlineError;
       }
       // A cancellation can win the same way. Never attach the cookie or body to
       // the late request.
       if (abort != null && (abort.isAborted || settled)) {
-        unawaited(req.done.then<void>((_) {}, onError: (Object _, StackTrace _) {}));
-        req.abort(const DshClosedException('HTTP request cancelled'));
+        _abortRequest(req, const DshClosedException('HTTP request cancelled'));
         throw const DshClosedException('HTTP request cancelled');
       }
       req.followRedirects = followRedirects;
@@ -648,7 +642,7 @@ class DshConnection {
       while (await chunks.moveNext()) {
         final chunk = chunks.current;
         if (maxResponseBytes != null && builder.length + chunk.length > maxResponseBytes) {
-          request?.abort();
+          _abortRequest(request);
           await chunks.cancel();
           throw DshProtocolException('$method ${uri.path}: response exceeds $maxResponseBytes bytes');
         }
@@ -674,7 +668,7 @@ class DshConnection {
       // Once headers arrived, request.abort no longer owns the response body.
       // Start cancellation without extending the caller's total deadline.
       unawaited(responseBody?.cancel().catchError((Object _) {}));
-      request?.abort(error);
+      _abortRequest(request, error);
       throw DshTransportException('$method ${uri.path} timed out', error);
     } on SocketException catch (error) {
       throw DshTransportException('$method ${uri.path} failed: ${error.message}', error);
@@ -691,12 +685,7 @@ class DshConnection {
   void _applyHost(HttpHeaders headers) {
     final override = hostHeader;
     if (override == null) return;
-    final parsed = Uri.tryParse('http://$override');
-    if (parsed == null || parsed.host.isEmpty) {
-      throw ArgumentError.value(override, 'hostHeader', 'expected host or host:port');
-    }
-    headers.host = parsed.host;
-    headers.port = parsed.hasPort ? parsed.port : 80;
+    applyHostHeader(headers, override, scheme: baseUri.scheme);
   }
 
   static Uri _normalizeBase(Uri uri) {
@@ -800,8 +789,7 @@ final class _DshHttpStream {
   Future<DshHttpStreamResponse> _open() async {
     final request = _request = await connection._http.openUrl('POST', uri);
     if (_closed || abort.isAborted || connection._closed) {
-      unawaited(request.done.then<void>((_) {}, onError: (Object _, StackTrace _) {}));
-      request.abort(_reason ?? const DshClosedException('HTTP request cancelled'));
+      _abortRequest(request, _reason ?? const DshClosedException('HTTP request cancelled'));
       throw _reason ?? const DshClosedException('HTTP request cancelled');
     }
     request.followRedirects = false;
@@ -860,11 +848,21 @@ final class _DshHttpStream {
     _unsubscribe?.call();
     _unsubscribe = null;
     if (!_cancelled.isCompleted) _cancelled.completeError(reason);
-    try {
-      _request?.abort(reason);
-    } catch (_) {
-      // The response may have completed between the caller and this cleanup.
-    }
+    _abortRequest(_request, reason);
     return _retirement = _reader?.cancel() ?? Future.value();
+  }
+}
+
+void _abortRequest(HttpClientRequest? request, [Object? exception]) {
+  if (request == null) return;
+  try {
+    unawaited(request.done.then<void>((_) {}, onError: (Object _, StackTrace _) {}));
+  } catch (_) {
+    /* Already closed or unavailable. */
+  }
+  try {
+    request.abort(exception);
+  } catch (_) {
+    /* Already closed. */
   }
 }

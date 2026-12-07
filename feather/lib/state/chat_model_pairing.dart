@@ -172,22 +172,22 @@ String? defaultOffReasoningEffortFor(ModelInfo model) {
 }
 
 /// Whether the current model supports toggling DeepThink via effort or sibling pairing.
+///
+/// Delegates directly to [computeDeepThinkToggleTarget] so the UI never renders
+/// an interactive DeepThink pill that cannot toggle to a valid target.
 bool canToggleDeepThinkFor({
   required ModelCatalog? catalog,
   required String? currentProvider,
   required String? currentModel,
-}) {
-  final activeModel = resolveActiveModelInfo(
-    catalog: catalog,
-    currentProvider: currentProvider,
-    currentModel: currentModel,
-  );
-  if (activeModel == null) return false;
-  if (activeModel.efforts.any((e) => e.id != 'off')) {
-    return true;
-  }
-  return findPairedDeepThinkModel(catalog, activeModel) != null;
-}
+  String? currentReasoningEffort,
+}) =>
+    computeDeepThinkToggleTarget(
+      catalog: catalog,
+      currentProvider: currentProvider,
+      currentModel: currentModel,
+      currentReasoningEffort: currentReasoningEffort,
+    ) !=
+    null;
 
 /// Whether DeepThink is currently active for the selected model & reasoning effort.
 bool isDeepThinkActiveFor({

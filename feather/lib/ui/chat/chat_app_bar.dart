@@ -189,6 +189,7 @@ class _ChatAppBarTitle extends ConsumerWidget {
                 ),
                 const SizedBox(width: 5),
                 Flexible(
+                  flex: 3,
                   child: Text(
                     pill.label,
                     maxLines: 1,
@@ -201,10 +202,14 @@ class _ChatAppBarTitle extends ConsumerWidget {
                     ' · ',
                     style: TextStyle(fontSize: 11, color: c.inkMuted, height: 1.15),
                   ),
-                  Text(
-                    compactTokens,
-                    maxLines: 1,
-                    style: FeatherStyle.mono(fontSize: 10.5, height: 1.15, color: c.inkMuted),
+                  Flexible(
+                    flex: 2,
+                    child: Text(
+                      compactTokens,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: FeatherStyle.mono(fontSize: 10.5, height: 1.15, color: c.inkMuted),
+                    ),
                   ),
                 ],
                 const SizedBox(width: 2),
@@ -237,6 +242,7 @@ class _ChatAppBarMenu extends ConsumerWidget {
           hasItems: s.items.isNotEmpty,
           sessionId: s.sessionId,
           running: s.running,
+          sending: s.sending,
           lastUsage: s.lastUsage,
         ),
       ),
@@ -258,7 +264,7 @@ class _ChatAppBarMenu extends ConsumerWidget {
       ),
       onSelected: onSelected,
       itemBuilder: (_) {
-        final canCompact = menu.sessionId != null && !menu.running;
+        final canCompact = isConnected && menu.sessionId != null && !menu.running && !menu.sending;
         final canCopy = menu.hasItems;
         return [
           if (menu.lastUsage != null) ...[

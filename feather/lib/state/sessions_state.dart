@@ -245,8 +245,8 @@ class SessionsState {
     }
 
     final todayStart = DateTime(now.year, now.month, now.day);
-    final yesterdayStart = todayStart.subtract(const Duration(days: 1));
-    final weekStart = todayStart.subtract(const Duration(days: 7));
+    final yesterdayStart = DateTime(now.year, now.month, now.day - 1);
+    final weekStart = DateTime(now.year, now.month, now.day - 7);
 
     final today = <SessionSummary>[];
     final yesterday = <SessionSummary>[];
@@ -298,19 +298,50 @@ class SessionsState {
 /// Hydrates the last active session synchronously from the active host's
 /// persisted sessions cache so cold start can immediately display frame-1 content.
 class ActiveSessionIdController extends Notifier<String?> {
+  String _ownerHostId = HostProfile.localId;
+
+  /// Host ID that owns the currently selected session ID.
+  String get ownerHostId => _ownerHostId;
+
   @override
   String? build() {
     final prefs = _tryReadSharedPrefs(ref);
     final hostId = _tryReadActiveHostId(ref);
+    _ownerHostId = hostId;
     return _readSessionsCache(prefs, hostId).lastActiveSessionId;
   }
 
-  void select(String? sessionId) {
-    if (state == sessionId) return;
+  void select(String? sessionId, {String? hostId}) {
+    final effectiveHostId = hostId ?? _resolveCurrentHostId();
+    final hostChanged = _ownerHostId != effectiveHostId;
+    if (state == sessionId && !hostChanged) return;
+    _ownerHostId = effectiveHostId;
     state = sessionId;
     final prefs = _tryReadSharedPrefs(ref);
-    final hostId = _tryReadActiveHostId(ref);
-    unawaited(_updateCachedLastActiveSessionId(prefs, hostId, sessionId));
+    unawaited(_updateCachedLastActiveSessionId(prefs, effectiveHostId, sessionId));
+  }
+
+  /// Synchronizes selection ownership to [hostId] using its cached last active
+  /// session without writing back to the previous host's cache.
+  void syncToHost(String hostId) {
+    if (_ownerHostId == hostId) return;
+    _ownerHostId = hostId;
+    final prefs = _tryReadSharedPrefs(ref);
+    final nextSessionId = _readSessionsCache(prefs, hostId).lastActiveSessionId;
+    if (state != nextSessionId) {
+      state = nextSessionId;
+    }
+  }
+
+  String _resolveCurrentHostId() {
+    try {
+      if (ref.read(connectionProvider.exists)) {
+        return ref.read(connectionProvider).host.id;
+      }
+    } on Object {
+      // Fall back to hostsProvider below.
+    }
+    return _tryReadActiveHostId(ref);
   }
 }
 
@@ -353,12 +384,12 @@ class SessionsController extends Notifier<SessionsState> {
       (previous, next) {
         final hostChanged = previous != null && previous.hostId != next.hostId;
         if (hostChanged) {
-          _flushCacheSave();
+          unawaited(_flushCacheSave());
           _boundHostId = next.hostId;
           final nextCache = _readSessionsCache(_prefs, next.hostId);
           _lastCachedSessions = nextCache.sessions;
           _lastActiveSessionId = nextCache.lastActiveSessionId;
-          ref.read(activeSessionIdProvider.notifier).select(nextCache.lastActiveSessionId);
+          ref.read(activeSessionIdProvider.notifier).syncToHost(next.hostId);
         }
 
         final nextClient = next.isUnauthorized ? null : next.client;
@@ -382,7 +413,7 @@ class SessionsController extends Notifier<SessionsState> {
 
     ref.onDispose(() {
       _generation++;
-      _flushCacheSave();
+      unawaited(_flushCacheSave());
       _unbindClient();
     });
 
@@ -476,9 +507,9 @@ class SessionsController extends Notifier<SessionsState> {
         if (!ref.mounted || gen != _generation) return;
         switch (update) {
           case WorkspaceBaseline(:final archivedSessionIds):
-            _applyArchivedIds(archivedSessionIds);
+            _applyArchivedIds(archivedSessionIds, isBaseline: true);
           case WorkspaceArchivedUpdate(:final archivedSessionIds):
-            _applyArchivedIds(archivedSessionIds);
+            _applyArchivedIds(archivedSessionIds, isBaseline: false);
           default:
             break;
         }
@@ -487,18 +518,59 @@ class SessionsController extends Notifier<SessionsState> {
     );
   }
 
-  void _applyArchivedIds(List<String> archivedIds) {
+  void _applyArchivedIds(List<String> archivedIds, {bool isBaseline = false}) {
+    final previousArchived = Set<String>.of(_archivedIds);
+    final nextArchived = Set<String>.of(archivedIds);
+    final unarchivedAny = !isBaseline && previousArchived.any((id) => !nextArchived.contains(id));
+
     _archivedIds
       ..clear()
-      ..addAll(archivedIds);
-    if (_archivedIds.isEmpty || state.sessions.isEmpty) return;
-    final filtered = [
-      for (final session in state.sessions)
-        if (!_archivedIds.contains(session.sessionId)) session,
-    ];
-    if (filtered.length != state.sessions.length) {
-      state = state.copyWith(sessions: List<SessionSummary>.unmodifiable(filtered));
-      _scheduleCacheSave();
+      ..addAll(nextArchived);
+
+    if (_archivedIds.isNotEmpty) {
+      final activeId = ref.read(activeSessionIdProvider);
+      if (activeId != null && _archivedIds.contains(activeId)) {
+        ref.read(activeSessionIdProvider.notifier).select(null, hostId: _boundHostId);
+      }
+
+      final removedIds = <String>[];
+      final filtered = <SessionSummary>[];
+      for (final session in state.sessions) {
+        if (_archivedIds.contains(session.sessionId)) {
+          removedIds.add(session.sessionId);
+        } else {
+          filtered.add(session);
+        }
+      }
+
+      final hasArchivedSnippet = state.previewSnippets.keys.any(_archivedIds.contains);
+      final nextSnippets = hasArchivedSnippet
+          ? Map<String, String>.unmodifiable(<String, String>{
+              for (final entry in state.previewSnippets.entries)
+                if (!_archivedIds.contains(entry.key)) entry.key: entry.value,
+            })
+          : state.previewSnippets;
+
+      if (removedIds.isNotEmpty || hasArchivedSnippet) {
+        state = state.copyWith(
+          sessions: List<SessionSummary>.unmodifiable(filtered),
+          previewSnippets: nextSnippets,
+        );
+        _scheduleCacheSave();
+      }
+
+      final toClean = <String>{
+        ...removedIds,
+        for (final id in _archivedIds)
+          if (!previousArchived.contains(id)) id,
+      };
+      for (final id in toClean) {
+        unawaited(removeCachedPreviewSnippet(_prefs, _boundHostId, id));
+      }
+    }
+
+    if (unarchivedAny) {
+      unawaited(refresh());
     }
   }
 
@@ -559,6 +631,14 @@ class SessionsController extends Notifier<SessionsState> {
     }
   }
 
+  void clearError() {
+    if (state.error == null) return;
+    state = state.copyWith(clearError: true);
+  }
+
+  /// Flushes any pending debounced sessions list cache write immediately.
+  Future<void> flushCacheNow() => _flushCacheSave();
+
   void setSearchQuery(String query) {
     if (state.searchQuery == query) return;
     state = state.copyWith(searchQuery: query);
@@ -606,7 +686,7 @@ class SessionsController extends Notifier<SessionsState> {
         cwd: effectiveCwd,
       );
       _upsertSession(summary);
-      ref.read(activeSessionIdProvider.notifier).select(created.sessionId);
+      ref.read(activeSessionIdProvider.notifier).select(created.sessionId, hostId: _boundHostId);
       return summary;
     } on Object catch (error) {
       if (ref.mounted && gen == _generation) {
@@ -652,8 +732,11 @@ class SessionsController extends Notifier<SessionsState> {
           if (!ref.mounted || gen != _generation) return;
           deletedPermanently = true;
         }
-      } on Object {
+      } on Object catch (error) {
         if (!ref.mounted || gen != _generation) return;
+        if (!_isDeleteUnsupportedError(error)) {
+          rethrow;
+        }
         deletedPermanently = false;
       }
 
@@ -672,6 +755,22 @@ class SessionsController extends Notifier<SessionsState> {
         state = state.copyWith(error: error is DshException ? error.message : error.toString());
       }
     }
+  }
+
+  static bool _isDeleteUnsupportedError(Object error) {
+    if (error is DshHttpException) {
+      return error.statusCode == 404 || error.statusCode == 405 || error.statusCode == 501;
+    }
+    if (error is DshRemoteException) {
+      final code = error.code.toLowerCase();
+      return code == 'unavailable' ||
+          code == 'gateway/not-found' ||
+          code == 'method_not_allowed' ||
+          code == 'not_implemented' ||
+          code == 'unsupported' ||
+          code == 'not_supported';
+    }
+    return error is UnsupportedError;
   }
 
   /// Updates the cached title for [id] when live session events rename it.
@@ -762,7 +861,7 @@ class SessionsController extends Notifier<SessionsState> {
     }
     unawaited(removeCachedPreviewSnippet(_prefs, _boundHostId, sessionId));
     if (ref.read(activeSessionIdProvider) == sessionId) {
-      ref.read(activeSessionIdProvider.notifier).select(null);
+      ref.read(activeSessionIdProvider.notifier).select(null, hostId: _boundHostId);
     }
   }
 
@@ -774,24 +873,22 @@ class SessionsController extends Notifier<SessionsState> {
     _cacheSaveTimer?.cancel();
     _cacheSaveTimer = Timer(_kCacheSaveDebounce, () {
       _cacheSaveTimer = null;
-      _flushCacheSave();
+      unawaited(_flushCacheSave());
     });
   }
 
-  void _flushCacheSave() {
+  Future<void> _flushCacheSave() async {
     _cacheSaveTimer?.cancel();
     _cacheSaveTimer = null;
     if (!_cacheDirty) return;
     _cacheDirty = false;
     final prefs = _prefs;
     if (prefs == null) return;
-    unawaited(
-      _writeSessionsCache(
-        prefs,
-        _boundHostId,
-        sessions: _lastCachedSessions,
-        lastActiveSessionId: _lastActiveSessionId,
-      ),
+    await _writeSessionsCache(
+      prefs,
+      _boundHostId,
+      sessions: _lastCachedSessions,
+      lastActiveSessionId: _lastActiveSessionId,
     );
   }
 }

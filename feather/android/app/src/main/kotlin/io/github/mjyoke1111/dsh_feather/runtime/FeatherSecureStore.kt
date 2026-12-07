@@ -2,8 +2,10 @@ package io.github.mjyoke1111.dsh_feather.runtime
 
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import java.io.IOException
 import java.security.KeyStore
 import java.util.Base64
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -13,12 +15,16 @@ import javax.crypto.spec.GCMParameterSpec
  * Hardware-backed AES-256-GCM secret wrapper backed by `AndroidKeyStore`.
  *
  * Ciphertext format: `"enc:v1:<base64(iv12 || ciphertext || gcmTag16)>"`.
- * Falls back safely if AndroidKeyStore is unavailable or throws on OEM devices,
- * and passes legacy unprefixed plaintext through [decrypt] unchanged.
+ * Always encrypts non-empty plaintexts (including literal values beginning with
+ * [PREFIX]), fails loudly with [KeystoreException] on AndroidKeyStore errors rather
+ * than silently downgrading to plaintext, and passes legacy unprefixed plaintext
+ * through [decrypt] unchanged.
  */
 object FeatherSecureStore {
     const val KEY_ALIAS = "dsh_feather_secrets_v1"
     const val PREFIX = "enc:v1:"
+
+    class KeystoreException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
@@ -37,42 +43,65 @@ object FeatherSecureStore {
 
     internal class Engine(private val keyProvider: () -> SecretKey) {
         fun encrypt(plaintext: String): String {
-            if (plaintext.isEmpty() || plaintext.startsWith(PREFIX)) return plaintext
+            if (plaintext.isEmpty()) return plaintext
             return try {
                 val key = keyProvider()
                 val cipher = Cipher.getInstance(TRANSFORMATION)
                 cipher.init(Cipher.ENCRYPT_MODE, key)
                 val iv = cipher.iv
                 if (iv == null || iv.size != GCM_IV_BYTES) {
-                    return plaintext
+                    throw KeystoreException("Invalid AES-GCM IV length: ${iv?.size ?: 0}")
                 }
                 val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
                 val combined = ByteArray(iv.size + ciphertext.size)
                 System.arraycopy(iv, 0, combined, 0, iv.size)
                 System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
                 PREFIX + Base64.getEncoder().encodeToString(combined)
-            } catch (_: Throwable) {
-                // Safe fallback so broken OEM keystores never block saving credentials.
-                plaintext
+            } catch (e: KeystoreException) {
+                throw e
+            } catch (t: Throwable) {
+                throw KeystoreException(
+                    "Keystore encryption failed: ${t.message ?: t.javaClass.simpleName}",
+                    t,
+                )
             }
         }
 
         fun decrypt(value: String): String? {
             if (!value.startsWith(PREFIX)) return value
+            val combined = try {
+                Base64.getDecoder().decode(value.removePrefix(PREFIX))
+            } catch (_: IllegalArgumentException) {
+                return null
+            }
+            if (combined.size <= GCM_IV_BYTES + GCM_TAG_BYTES) {
+                return null
+            }
+            val key = try {
+                keyProvider()
+            } catch (e: KeystoreException) {
+                throw e
+            } catch (t: Throwable) {
+                throw KeystoreException(
+                    "Keystore key access failed: ${t.message ?: t.javaClass.simpleName}",
+                    t,
+                )
+            }
             return try {
-                val encoded = value.removePrefix(PREFIX)
-                val combined = Base64.getDecoder().decode(encoded)
-                if (combined.size <= GCM_IV_BYTES + GCM_TAG_BYTES) {
-                    return null
-                }
-                val key = keyProvider()
                 val cipher = Cipher.getInstance(TRANSFORMATION)
                 val spec = GCMParameterSpec(GCM_TAG_BITS, combined, 0, GCM_IV_BYTES)
                 cipher.init(Cipher.DECRYPT_MODE, key, spec)
                 val plaintext = cipher.doFinal(combined, GCM_IV_BYTES, combined.size - GCM_IV_BYTES)
                 String(plaintext, Charsets.UTF_8)
-            } catch (_: Throwable) {
+            } catch (_: AEADBadTagException) {
                 null
+            } catch (e: KeystoreException) {
+                throw e
+            } catch (t: Throwable) {
+                throw KeystoreException(
+                    "Keystore decryption failed: ${t.message ?: t.javaClass.simpleName}",
+                    t,
+                )
             }
         }
     }

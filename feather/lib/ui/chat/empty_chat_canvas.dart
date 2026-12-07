@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -291,9 +292,13 @@ class _StarterPromptChips extends ConsumerWidget {
                       color: c.accent,
                     ),
                     const SizedBox(width: 6),
-                    Text(
-                      template.title,
-                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: c.ink),
+                    Flexible(
+                      child: Text(
+                        template.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: c.ink),
+                      ),
                     ),
                   ],
                 ),
@@ -386,18 +391,93 @@ class _PromptTemplatesSheetState extends ConsumerState<PromptTemplatesSheet> {
       ..showSnackBar(SnackBar(content: Text('Copied "${template.title}"')));
   }
 
+  Future<void> _confirmDeleteTemplate(PromptTemplate template) async {
+    final c = context.featherColors;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        scrollable: true,
+        title: const Text('Delete template'),
+        content: Text('Delete "${template.title}"?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: c.danger,
+              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await ref.read(templatesProvider.notifier).removeTemplate(template.id);
+  }
+
+  Future<void> _confirmResetDefaults() async {
+    final c = context.featherColors;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        scrollable: true,
+        title: const Text('Reset prompt templates'),
+        content: const Text('Remove all custom templates and restore the built-in defaults?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: c.danger,
+              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Reset'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await ref.read(templatesProvider.notifier).resetDefaults();
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
     final templates = ref.watch(templatesProvider);
     final hasCustom = templates.any((t) => !t.builtIn);
+    final screenHeight = MediaQuery.sizeOf(context).height;
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
 
-    return Padding(
-      padding: EdgeInsets.only(bottom: bottomInset),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.8),
-        child: Column(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final ancestorConsumedInset =
+            constraints.hasBoundedHeight && constraints.maxHeight <= screenHeight - bottomInset + 1.0;
+        final effectiveBottomInset = ancestorConsumedInset
+            ? 0.0
+            : (constraints.hasBoundedHeight
+                ? math.min(bottomInset, math.max(0.0, constraints.maxHeight))
+                : bottomInset);
+        final usableHeight = constraints.hasBoundedHeight
+            ? math.max(0.0, constraints.maxHeight - effectiveBottomInset)
+            : math.max(0.0, screenHeight - bottomInset);
+        final preferredMax = math.min(usableHeight * 0.88, screenHeight * 0.82);
+        final sheetMaxHeight = math.min(
+          usableHeight,
+          math.max(math.min(140.0, usableHeight), preferredMax),
+        );
+
+        return Padding(
+          padding: EdgeInsets.only(bottom: effectiveBottomInset),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: sheetMaxHeight),
+            child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -405,8 +485,14 @@ class _PromptTemplatesSheetState extends ConsumerState<PromptTemplatesSheet> {
               padding: const EdgeInsets.fromLTRB(16, 12, 8, 10),
               child: Row(
                 children: [
-                  Text('Prompt Templates', style: Theme.of(context).textTheme.titleMedium),
-                  const Spacer(),
+                  Expanded(
+                    child: Text(
+                      'Prompt Templates',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                  ),
                   TextButton.icon(
                     onPressed: () {
                       setState(() {
@@ -426,155 +512,170 @@ class _PromptTemplatesSheetState extends ConsumerState<PromptTemplatesSheet> {
               ),
             ),
             Divider(color: c.border, height: 1),
-            if (_creating) ...[
-              Container(
-                color: c.surface,
-                padding: const EdgeInsets.all(14),
+            Flexible(
+              child: SingleChildScrollView(
                 child: Column(
+                  mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    TextField(
-                      controller: _titleController,
-                      textInputAction: TextInputAction.next,
-                      decoration: InputDecoration(
-                        hintText: 'Template title (e.g. PR Summary)',
-                        fillColor: c.bg,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: _promptController,
-                      minLines: 2,
-                      maxLines: 4,
-                      decoration: InputDecoration(
-                        hintText: 'Prompt text...',
-                        fillColor: c.bg,
-                      ),
-                    ),
-                    if (_validationError != null) ...[
-                      const SizedBox(height: 6),
-                      Text(_validationError!, style: TextStyle(fontSize: 12, color: c.danger)),
-                    ],
-                    const SizedBox(height: 10),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: FilledButton(
-                        onPressed: _saving ? null : () => unawaited(_saveTemplate()),
-                        child: const Text('Save Template'),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Divider(color: c.border, height: 1),
-            ],
-            Flexible(
-              child: ListView.separated(
-                shrinkWrap: true,
-                padding: const EdgeInsets.symmetric(vertical: 6),
-                itemCount: templates.length,
-                separatorBuilder: (_, _) => Divider(color: c.border, height: 1),
-                itemBuilder: (context, index) {
-                  final template = templates[index];
-                  return InkWell(
-                    onTap: () => _selectTemplate(template),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.only(top: 2),
-                            child: Icon(
-                              template.builtIn ? Icons.auto_awesome_outlined : Icons.bookmark_outline_rounded,
-                              size: 16,
-                              color: c.accent,
+                    if (_creating) ...[
+                      Container(
+                        color: c.surface,
+                        padding: const EdgeInsets.all(14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            TextField(
+                              controller: _titleController,
+                              textInputAction: TextInputAction.next,
+                              decoration: InputDecoration(
+                                hintText: 'Template title (e.g. PR Summary)',
+                                fillColor: c.bg,
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
+                            const SizedBox(height: 8),
+                            TextField(
+                              controller: _promptController,
+                              minLines: 2,
+                              maxLines: 4,
+                              decoration: InputDecoration(
+                                hintText: 'Prompt text...',
+                                fillColor: c.bg,
+                              ),
+                            ),
+                            if (_validationError != null) ...[
+                              const SizedBox(height: 6),
+                              Text(_validationError!, style: TextStyle(fontSize: 12, color: c.danger)),
+                            ],
+                            const SizedBox(height: 10),
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: FilledButton(
+                                onPressed: _saving ? null : () => unawaited(_saveTemplate()),
+                                child: const Text('Save Template'),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Divider(color: c.border, height: 1),
+                    ],
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          for (var index = 0; index < templates.length; index++) ...[
+                            if (index > 0) Divider(color: c.border, height: 1),
+                            InkWell(
+                              onTap: () => _selectTemplate(templates[index]),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Flexible(
-                                      child: Text(
-                                        template.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.w600,
-                                          color: c.ink,
-                                        ),
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 2),
+                                      child: Icon(
+                                        templates[index].builtIn
+                                            ? Icons.auto_awesome_outlined
+                                            : Icons.bookmark_outline_rounded,
+                                        size: 16,
+                                        color: c.accent,
                                       ),
                                     ),
-                                    if (!template.builtIn) ...[
-                                      const SizedBox(width: 6),
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-                                        decoration: BoxDecoration(
-                                          color: c.accentSoft,
-                                          borderRadius: BorderRadius.circular(5),
-                                          border: Border.all(
-                                            color: c.accent.withValues(alpha: 0.35),
-                                            width: 1,
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Row(
+                                            children: [
+                                              Flexible(
+                                                child: Text(
+                                                  templates[index].title,
+                                                  maxLines: 1,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    fontSize: 14,
+                                                    fontWeight: FontWeight.w600,
+                                                    color: c.ink,
+                                                  ),
+                                                ),
+                                              ),
+                                              if (!templates[index].builtIn) ...[
+                                                const SizedBox(width: 6),
+                                                Container(
+                                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                                                  decoration: BoxDecoration(
+                                                    color: c.accentSoft,
+                                                    borderRadius: BorderRadius.circular(5),
+                                                    border: Border.all(
+                                                      color: c.accent.withValues(alpha: 0.35),
+                                                      width: 1,
+                                                    ),
+                                                  ),
+                                                  child: Text(
+                                                    'Custom',
+                                                    style: TextStyle(
+                                                      fontSize: 10,
+                                                      fontWeight: FontWeight.w600,
+                                                      color: c.accent,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                            ],
                                           ),
-                                        ),
-                                        child: Text(
-                                          'Custom',
-                                          style: TextStyle(
-                                            fontSize: 10,
-                                            fontWeight: FontWeight.w600,
-                                            color: c.accent,
+                                          const SizedBox(height: 3),
+                                          Text(
+                                            templates[index].prompt.trim(),
+                                            maxLines: 2,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(fontSize: 12.5, height: 1.4, color: c.inkSecondary),
                                           ),
-                                        ),
+                                        ],
                                       ),
-                                    ],
+                                    ),
+                                    if (!templates[index].builtIn)
+                                      IconButton(
+                                        tooltip: 'Delete template',
+                                        visualDensity: VisualDensity.compact,
+                                        onPressed: () => unawaited(_confirmDeleteTemplate(templates[index])),
+                                        icon: Icon(Icons.delete_outline_rounded, size: 18, color: c.danger),
+                                      ),
                                   ],
                                 ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  template.prompt.trim(),
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(fontSize: 12.5, height: 1.4, color: c.inkSecondary),
-                                ),
-                              ],
+                              ),
                             ),
-                          ),
-                          if (!template.builtIn)
-                            IconButton(
-                              tooltip: 'Delete template',
-                              visualDensity: VisualDensity.compact,
-                              onPressed: () =>
-                                  unawaited(ref.read(templatesProvider.notifier).removeTemplate(template.id)),
-                              icon: Icon(Icons.delete_outline_rounded, size: 18, color: c.danger),
-                            ),
+                          ],
                         ],
                       ),
                     ),
-                  );
-                },
-              ),
-            ),
-            if (hasCustom) ...[
-              Divider(color: c.border, height: 1),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: TextButton(
-                    onPressed: () => unawaited(ref.read(templatesProvider.notifier).resetDefaults()),
-                    child: const Text('Reset defaults'),
-                  ),
+                    if (hasCustom) ...[
+                      Divider(color: c.border, height: 1),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                        child: Align(
+                          alignment: Alignment.centerRight,
+                          child: TextButton(
+                            onPressed: () => unawaited(_confirmResetDefaults()),
+                            style: TextButton.styleFrom(foregroundColor: c.danger),
+                            child: const Text('Reset defaults'),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
-            ],
+            ),
           ],
         ),
-      ),
+          ),
+        );
+      },
     );
   }
 }

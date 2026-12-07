@@ -132,6 +132,26 @@ static int fchmod_retry(int fd, mode_t mode) {
     return rc;
 }
 
+/*
+ * Applies mode via fchmod(), falling back to (mode & 0777) when SUID/SGID/sticky
+ * bits fail with EPERM/EINVAL/ENOTSUP (e.g. Android nosuid / SELinux mounts) so
+ * regular permission and executable bits are never lost.
+ */
+static int fchmod_mode_safe(int fd, mode_t mode) {
+    if (fchmod_retry(fd, mode) == 0) {
+        return 0;
+    }
+    int saved = errno;
+    if ((mode & 07000) != 0 && (saved == EPERM || saved == EINVAL || saved == ENOTSUP)) {
+        if (fchmod_retry(fd, mode & 0777) == 0) {
+            return 0;
+        }
+        saved = errno;
+    }
+    errno = saved;
+    return -1;
+}
+
 static int ftruncate_retry(int fd, off_t length) {
     int rc;
     do {
@@ -462,7 +482,7 @@ static int write_small_file_posix(
     char *err_buf,
     size_t err_buf_len
 ) {
-    int fd = open_retry(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
+    int fd = open_retry(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
     if (fd < 0) {
         set_error(err_buf, err_buf_len, "open('%s') failed: %s", path, strerror(errno));
         return FEATHER_EXTRACT_ERR_IO;
@@ -473,7 +493,7 @@ static int write_small_file_posix(
         set_error(err_buf, err_buf_len, "write('%s') failed: %s", path, strerror(saved));
         return FEATHER_EXTRACT_ERR_IO;
     }
-    if (fchmod_retry(fd, mode) != 0) {
+    if (fchmod_mode_safe(fd, mode) != 0) {
         int saved = errno;
         if (saved != EPERM && saved != ENOTSUP && saved != EROFS && saved != EINVAL) {
             close(fd);
@@ -1089,29 +1109,33 @@ static int parse_pax_records(extract_ctx_t *ctx, const uint8_t *data, size_t siz
                 ctx->pax_link = copy;
                 ctx->pax_link_len = val_len;
             } else if (key_len == 4u && memcmp(data + kv_start, "size", 4u) == 0) {
-                if (val_len > 0 && val[0] == '-') {
-                    ctx->pax_has_size = 1;
-                    ctx->pax_size = -1;
-                } else if (val_len > 0) {
-                    uint64_t parsed = 0;
-                    int ok = 1;
-                    for (size_t k = 0; k < val_len; k++) {
-                        if (val[k] < '0' || val[k] > '9') {
-                            ok = 0;
-                            break;
-                        }
-                        uint64_t d = (uint64_t)(val[k] - '0');
-                        if (parsed > ((uint64_t)INT64_MAX - d) / 10u) {
-                            ok = 0;
-                            break;
-                        }
-                        parsed = parsed * 10u + d;
-                    }
-                    if (ok) {
-                        ctx->pax_has_size = 1;
-                        ctx->pax_size = (int64_t)parsed;
-                    }
+                if (val_len == 0) {
+                    set_error(ctx->err_buf, ctx->err_buf_len, "Empty PAX size record");
+                    return FEATHER_EXTRACT_ERR_TAR;
                 }
+                if (val[0] == '-') {
+                    set_error(ctx->err_buf, ctx->err_buf_len, "Negative PAX tar entry size");
+                    return FEATHER_EXTRACT_ERR_TAR;
+                }
+                uint64_t parsed = 0;
+                for (size_t k = 0; k < val_len; k++) {
+                    if (val[k] < '0' || val[k] > '9') {
+                        set_error(ctx->err_buf, ctx->err_buf_len, "Malformed PAX size record");
+                        return FEATHER_EXTRACT_ERR_TAR;
+                    }
+                    uint64_t d = (uint64_t)(val[k] - '0');
+                    if (parsed > ((uint64_t)INT64_MAX - d) / 10u) {
+                        set_error(ctx->err_buf, ctx->err_buf_len, "Overflowing PAX size record");
+                        return FEATHER_EXTRACT_ERR_TAR;
+                    }
+                    parsed = parsed * 10u + d;
+                }
+                if (parsed > (uint64_t)(INT64_MAX - (int64_t)TAR_BLOCK_SIZE)) {
+                    set_error(ctx->err_buf, ctx->err_buf_len, "Overflowing PAX size record");
+                    return FEATHER_EXTRACT_ERR_TAR;
+                }
+                ctx->pax_has_size = 1;
+                ctx->pax_size = (int64_t)parsed;
             }
         }
         i += (size_t)rec_len;
@@ -1157,6 +1181,16 @@ static int delete_path_safely(const char *path, int depth) {
         if (dfd < 0) {
             return (errno == ENOENT) ? 0 : -1;
         }
+    }
+
+    /*
+     * Ensure owner rwx on the opened directory fd itself (e.g. 0555 read-only dirs
+     * open with O_RDONLY without error, but unlinkat()/rmdir() inside them fail
+     * with EACCES unless owner write bit is restored via fchmod).
+     */
+    struct stat dst;
+    if (fstat(dfd, &dst) != 0 || (dst.st_mode & 0700) != 0700) {
+        (void)fchmod_retry(dfd, 0700);
     }
 
     DIR *dir = fdopendir(dfd);
@@ -1720,7 +1754,7 @@ static int large_file_finish(extract_ctx_t *ctx) {
         }
     }
 
-    if (fchmod_retry(ctx->large_fd, ctx->large_mode) != 0) {
+    if (fchmod_mode_safe(ctx->large_fd, ctx->large_mode) != 0) {
         int saved = errno;
         if (saved != EPERM && saved != ENOTSUP && saved != EROFS && saved != EINVAL) {
             close(ctx->large_fd);
@@ -1756,7 +1790,7 @@ static int copy_hardlink_file(
         set_error(ctx->err_buf, ctx->err_buf_len, "open hardlink source '%s' failed: %s", src_path, strerror(errno));
         return FEATHER_EXTRACT_ERR_IO;
     }
-    int dst_fd = open_retry(dst_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
+    int dst_fd = open_retry(dst_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
     if (dst_fd < 0) {
         int saved = errno;
         close(src_fd);
@@ -1787,7 +1821,7 @@ static int copy_hardlink_file(
     }
 
     close(src_fd);
-    if (fchmod_retry(dst_fd, mode) != 0) {
+    if (fchmod_mode_safe(dst_fd, mode) != 0) {
         int saved = errno;
         if (saved != EPERM && saved != ENOTSUP && saved != EROFS && saved != EINVAL) {
             close(dst_fd);
@@ -2186,7 +2220,7 @@ static int handle_tar_header(extract_ctx_t *ctx, const uint8_t *hdr) {
         }
 
         /* Large file (> 256 KiB): stream directly with sparse zero-page skip */
-        int fd = open_retry(target, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, eff_mode);
+        int fd = open_retry(target, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, eff_mode & 0777);
         if (fd < 0) {
             set_error(ctx->err_buf, ctx->err_buf_len, "open('%s') failed: %s", target, strerror(errno));
             return FEATHER_EXTRACT_ERR_IO;
@@ -2411,7 +2445,7 @@ static void apply_deferred_dir_modes(extract_ctx_t *ctx) {
         }
         int dfd = open_retry(item->path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
         if (dfd >= 0) {
-            (void)fchmod_retry(dfd, item->mode);
+            (void)fchmod_mode_safe(dfd, item->mode);
             close(dfd);
         }
         if (track_applied) {

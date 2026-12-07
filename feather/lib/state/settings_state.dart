@@ -66,7 +66,15 @@ class SettingsController extends Notifier<FeatherSettingsState> {
   static const _hapticsKey = 'feather.haptics.v1';
   static const _deepseekKeyRef = 'DEEPSEEK_API_KEY';
 
-  int _generation = 0;
+  int _connGen = 0;
+  int _readGen = 0;
+  int _mutationGen = 0;
+  int _deepseekMutationGen = 0;
+  int _providersMutationGen = 0;
+  int _inFlightReads = 0;
+  int _inFlightMutations = 0;
+
+  bool get _isBusy => _inFlightReads > 0 || _inFlightMutations > 0;
 
   @override
   FeatherSettingsState build() {
@@ -89,7 +97,11 @@ class SettingsController extends Notifier<FeatherSettingsState> {
         final hostChanged = previous != null && previous.hostId != next.hostId;
         if (!hostChanged && identical(prevClient, nextClient)) return;
 
-        _generation++;
+        _connGen++;
+        _readGen++;
+        _mutationGen++;
+        _inFlightReads = 0;
+        _inFlightMutations = 0;
         if (nextClient == null) {
           if (hostChanged || next.isUnauthorized) {
             state = state.copyWith(
@@ -153,7 +165,11 @@ class SettingsController extends Notifier<FeatherSettingsState> {
     final conn = ref.read(connectionProvider);
     final client = conn.muxState == DshConnectionState.unauthorized ? null : conn.client;
     if (client == null) return;
-    final gen = ++_generation;
+    final connGen = _connGen;
+    final readGen = ++_readGen;
+    final deepseekMutAtStart = _deepseekMutationGen;
+    final providersMutAtStart = _providersMutationGen;
+    _inFlightReads++;
 
     state = state.copyWith(loadingProviders: true, clearProviderError: true);
     try {
@@ -161,33 +177,55 @@ class SettingsController extends Notifier<FeatherSettingsState> {
         client.describeCredentials(const [_deepseekKeyRef]),
         client.providerSettings(),
       ).wait;
-      if (!ref.mounted || gen != _generation) return;
+      if (!ref.mounted || connGen != _connGen || readGen != _readGen) return;
 
       final deepseekStatus = credentials[_deepseekKeyRef];
       final configured = deepseekStatus?.configured == true;
+      final applyDeepseek = _deepseekMutationGen == deepseekMutAtStart;
+      final applyProviders = _providersMutationGen == providersMutAtStart;
 
       String? preview;
-      if (configured) {
-        preview = state.deepseekKeyPreview ??
-            (deepseekStatus?.source == 'env' ? 'Configured via environment' : null);
+      var clearPreview = false;
+      if (applyDeepseek) {
+        if (!configured) {
+          clearPreview = true;
+        } else if (deepseekStatus?.source == 'env') {
+          preview = 'Configured via environment';
+        } else {
+          final existingPreview = state.deepseekKeyPreview;
+          if (existingPreview == 'Configured via environment') {
+            clearPreview = true;
+          } else {
+            preview = existingPreview;
+          }
+        }
       }
 
       state = state.copyWith(
-        deepseekKeyConfigured: configured,
-        deepseekKeyPreview: preview,
-        clearDeepseekKeyPreview: !configured,
-        customProviders: List<ProviderProfile>.unmodifiable(
-          providerSettings?.profiles ?? const <ProviderProfile>[],
-        ),
-        loadingProviders: false,
+        deepseekKeyConfigured: applyDeepseek ? configured : state.deepseekKeyConfigured,
+        deepseekKeyPreview: applyDeepseek ? preview : state.deepseekKeyPreview,
+        clearDeepseekKeyPreview: applyDeepseek && clearPreview,
+        customProviders: applyProviders
+            ? List<ProviderProfile>.unmodifiable(
+                providerSettings?.profiles ?? const <ProviderProfile>[],
+              )
+            : state.customProviders,
+        loadingProviders: (_inFlightReads - 1 + _inFlightMutations) > 0,
         clearProviderError: true,
       );
     } on Object catch (error) {
-      if (!ref.mounted || gen != _generation) return;
+      if (!ref.mounted || connGen != _connGen || readGen != _readGen) return;
       state = state.copyWith(
-        loadingProviders: false,
+        loadingProviders: (_inFlightReads - 1 + _inFlightMutations) > 0,
         providerError: _formatError(error),
       );
+    } finally {
+      if (connGen == _connGen && _inFlightReads > 0) {
+        _inFlightReads--;
+      }
+      if (ref.mounted && connGen == _connGen && !_isBusy && state.loadingProviders) {
+        state = state.copyWith(loadingProviders: false);
+      }
     }
   }
 
@@ -204,26 +242,36 @@ class SettingsController extends Notifier<FeatherSettingsState> {
       throw StateError('Connect to a host before saving an API key.');
     }
 
-    final gen = ++_generation;
+    final connGen = _connGen;
+    final mutGen = ++_mutationGen;
+    final deepseekMutGen = ++_deepseekMutationGen;
+    _inFlightMutations++;
     state = state.copyWith(loadingProviders: true, clearProviderError: true);
     try {
       await client.setProviderKey(trimmed, ref: _deepseekKeyRef);
-      if (!ref.mounted || gen != _generation) return;
+      if (!ref.mounted || connGen != _connGen || deepseekMutGen != _deepseekMutationGen) return;
       state = state.copyWith(
         deepseekKeyConfigured: true,
         deepseekKeyPreview: _maskKey(trimmed),
-        loadingProviders: false,
+        loadingProviders: (_inFlightReads + _inFlightMutations - 1) > 0,
         clearProviderError: true,
       );
       _refreshChatModelsFallbackIfDisconnected(client);
     } on Object catch (error) {
-      if (ref.mounted && gen == _generation) {
+      if (ref.mounted && connGen == _connGen && mutGen == _mutationGen) {
         state = state.copyWith(
-          loadingProviders: false,
+          loadingProviders: (_inFlightReads + _inFlightMutations - 1) > 0,
           providerError: _formatError(error),
         );
       }
       rethrow;
+    } finally {
+      if (connGen == _connGen && _inFlightMutations > 0) {
+        _inFlightMutations--;
+      }
+      if (ref.mounted && connGen == _connGen && !_isBusy && state.loadingProviders) {
+        state = state.copyWith(loadingProviders: false);
+      }
     }
   }
 
@@ -234,26 +282,36 @@ class SettingsController extends Notifier<FeatherSettingsState> {
       throw StateError('Connect to a host before clearing the API key.');
     }
 
-    final gen = ++_generation;
+    final connGen = _connGen;
+    final mutGen = ++_mutationGen;
+    final deepseekMutGen = ++_deepseekMutationGen;
+    _inFlightMutations++;
     state = state.copyWith(loadingProviders: true, clearProviderError: true);
     try {
       await client.clearProviderKey(ref: _deepseekKeyRef);
-      if (!ref.mounted || gen != _generation) return;
+      if (!ref.mounted || connGen != _connGen || deepseekMutGen != _deepseekMutationGen) return;
       state = state.copyWith(
         deepseekKeyConfigured: false,
         clearDeepseekKeyPreview: true,
-        loadingProviders: false,
+        loadingProviders: (_inFlightReads + _inFlightMutations - 1) > 0,
         clearProviderError: true,
       );
       _refreshChatModelsFallbackIfDisconnected(client);
     } on Object catch (error) {
-      if (ref.mounted && gen == _generation) {
+      if (ref.mounted && connGen == _connGen && mutGen == _mutationGen) {
         state = state.copyWith(
-          loadingProviders: false,
+          loadingProviders: (_inFlightReads + _inFlightMutations - 1) > 0,
           providerError: _formatError(error),
         );
       }
       rethrow;
+    } finally {
+      if (connGen == _connGen && _inFlightMutations > 0) {
+        _inFlightMutations--;
+      }
+      if (ref.mounted && connGen == _connGen && !_isBusy && state.loadingProviders) {
+        state = state.copyWith(loadingProviders: false);
+      }
     }
   }
 
@@ -267,50 +325,88 @@ class SettingsController extends Notifier<FeatherSettingsState> {
       throw StateError('Connect to a host before saving custom providers.');
     }
 
-    final gen = ++_generation;
+    final connGen = _connGen;
+    final mutGen = ++_mutationGen;
+    final providersMutGen = ++_providersMutationGen;
+    _inFlightMutations++;
     state = state.copyWith(loadingProviders: true, clearProviderError: true);
     try {
-      var effectiveProfile = profile;
       final trimmedKey = apiKey?.trim();
-      if (trimmedKey != null && trimmedKey.isNotEmpty) {
-        final keyRef = (profile.apiKeyEnv != null && profile.apiKeyEnv!.trim().isNotEmpty)
-            ? profile.apiKeyEnv!.trim()
-            : deriveProviderKeyRef(profile.route);
-        await client.setProviderKey(trimmedKey, ref: keyRef);
-        if (!ref.mounted || gen != _generation) return;
-        if (profile.apiKeyEnv != keyRef) {
-          effectiveProfile = ProviderProfile(
-            route: profile.route,
-            displayName: profile.displayName,
-            api: profile.api,
-            baseUrl: profile.baseUrl,
-            apiKeyEnv: keyRef,
-            models: profile.models,
-            headers: profile.headers,
-            modelOverrides: profile.modelOverrides,
-            defaultContextWindow: profile.defaultContextWindow,
-            defaultMaxTokens: profile.defaultMaxTokens,
-            defaultInput: profile.defaultInput,
-          );
+      final hasNewKey = trimmedKey != null && trimmedKey.isNotEmpty;
+
+      // Preserve an existing provider's stored credential reference when editing
+      // with an empty API key field instead of clearing it.
+      ProviderProfile? existing;
+      for (final candidate in state.customProviders) {
+        if (candidate.route == profile.route) {
+          existing = candidate;
+          break;
         }
       }
 
+      String? effectiveApiKeyEnv = profile.apiKeyEnv?.trim();
+      if (effectiveApiKeyEnv != null && effectiveApiKeyEnv.isEmpty) {
+        effectiveApiKeyEnv = null;
+      }
+      final existingKeyEnv = existing?.apiKeyEnv?.trim();
+      final hasExistingKeyEnv = existingKeyEnv != null && existingKeyEnv.isNotEmpty;
+
+      if (hasNewKey) {
+        effectiveApiKeyEnv ??= hasExistingKeyEnv
+            ? existingKeyEnv
+            : deriveProviderKeyRef(profile.route);
+      } else if (effectiveApiKeyEnv == null && hasExistingKeyEnv) {
+        effectiveApiKeyEnv = existingKeyEnv;
+      }
+
+      final effectiveProfile = effectiveApiKeyEnv == profile.apiKeyEnv
+          ? profile
+          : ProviderProfile(
+              route: profile.route,
+              displayName: profile.displayName,
+              api: profile.api,
+              baseUrl: profile.baseUrl,
+              apiKeyEnv: effectiveApiKeyEnv,
+              models: profile.models,
+              headers: profile.headers,
+              modelOverrides: profile.modelOverrides,
+              defaultContextWindow: profile.defaultContextWindow,
+              defaultMaxTokens: profile.defaultMaxTokens,
+              defaultInput: profile.defaultInput,
+            );
+
+      // Write provider config BEFORE persisting the API key so a rejected
+      // provider definition never leaves an orphaned secret behind.
       final updated = await client.saveProvider(effectiveProfile);
-      if (!ref.mounted || gen != _generation) return;
+      if (!ref.mounted || connGen != _connGen) return;
+
+      if (trimmedKey != null && trimmedKey.isNotEmpty && effectiveApiKeyEnv != null) {
+        await client.setProviderKey(trimmedKey, ref: effectiveApiKeyEnv);
+        if (!ref.mounted || connGen != _connGen) return;
+      }
+
+      if (providersMutGen != _providersMutationGen) return;
       state = state.copyWith(
         customProviders: List<ProviderProfile>.unmodifiable(updated.profiles),
-        loadingProviders: false,
+        loadingProviders: (_inFlightReads + _inFlightMutations - 1) > 0,
         clearProviderError: true,
       );
       _refreshChatModelsFallbackIfDisconnected(client);
     } on Object catch (error) {
-      if (ref.mounted && gen == _generation) {
+      if (ref.mounted && connGen == _connGen && mutGen == _mutationGen) {
         state = state.copyWith(
-          loadingProviders: false,
+          loadingProviders: (_inFlightReads + _inFlightMutations - 1) > 0,
           providerError: _formatError(error),
         );
       }
       rethrow;
+    } finally {
+      if (connGen == _connGen && _inFlightMutations > 0) {
+        _inFlightMutations--;
+      }
+      if (ref.mounted && connGen == _connGen && !_isBusy && state.loadingProviders) {
+        state = state.copyWith(loadingProviders: false);
+      }
     }
   }
 
@@ -321,25 +417,35 @@ class SettingsController extends Notifier<FeatherSettingsState> {
       throw StateError('Connect to a host before removing custom providers.');
     }
 
-    final gen = ++_generation;
+    final connGen = _connGen;
+    final mutGen = ++_mutationGen;
+    final providersMutGen = ++_providersMutationGen;
+    _inFlightMutations++;
     state = state.copyWith(loadingProviders: true, clearProviderError: true);
     try {
       final updated = await client.removeProvider(route);
-      if (!ref.mounted || gen != _generation) return;
+      if (!ref.mounted || connGen != _connGen || providersMutGen != _providersMutationGen) return;
       state = state.copyWith(
         customProviders: List<ProviderProfile>.unmodifiable(updated.profiles),
-        loadingProviders: false,
+        loadingProviders: (_inFlightReads + _inFlightMutations - 1) > 0,
         clearProviderError: true,
       );
       _refreshChatModelsFallbackIfDisconnected(client);
     } on Object catch (error) {
-      if (ref.mounted && gen == _generation) {
+      if (ref.mounted && connGen == _connGen && mutGen == _mutationGen) {
         state = state.copyWith(
-          loadingProviders: false,
+          loadingProviders: (_inFlightReads + _inFlightMutations - 1) > 0,
           providerError: _formatError(error),
         );
       }
       rethrow;
+    } finally {
+      if (connGen == _connGen && _inFlightMutations > 0) {
+        _inFlightMutations--;
+      }
+      if (ref.mounted && connGen == _connGen && !_isBusy && state.loadingProviders) {
+        state = state.copyWith(loadingProviders: false);
+      }
     }
   }
 

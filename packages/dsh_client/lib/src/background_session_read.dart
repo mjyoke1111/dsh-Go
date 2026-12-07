@@ -393,6 +393,20 @@ Object? _tryDecodeJsonBytes(Uint8List data) {
   }
 }
 
+/// Applies an explicit [hostHeader] (`host` or `host:port`) to [headers],
+/// defaulting the port from [scheme] (`443` for `https`, `80` otherwise) so
+/// `dart:io` never emits a bogus `:80` on HTTPS requests.
+void applyHostHeader(HttpHeaders headers, String hostHeader, {required String scheme}) {
+  final normalizedScheme = scheme.toLowerCase();
+  final defaultPort = normalizedScheme == 'https' ? 443 : 80;
+  final parsed = Uri.tryParse('$normalizedScheme://$hostHeader');
+  if (parsed == null || parsed.host.isEmpty) {
+    throw ArgumentError.value(hostHeader, 'hostHeader', 'expected host or host:port');
+  }
+  headers.host = parsed.host;
+  headers.port = parsed.hasPort ? parsed.port : defaultPort;
+}
+
 Future<void> _sessionReadWorker(_WorkerInput input) async {
   final command = ReceivePort();
   input.reply.send(_WorkerControl(command.sendPort));
@@ -405,12 +419,7 @@ Future<void> _sessionReadWorker(_WorkerInput input) async {
   try {
     final req = await http.postUrl(request.uri);
     if (request.hostHeader case final host?) {
-      final parsed = Uri.tryParse('http://$host');
-      if (parsed == null || parsed.host.isEmpty) {
-        throw ArgumentError.value(host, 'hostHeader', 'expected host or host:port');
-      }
-      req.headers.host = parsed.host;
-      req.headers.port = parsed.hasPort ? parsed.port : 80;
+      applyHostHeader(req.headers, host, scheme: request.uri.scheme);
     }
     if (request.cookieHeader case final cookie?) req.headers.set(HttpHeaders.cookieHeader, cookie);
     req.headers.set(HttpHeaders.contentTypeHeader, 'application/json');

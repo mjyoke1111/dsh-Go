@@ -1439,6 +1439,137 @@ static void test_pax_size_before_gnu_longname_and_dir_file_conflict(void) {
     rm_rf_test(tmp);
 }
 
+static void test_readonly_0555_dir_replacement_suid_modes_and_strict_pax_size(void) {
+    char tmp[256], arc[512], root[512], p[1024], err[256];
+    make_temp_dir(tmp, sizeof(tmp));
+
+    /* (a) Replacing pre-existing nested 0555 read-only directories via delete_path_safely() */
+    {
+        snprintf(arc, sizeof(arc), "%s/ro555.tar.zst", tmp);
+        snprintf(root, sizeof(root), "%s/r_ro555", tmp);
+        ASSERT_TRUE(mkdir(root, 0755) == 0);
+
+        char ro_dir[768], ro_sub[896], ro_sym_dir[768];
+        snprintf(ro_dir, sizeof(ro_dir), "%s/ro_dir", root);
+        snprintf(ro_sub, sizeof(ro_sub), "%s/nested", ro_dir);
+        snprintf(ro_sym_dir, sizeof(ro_sym_dir), "%s/ro_sym_dir", root);
+        ASSERT_TRUE(mkdir(ro_dir, 0755) == 0);
+        ASSERT_TRUE(mkdir(ro_sub, 0755) == 0);
+        ASSERT_TRUE(mkdir(ro_sym_dir, 0755) == 0);
+
+        snprintf(p, sizeof(p), "%s/top.txt", ro_dir);
+        write_file_all(p, "old-top", 7, 0444);
+        snprintf(p, sizeof(p), "%s/deep.txt", ro_sub);
+        write_file_all(p, "old-deep", 8, 0444);
+        snprintf(p, sizeof(p), "%s/inside.txt", ro_sym_dir);
+        write_file_all(p, "old-inside", 10, 0444);
+
+        ASSERT_TRUE(chmod(ro_sub, 0555) == 0);
+        ASSERT_TRUE(chmod(ro_dir, 0555) == 0);
+        ASSERT_TRUE(chmod(ro_sym_dir, 0555) == 0);
+
+        bytebuf_t tar;
+        bb_init(&tar);
+        tar_add_file_str(&tar, "ro_dir", "replaced-readonly-dir", 0644);
+        tar_add_symlink(&tar, "ro_sym_dir", "ro_dir");
+        tar_add_eof(&tar);
+        write_tar_as_zst(arc, &tar);
+        bb_free(&tar);
+
+        int rc = feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err));
+        if (rc != FEATHER_EXTRACT_OK) fprintf(stderr, "ro555 err=%s\n", err);
+        ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+
+        struct stat st;
+        ASSERT_TRUE(lstat(ro_dir, &st) == 0 && S_ISREG(st.st_mode));
+        char *got = read_file_all(ro_dir, NULL);
+        ASSERT_TRUE(got != NULL && strcmp(got, "replaced-readonly-dir") == 0);
+        free(got);
+
+        ASSERT_TRUE(lstat(ro_sym_dir, &st) == 0 && S_ISLNK(st.st_mode));
+    }
+
+    /* (b) SUID/SGID mode bits (04755/02755) preserve executable permission bits under restrictive umask */
+    {
+        snprintf(arc, sizeof(arc), "%s/suid.tar.zst", tmp);
+        snprintf(root, sizeof(root), "%s/r_suid", tmp);
+
+        const size_t large_sz = 300u * 1024u;
+        uint8_t *large_data = (uint8_t *)malloc(large_sz);
+        ASSERT_TRUE(large_data != NULL);
+        memset(large_data, 0xAB, large_sz);
+
+        bytebuf_t tar;
+        bb_init(&tar);
+        tar_add_dir(&tar, "usr/bin", 0755);
+        tar_add_dir(&tar, "var/sgid_dir", 02755);
+        tar_add_file_str(&tar, "usr/bin/passwd", "#!/bin/sh\necho ok\n", 04755);
+        tar_add_file(&tar, "usr/bin/large_sgid", large_data, large_sz, 02755);
+        tar_add_hardlink(&tar, "usr/bin/passwd_hl", "usr/bin/passwd", 0);
+        tar_add_eof(&tar);
+        write_tar_as_zst(arc, &tar);
+        bb_free(&tar);
+        free(large_data);
+
+        mode_t prev_umask = umask(0077);
+        int rc = feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err));
+        umask(prev_umask);
+        if (rc != FEATHER_EXTRACT_OK) fprintf(stderr, "suid err=%s\n", err);
+        ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+
+        struct stat st;
+        snprintf(p, sizeof(p), "%s/usr/bin/passwd", root);
+        ASSERT_TRUE(lstat(p, &st) == 0 && S_ISREG(st.st_mode));
+        ASSERT_EQ_INT(0755, (int)(st.st_mode & 0777));
+
+        snprintf(p, sizeof(p), "%s/usr/bin/large_sgid", root);
+        ASSERT_TRUE(lstat(p, &st) == 0 && S_ISREG(st.st_mode));
+        ASSERT_EQ_INT(0755, (int)(st.st_mode & 0777));
+
+        snprintf(p, sizeof(p), "%s/usr/bin/passwd_hl", root);
+        ASSERT_TRUE(lstat(p, &st) == 0 && S_ISREG(st.st_mode));
+        ASSERT_EQ_INT(0755, (int)(st.st_mode & 0777));
+
+        snprintf(p, sizeof(p), "%s/var/sgid_dir", root);
+        ASSERT_TRUE(lstat(p, &st) == 0 && S_ISDIR(st.st_mode));
+        ASSERT_EQ_INT(0755, (int)(st.st_mode & 0777));
+    }
+
+    /* (c) Strict PAX size= validation rejects malformed, empty, negative, and overflowing values */
+    {
+        static const char *kBadSizes[] = {
+            "notanumber",
+            "",
+            "-5",
+            "123abc",
+            "99999999999999999999999999999",
+            "9223372036854775807",
+        };
+        for (size_t i = 0; i < sizeof(kBadSizes) / sizeof(kBadSizes[0]); i++) {
+            snprintf(arc, sizeof(arc), "%s/bad_pax_size_%zu.tar.zst", tmp, i);
+            snprintf(root, sizeof(root), "%s/r_bad_pax_%zu", tmp, i);
+
+            bytebuf_t tar, pax;
+            bb_init(&tar);
+            bb_init(&pax);
+            tar_add_pax_kv(&pax, "size", kBadSizes[i], strlen(kBadSizes[i]));
+            tar_add_raw_entry(&tar, "PaxHeader", 'x', pax.data, pax.len, 0644, NULL, NULL);
+            bb_free(&pax);
+            tar_add_file_str(&tar, "file.txt", "data", 0644);
+            tar_add_eof(&tar);
+            write_tar_as_zst(arc, &tar);
+            bb_free(&tar);
+
+            err[0] = '\0';
+            int rc = feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err));
+            ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_TAR, rc);
+            ASSERT_TRUE(err[0] != '\0');
+        }
+    }
+
+    rm_rf_test(tmp);
+}
+
 static void run_test(const char *name, void (*fn)(void)) {
     g_tests_run++;
     printf("[RUN ] %s\n", name);
@@ -1463,7 +1594,8 @@ int main(void) {
     run_test("15_cancellation_and_fuzz", test_cancellation_and_fuzz);
     run_test("16_non_fresh_root_preexisting_symlinks", test_non_fresh_root_preexisting_symlinks);
     run_test("17_pax_size_before_gnu_longname_and_dir_file_conflict", test_pax_size_before_gnu_longname_and_dir_file_conflict);
-    run_test("18_benchmark_20mb_5000_files", test_benchmark_20mb_5000_files);
+    run_test("18_readonly_0555_dir_suid_modes_and_strict_pax_size", test_readonly_0555_dir_replacement_suid_modes_and_strict_pax_size);
+    run_test("19_benchmark_20mb_5000_files", test_benchmark_20mb_5000_files);
 
     printf("\nALL %d/%d TESTS PASSED!\n", g_tests_passed, g_tests_run);
     return 0;

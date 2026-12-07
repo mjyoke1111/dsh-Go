@@ -249,5 +249,27 @@ class FeatherManifestTest {
                 """{"schema":1,"runtimeVersion":"r16","rootfs":"sub/rootfs-arm64-v8a.tar.zst"}""",
             )
         }
+        // rootfsFormat must match archive extension when both are present.
+        assertThrows(IllegalArgumentException::class.java) {
+            FeatherManifest.parse(
+                """{"schema":1,"runtimeVersion":"r16","rootfs":"rootfs-arm64-v8a.tar.zst","rootfsFormat":"tar.xz"}""",
+            )
+        }
+        // Malformed launch/argv/env fields must throw IllegalArgumentException (never raw JSONException).
+        assertThrows(IllegalArgumentException::class.java) {
+            FeatherManifest.parse(
+                """{"schema":1,"runtimeVersion":"r16","rootfs":"rootfs-arm64-v8a.tar.zst","launch":"bad"}""",
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            FeatherManifest.parse(
+                """{"schema":1,"runtimeVersion":"r16","rootfs":"rootfs-arm64-v8a.tar.zst","launch":{"argv":["ok",null]}}""",
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            FeatherManifest.parse(
+                """{"schema":1,"runtimeVersion":"r16","rootfs":"rootfs-arm64-v8a.tar.zst","launch":{"env":{"KEY":null}}}""",
+            )
+        }
     }
 }

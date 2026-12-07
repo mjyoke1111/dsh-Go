@@ -69,6 +69,7 @@ class ChatTelemetryState {
 /// Tracks turn start, time-to-first-token (TTFT), output throughput, and duration.
 class ChatTelemetryController extends Notifier<ChatTelemetryState> {
   final Stopwatch _stopwatch = Stopwatch();
+  bool _hasKnownTurnStart = false;
   bool _receivedFirstChunk = false;
   int _firstChunkMs = 0;
   int _outputChars = 0;
@@ -82,6 +83,23 @@ class ChatTelemetryController extends Notifier<ChatTelemetryState> {
     _stopwatch
       ..reset()
       ..start();
+    _hasKnownTurnStart = true;
+    _receivedFirstChunk = false;
+    _firstChunkMs = 0;
+    _outputChars = 0;
+    _lastPublishMs = 0;
+    state = const ChatTelemetryState(active: true);
+  }
+
+  /// Marks joining a turn that is already streaming (e.g. via a snapshot
+  /// carrying an active attempt) so TTFT is reported as `null` rather than a
+  /// fabricated `0ms`.
+  void onJoinedMidStream() {
+    if (_stopwatch.isRunning && state.active) return;
+    _stopwatch
+      ..reset()
+      ..start();
+    _hasKnownTurnStart = false;
     _receivedFirstChunk = false;
     _firstChunkMs = 0;
     _outputChars = 0;
@@ -91,14 +109,16 @@ class ChatTelemetryController extends Notifier<ChatTelemetryState> {
 
   /// Records a streamed text or reasoning delta chunk.
   ///
-  /// Publishes immediately on the first chunk (capturing exact TTFT) and
-  /// throttles subsequent live updates to ~250ms intervals.
+  /// Publishes immediately on the first chunk (capturing exact TTFT when turn
+  /// start was observed, or `null` when joined mid-stream) and throttles
+  /// subsequent live updates to ~250ms intervals.
   void onChunkDelta(int deltaChars) {
     if (deltaChars <= 0) return;
     if (!_stopwatch.isRunning) {
       _stopwatch
         ..reset()
         ..start();
+      _hasKnownTurnStart = false;
       _receivedFirstChunk = false;
       _firstChunkMs = 0;
       _outputChars = 0;
@@ -124,7 +144,7 @@ class ChatTelemetryController extends Notifier<ChatTelemetryState> {
 
     state = ChatTelemetryState(
       active: true,
-      ttftMs: _firstChunkMs,
+      ttftMs: _hasKnownTurnStart ? _firstChunkMs : null,
       tokensPerSec: tps,
       durationMs: elapsedMs,
       outputChars: _outputChars,
@@ -136,7 +156,9 @@ class ChatTelemetryController extends Notifier<ChatTelemetryState> {
     if (!_stopwatch.isRunning && !state.active) return;
     _stopwatch.stop();
     final totalMs = _stopwatch.elapsedMilliseconds;
-    final ttftMs = _receivedFirstChunk ? _firstChunkMs : state.ttftMs;
+    final ttftMs = _hasKnownTurnStart
+        ? (_receivedFirstChunk ? _firstChunkMs : state.ttftMs)
+        : null;
     final genMs = _receivedFirstChunk ? (totalMs - _firstChunkMs) : totalMs;
 
     double? tps;
@@ -163,6 +185,7 @@ class ChatTelemetryController extends Notifier<ChatTelemetryState> {
     _stopwatch
       ..stop()
       ..reset();
+    _hasKnownTurnStart = false;
     _receivedFirstChunk = false;
     _firstChunkMs = 0;
     _outputChars = 0;

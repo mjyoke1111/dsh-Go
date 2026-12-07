@@ -27,12 +27,20 @@ object NativeExtractor {
     private val nextToken = AtomicLong(1L)
     private val activeCallbacks = ConcurrentHashMap<Long, ActiveCallbacks>()
 
+    @Volatile
+    var loadError: String? = null
+        private set
+
     val isAvailable: Boolean = try {
         System.loadLibrary("feather_extract")
+        loadError = null
         true
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        loadError = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
         false
     }
+
+    internal fun activeCallbackCount(): Int = activeCallbacks.size
 
     fun defaultWorkerCount(): Int =
         Runtime.getRuntime().availableProcessors().coerceIn(DEFAULT_MIN_WORKERS, DEFAULT_MAX_WORKERS)
@@ -52,7 +60,8 @@ object NativeExtractor {
         onProgress: (readBytes: Long, totalBytes: Long, entries: Int) -> Unit = { _, _, _ -> },
     ) {
         if (!isAvailable) {
-            throw IOException("Native extractor library (libfeather_extract.so) is not available")
+            val detail = loadError?.let { ": $it" }.orEmpty()
+            throw IOException("Native extractor library (libfeather_extract.so) is not available$detail")
         }
         if (isCancelled()) {
             throw InterruptedIOException("Native zstd tar extraction cancelled")

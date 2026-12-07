@@ -6,11 +6,11 @@
 
 <p align="center">
   <b>Inspired by DeepSeek Harness</b><br>
-  A 12.42 MB ultra-lightweight Android mobile client for DeepSeek Harness — with an official DeepSeek / DSH Desktop UI, a 55.1 KB native C/JNI Zstandard multi-threaded extractor for the on-demand SHA-256 verified local Linux / Node.js / DSH runtime (`r16`, unpacking all 31,602 real rootfs entries in `2.82s` at `272.6 MiB/s`), and Keystore-encrypted TOFU-pinned SSH Tunnel &amp; Direct HTTP remote hosts.
+  A 12.49 MB ultra-lightweight Android mobile client for DeepSeek Harness — with an official DeepSeek / DSH Desktop UI, a 55.2 KB native C/JNI Zstandard multi-threaded extractor for the on-demand SHA-256 verified local Linux / Node.js / DSH runtime (`r16`, unpacking all 31,602 real rootfs entries in `2.82s` at `272.6 MiB/s`), and Keystore-encrypted TOFU-pinned SSH Tunnel &amp; Direct HTTP remote hosts.
 </p>
 
 <p align="center">
-  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="APK 12.42 MB (-94.4%)" src="https://img.shields.io/badge/APK-12.42%20MB%20(-94.4%25)-415FF2?style=flat-square&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="APK 12.49 MB (-94.4%)" src="https://img.shields.io/badge/APK-12.49%20MB%20(-94.4%25)-415FF2?style=flat-square&labelColor=1F2937"></a>
   <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="Android 8+ arm64" src="https://img.shields.io/badge/Android-8%2B%20arm64-0F766E?style=flat-square&logo=android&logoColor=white&labelColor=1F2937"></a>
   <a href="feather/android/app/src/main/AndroidManifest.xml"><img alt="6 Minimal Permissions" src="https://img.shields.io/badge/Permissions-6%20Minimal-15803D?style=flat-square&labelColor=1F2937"></a>
   <a href="LICENSE"><img alt="License AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-0F766E?style=flat-square&labelColor=1F2937"></a>
@@ -25,21 +25,21 @@
 
 | Aspect | Upstream Baseline (`app/`) | DSH Feather v2 (`feather/`) |
 | --- | --- | --- |
-| Release APK Size | `222.71 MB` | **`12.42 MB` (-94.4% vs upstream; removed `image_picker` & duplicate font, added 55.1 KB native Zstd extractor & ART Baseline Profile — smaller than `v2.3.0`)** |
+| Release APK Size | `222.71 MB` | **`12.49 MB` (-94.4% vs upstream; 55.2 KB native Zstd extractor, ART Baseline Profile, verified by 1,300 automated tests)** |
 | Android Permissions | Accessibility, overlay, speech, camera, storage, etc. | **Exactly 6 minimal permissions (Play-Protect-clean)** |
 | Local Linux / Node / DSH Runtime | Bundled inside APK | **On-demand `runtime-arm64-v8a-r16` (`.tar.zst` Zstandard + resumable HTTP Range + SHA-256 verified)** |
 | Signing & Upgrades | Ephemeral dev signing | **Persistent release keystore (seamless in-place upgrades)** |
 | Interface | Glass/blur + companion mascot + voice | **Official DeepSeek / DSH Desktop minimal flat UI** |
 
-- **12.42 MB APK (`-94.4%`) & On-Demand `r16` Zstandard Local Runtime**:
-  - The APK bundles only 5 tiny PRoot / Tawcroot helpers (~`0.25 MB`) plus our **`55.1 KB` compressed 16 KB-aligned native C/JNI Zstandard + POSIX tar extractor (`libfeather_extract.so`)** — removing `image_picker` (image selection unified on `file_picker`) and the duplicate `JetBrainsMono-Regular.ttf` (reusing `gpt_markdown`'s bundled font), with Dart `--obfuscate --split-debug-info`, R8 shrinking, and an embedded ART Baseline Profile (`baseline.prof`).
+- **12.49 MB APK (`-94.4%`) & On-Demand `r16` Zstandard Local Runtime**:
+  - The APK bundles only 5 tiny PRoot / Tawcroot helpers (~`0.25 MB`) plus our **`55.2 KB` compressed 16 KB-aligned native C/JNI Zstandard + POSIX tar extractor (`libfeather_extract.so`)** — removing `image_picker` (image selection unified on `file_picker`) and the duplicate `JetBrainsMono-Regular.ttf` (reusing `gpt_markdown`'s bundled font), with Dart `--obfuscate --split-debug-info`, R8 shrinking, and an embedded ART Baseline Profile (`baseline.prof`).
   - When you want on-device agent execution, tap once to download the pinned **`runtime-arm64-v8a-r16`** bundle (`164.73 MiB` `rootfs-arm64-v8a.tar.zst`, Ubuntu 24.04 + Node.js 24.22.1 + DSH CLI + 3 upstream LLM SSE fixes) with **segmented HTTP `Range` downloads** and strict **manifest + rootfs SHA-256 verification**. `zstd -dc` is **`6.16×` faster** than `xz -dc` (`311.86 MB/s` median), and our native C extractor unpacks the full **`805.9 MB / 31,602`-entry real `r16` rootfs in `2.82s` (`272.6 MiB/s`)** (`209.3 MiB/s` / `44,745 files/s` on `aarch64` 5k-file benchmark). If you only connect to remote servers, you never need to download the local runtime.
 - **Play-Protect-Clean 6-Permission Audit**:
   - Zero accessibility service, zero screen overlay, zero phone-control automation, zero camera, microphone, location, or external storage permissions — with explicit `tools:node="remove"` rules blocking transitive plugin permission merges.
   - The merged manifest requests strictly **6 permissions**: `INTERNET`, `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS`, and `WAKE_LOCK`.
 - **Official DeepSeek / DSH Desktop Daily-Driver UI**:
   - **Calm, flat, zero-clutter workspace**: Matte Pure Paper light (`#FFFFFF` / `#F7F8FA`) and DeepSeek Charcoal dark (`#13151A` / `#1A1D24`) themes, razor-sharp 1px hairlines, zero blur/glow/shadow, and instant cold launch directly into chat.
-  - **Daily-driver power UX (`v2.4.0`)**: One-tap **`DeepThink`** toggle pill, **0ms optimistic message echo**, **per-session persistent drafts**, **fullscreen zoomable code viewer** (`A-`/`A+`, line numbers, bidirectional scroll, 1-tap copy), **global cached session content search with match excerpts**, **built-in & custom prompt templates** (empty-canvas starter chips + `/templates`), **live Performance & Diagnostics screen** (`/perf`: native extractor status, syntax cache hit rate, Node 24 compile-cache purge, and SSH TOFU known-hosts management), expanded **`/` slash-command palette** (`/templates`, `/perf`, `/export`, `/logs`), **in-chat search & jump**, **Regenerate / Edit & Resend / Branch**, live **TTFT · tok/s & compact token telemetry**, collapsible **`Tasks`** strip, floating `↓` scroll-to-bottom button, and togglable subtle haptics.
+  - **Daily-driver power UX & accessibility (`v2.5.0`)**: One-tap **`DeepThink`** toggle pill, **0ms optimistic message echo**, **host-scoped persistent drafts**, **searchable model picker**, **editable custom providers**, **fullscreen zoomable + line-wrappable code viewer** (`A-`/`A+`, `Wrap`, line numbers, 1-tap copy), **1-tap Copy & persistent expand state on thinking blocks**, **global cached session content search with match excerpts**, **built-in & custom prompt templates** (empty-canvas starter chips + `/templates`), **live Performance & Diagnostics screen** (`/perf`), **live-refreshable Engine Logs sheet**, expanded **`/` slash-command palette** (`/templates`, `/perf`, `/export`, `/logs`), **iterative multi-pass in-chat search & zero-jump history pagination**, **Regenerate / Edit & Resend / Branch**, live **TTFT · tok/s & compact token telemetry**, hardware keyboard shortcuts (`Ctrl/Cmd+Enter`, `Esc`), and **320px small-screen + WCAG AA dark/light contrast verification**.
   - **Complete agent workflow**: Model & reasoning effort picker, collapsible streaming thinking blocks, monospace tool call cards, command approval & question banners, image/file attachments, and paginated chat history.
 - **SSH Tunnel & Direct HTTP Remote Hosts**:
   - Connect straight to any remote `dsh web` instance via **Direct HTTP / WS** or built-in **`dartssh2` SSH Tunnel** (password or PEM private key import).
@@ -54,7 +54,7 @@
 
 Requirements: **Android 8.0 (API 26) or later**, 64-bit **`arm64-v8a`** device.
 
-1. Download the latest stable release (e.g., `v2.4.0`) `dsh-feather-v<version>-android-arm64.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases).
+1. Download the latest stable release (e.g., `v2.5.0`) `dsh-feather-v<version>-android-arm64.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases).
 2. Package ID is `io.github.mjyoke1111.dsh_feather` (app label `DSH Feather`), signed with a persistent release keystore for seamless upgrades and clean side-by-side coexistence alongside official DSH Go.
 3. Launch and choose your workflow:
    - **Remote first**: Tap the host pill or **Connect Remote / SSH Host**, enter your Direct HTTP launch URL or SSH tunnel credentials, click **Test Connection**, and save.

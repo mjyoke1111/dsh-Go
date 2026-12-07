@@ -29,6 +29,35 @@ class _DiagnosticsPageState extends ConsumerState<DiagnosticsPage> {
     });
   }
 
+  Future<void> _confirmClearAllKnownHosts() async {
+    final c = context.featherColors;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Clear all SSH host keys'),
+        content: const Text(
+          'Remove all pinned SSH host fingerprints? Hosts will be re-verified on your next connection.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: c.danger,
+              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Clear All'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await ref.read(diagnosticsProvider.notifier).clearAllKnownHosts();
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
@@ -73,7 +102,7 @@ class _DiagnosticsPageState extends ConsumerState<DiagnosticsPage> {
         children: [
           if (diag.lastActionMessage != null && diag.lastActionMessage!.isNotEmpty) ...[
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
               decoration: BoxDecoration(
                 color: c.accentSoft,
                 borderRadius: BorderRadius.circular(10),
@@ -88,6 +117,14 @@ class _DiagnosticsPageState extends ConsumerState<DiagnosticsPage> {
                       diag.lastActionMessage!,
                       style: TextStyle(fontSize: 12.5, color: c.ink),
                     ),
+                  ),
+                  IconButton(
+                    tooltip: 'Dismiss message',
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                    padding: EdgeInsets.zero,
+                    onPressed: () => ref.read(diagnosticsProvider.notifier).clearActionMessage(),
+                    icon: Icon(Icons.close_rounded, size: 16, color: c.inkSecondary),
                   ),
                 ],
               ),
@@ -108,8 +145,15 @@ class _DiagnosticsPageState extends ConsumerState<DiagnosticsPage> {
                     children: [
                       Row(
                         children: [
-                          Text('Native Zstd Extractor', style: Theme.of(context).textTheme.titleSmall),
-                          const Spacer(),
+                          Expanded(
+                            child: Text(
+                              'Native Zstd Extractor',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.titleSmall,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
                           _DiagStatusPill(
                             label: nativeActive ? 'Active' : 'Fallback',
                             color: nativeActive ? c.success : c.inkMuted,
@@ -210,7 +254,7 @@ class _DiagnosticsPageState extends ConsumerState<DiagnosticsPage> {
             trailing: diag.knownSshHosts.isEmpty
                 ? null
                 : TextButton(
-                    onPressed: () => unawaited(ref.read(diagnosticsProvider.notifier).clearAllKnownHosts()),
+                    onPressed: () => unawaited(_confirmClearAllKnownHosts()),
                     style: TextButton.styleFrom(
                       foregroundColor: c.danger,
                       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
@@ -370,9 +414,13 @@ class _MetricRow extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.baseline,
       textBaseline: TextBaseline.alphabetic,
       children: [
-        Text(
-          label,
-          style: TextStyle(fontSize: 13, color: c.inkSecondary),
+        Flexible(
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 13, color: c.inkSecondary),
+          ),
         ),
         const SizedBox(width: 12),
         Expanded(

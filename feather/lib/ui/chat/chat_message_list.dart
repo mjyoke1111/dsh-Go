@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
@@ -48,17 +49,43 @@ class ChatMessageList extends ConsumerStatefulWidget {
   ConsumerState<ChatMessageList> createState() => _ChatMessageListState();
 }
 
+class _VisibleIndexTracker {
+  int? minIndex;
+  int? maxIndex;
+
+  bool get hasRange => minIndex != null && maxIndex != null;
+
+  void reset() {
+    minIndex = null;
+    maxIndex = null;
+  }
+
+  void record(int index) {
+    final min = minIndex;
+    final max = maxIndex;
+    if (min == null || index < min) minIndex = index;
+    if (max == null || index > max) maxIndex = index;
+  }
+}
+
 class _ChatMessageListState extends ConsumerState<ChatMessageList> {
+  static const int _kMaxSearchScrollPasses = 4;
+
   final ScrollController _scrollController = ScrollController();
   final ValueNotifier<bool> _showScrollToBottom = ValueNotifier<bool>(false);
   final Map<String, GlobalKey> _searchAnchorKeys = <String, GlobalKey>{};
+  final _VisibleIndexTracker _visibleIndexTracker = _VisibleIndexTracker();
 
   String? _lastSessionId;
   bool _lastWasEmpty = true;
   int _lastSettledCount = 0;
+  String? _lastFirstSettledKey;
   int _lastPendingCount = 0;
   bool _scrollScheduled = false;
   bool _scrollImmediate = false;
+  int _searchNavToken = 0;
+  double? _preHistoryPixels;
+  double? _preHistoryMaxExtent;
 
   @override
   void initState() {
@@ -68,6 +95,7 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
     final initial = ref.read(chatProvider);
     _lastSessionId = initial.sessionId;
     _lastSettledCount = initial.settledItems.length;
+    _lastFirstSettledKey = initial.settledItems.firstOrNull?.key;
     _lastPendingCount = initial.pendingMessages.length;
     _lastWasEmpty =
         initial.settledItems.isEmpty &&
@@ -169,76 +197,171 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
   }
 
   void _scrollToMatch(String matchKey, int itemIndex, int totalItems) {
+    final token = ++_searchNavToken;
+    _convergeScrollToMatch(
+      token: token,
+      matchKey: matchKey,
+      itemIndex: itemIndex,
+      totalItems: totalItems,
+      pass: 0,
+      lastEstimate: null,
+    );
+  }
+
+  void _convergeScrollToMatch({
+    required int token,
+    required String matchKey,
+    required int itemIndex,
+    required int totalItems,
+    required int pass,
+    required double? lastEstimate,
+  }) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted || token != _searchNavToken) return;
       final anchorCtx = _searchAnchorKeys[matchKey]?.currentContext;
       if (anchorCtx != null) {
         unawaited(
           Scrollable.ensureVisible(
             anchorCtx,
-            duration: FeatherStyle.animMedium,
+            duration: pass == 0 ? FeatherStyle.animMedium : FeatherStyle.animFast,
             curve: FeatherStyle.animCurve,
             alignment: 0.25,
           ),
         );
         return;
       }
-      if (!_scrollController.hasClients || itemIndex < 0 || totalItems <= 1) return;
-      final fraction = (itemIndex / (totalItems - 1)).clamp(0.0, 1.0);
-      final estimate = fraction * _scrollController.position.maxScrollExtent;
-      _scrollController.jumpTo(estimate.clamp(0.0, _scrollController.position.maxScrollExtent));
+      if (pass >= _kMaxSearchScrollPasses || !_scrollController.hasClients || itemIndex < 0 || totalItems <= 1) {
+        return;
+      }
 
-      // Refine once the target region mounts in the lazy sliver.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        final mountedCtx = _searchAnchorKeys[matchKey]?.currentContext;
-        if (mountedCtx != null) {
-          unawaited(
-            Scrollable.ensureVisible(
-              mountedCtx,
-              duration: FeatherStyle.animFast,
-              curve: FeatherStyle.animCurve,
-              alignment: 0.25,
-            ),
-          );
+      final pos = _scrollController.position;
+      if (!pos.hasContentDimensions) return;
+      final minExtent = pos.minScrollExtent;
+      final maxExtent = pos.maxScrollExtent;
+      if (maxExtent <= minExtent) return;
+      final span = maxExtent - minExtent;
+      final fraction = (itemIndex / (totalItems - 1)).clamp(0.0, 1.0);
+      final projected = (minExtent + fraction * span).clamp(minExtent, maxExtent);
+
+      double target;
+      if (pass == 0 || lastEstimate == null) {
+        target = projected;
+      } else if (_visibleIndexTracker.hasRange && itemIndex > _visibleIndexTracker.maxIndex!) {
+        final gap = itemIndex - _visibleIndexTracker.maxIndex!;
+        final avgHeight = totalItems > 0 ? (span + pos.viewportDimension) / totalItems : 120.0;
+        final lower = math.min(pos.viewportDimension * 0.75, span);
+        final step = (gap * avgHeight).clamp(lower, span);
+        target = (pos.pixels + step).clamp(minExtent, maxExtent);
+      } else if (_visibleIndexTracker.hasRange && itemIndex < _visibleIndexTracker.minIndex!) {
+        final gap = _visibleIndexTracker.minIndex! - itemIndex;
+        final avgHeight = totalItems > 0 ? (span + pos.viewportDimension) / totalItems : 120.0;
+        final lower = math.min(pos.viewportDimension * 0.75, span);
+        final step = (gap * avgHeight).clamp(lower, span);
+        target = (pos.pixels - step).clamp(minExtent, maxExtent);
+      } else if ((projected - lastEstimate).abs() >= 24) {
+        target = projected;
+      } else {
+        final step = math.min(pos.viewportDimension * 0.75, span);
+        final direction = fraction >= 0.5 ? 1.0 : -1.0;
+        target = (pos.pixels + direction * step).clamp(minExtent, maxExtent);
+      }
+
+      _visibleIndexTracker.reset();
+      if ((pos.pixels - target).abs() > 0.5) {
+        _scrollController.jumpTo(target);
+      }
+      _convergeScrollToMatch(
+        token: token,
+        matchKey: matchKey,
+        itemIndex: itemIndex,
+        totalItems: totalItems,
+        pass: pass + 1,
+        lastEstimate: target,
+      );
+    });
+  }
+
+  void _preserveReadingPositionAfterPrepend(double oldPixels, double oldMaxExtent) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollController.hasClients) return;
+      final pos = _scrollController.position;
+      if (!pos.hasContentDimensions || pos.maxScrollExtent < pos.minScrollExtent) return;
+      final delta = pos.maxScrollExtent - oldMaxExtent;
+      if (delta > 0.5) {
+        final target = (oldPixels + delta).clamp(pos.minScrollExtent, pos.maxScrollExtent);
+        if ((pos.pixels - target).abs() > 0.5) {
+          _scrollController.jumpTo(target);
         }
-      });
+      }
+      _onScrollChanged();
     });
   }
 
   @override
   Widget build(BuildContext context) {
-    ref.listen<(String?, int, AssistantChatItem?, int, bool)>(
+    ref.listen<(String?, int, String?, AssistantChatItem?, int, bool, bool)>(
       chatProvider.select(
         (s) => (
           s.sessionId,
           s.settledItems.length,
+          s.settledItems.firstOrNull?.key,
           s.liveStreamingItem,
           s.pendingMessages.length,
           s.running,
+          s.loadingHistory,
         ),
       ),
       (previous, next) {
-        final (sessionId, settledCount, liveItem, pendingCount, running) = next;
+        final (sessionId, settledCount, firstSettledKey, liveItem, pendingCount, running, loadingHistory) = next;
         final isEmpty = settledCount == 0 && liveItem == null && pendingCount == 0;
         final prevSessionId = previous != null ? previous.$1 : _lastSessionId;
+        final prevSettledCount = previous != null ? previous.$2 : _lastSettledCount;
+        final prevFirstSettledKey = previous != null ? previous.$3 : _lastFirstSettledKey;
         final prevWasEmpty = previous != null
-            ? (previous.$2 == 0 && previous.$3 == null && previous.$4 == 0)
+            ? (previous.$2 == 0 && previous.$4 == null && previous.$5 == 0)
             : _lastWasEmpty;
+        final prevLoadingHistory = previous != null && previous.$7;
         final sessionChanged = sessionId != prevSessionId;
         final becameNonEmpty = prevWasEmpty && !isEmpty;
 
+        if (!prevLoadingHistory && loadingHistory && _scrollController.hasClients) {
+          _preHistoryPixels = _scrollController.position.pixels;
+          _preHistoryMaxExtent = _scrollController.position.maxScrollExtent;
+        }
+
+        final prependedOlderHistory =
+            !sessionChanged &&
+            !prevWasEmpty &&
+            prevFirstSettledKey != null &&
+            firstSettledKey != null &&
+            firstSettledKey != prevFirstSettledKey &&
+            settledCount > prevSettledCount;
+
         if ((isEmpty || sessionChanged) && _showScrollToBottom.value) {
           _showScrollToBottom.value = false;
+        }
+        if (sessionChanged || isEmpty || (prevLoadingHistory && !loadingHistory && !prependedOlderHistory)) {
+          _preHistoryPixels = null;
+          _preHistoryMaxExtent = null;
         }
         final addedPending = pendingCount > _lastPendingCount;
         final countChanged = settledCount != _lastSettledCount || pendingCount != _lastPendingCount;
         _lastSessionId = sessionId;
         _lastWasEmpty = isEmpty;
         _lastSettledCount = settledCount;
+        _lastFirstSettledKey = firstSettledKey;
         _lastPendingCount = pendingCount;
 
-        if (!isEmpty && (sessionChanged || becameNonEmpty)) {
+        if (prependedOlderHistory) {
+          final hasLivePos = _scrollController.hasClients && _scrollController.position.hasContentDimensions;
+          final oldPixels = hasLivePos ? _scrollController.position.pixels : (_preHistoryPixels ?? 0.0);
+          final oldMaxExtent = hasLivePos
+              ? _scrollController.position.maxScrollExtent
+              : (_preHistoryMaxExtent ?? 0.0);
+          _preHistoryPixels = null;
+          _preHistoryMaxExtent = null;
+          _preserveReadingPositionAfterPrepend(oldPixels, oldMaxExtent);
+        } else if (!isEmpty && (sessionChanged || becameNonEmpty)) {
           _scrollToBottomIfNear(immediate: true, force: true);
         } else if (addedPending) {
           _scrollToBottomIfNear(immediate: false, force: true);
@@ -274,6 +397,7 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
               searchMatchKeys: widget.searchMatchKeys,
               activeSearchMatchKey: widget.activeSearchMatchKey,
               searchAnchorKeys: _searchAnchorKeys,
+              visibleIndexTracker: _visibleIndexTracker,
               onEditUserMessage: widget.onEditUserMessage,
               onRegenerate: widget.onRegenerate,
               onBranchFromItem: widget.onBranchFromItem,
@@ -363,6 +487,7 @@ class _SettledItemsSliver extends ConsumerStatefulWidget {
     required this.searchMatchKeys,
     required this.activeSearchMatchKey,
     required this.searchAnchorKeys,
+    required this.visibleIndexTracker,
     required this.onEditUserMessage,
     required this.onRegenerate,
     required this.onBranchFromItem,
@@ -371,6 +496,7 @@ class _SettledItemsSliver extends ConsumerStatefulWidget {
   final Set<String> searchMatchKeys;
   final String? activeSearchMatchKey;
   final Map<String, GlobalKey> searchAnchorKeys;
+  final _VisibleIndexTracker visibleIndexTracker;
   final ValueChanged<UserChatItem> onEditUserMessage;
   final VoidCallback onRegenerate;
   final ValueChanged<ChatItem> onBranchFromItem;
@@ -413,6 +539,7 @@ class _SettledItemsSliverState extends ConsumerState<_SettledItemsSliver> {
     return SliverList(
       delegate: SliverChildBuilderDelegate(
         (context, index) {
+          widget.visibleIndexTracker.record(index);
           final item = settledItems[index];
           final keyStr = item.key;
           final isMatch = widget.searchMatchKeys.contains(keyStr);

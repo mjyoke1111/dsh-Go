@@ -1,17 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/chat_state.dart';
 import '../../state/connection_state.dart';
 import '../../state/drafts_state.dart';
 import '../../state/haptics.dart';
+import '../../state/hosts_state.dart';
 import '../../state/sessions_state.dart';
 import '../../state/settings_state.dart';
 import '../../theme/feather_theme.dart';
@@ -58,6 +61,7 @@ class ComposerBar extends ConsumerStatefulWidget {
     this.onNewChat,
     this.onOpenDiagnostics,
     this.onViewLogs,
+    this.maxPaletteHeight = 220,
   });
 
   final VoidCallback onOpenSettings;
@@ -68,6 +72,7 @@ class ComposerBar extends ConsumerStatefulWidget {
   final VoidCallback? onNewChat;
   final VoidCallback? onOpenDiagnostics;
   final VoidCallback? onViewLogs;
+  final double maxPaletteHeight;
 
   @override
   ConsumerState<ComposerBar> createState() => _ComposerBarState();
@@ -89,6 +94,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   bool _updatingController = false;
 
   String _currentDraftKey = kNewSessionDraftKey;
+  String _currentHostId = HostProfile.localId;
   String? _slashQuery;
   List<SkillInfo> _skills = const [];
   bool _skillsLoaded = false;
@@ -97,11 +103,43 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   @override
   void initState() {
     super.initState();
+    _focusNode.onKeyEvent = _handleKeyEvent;
     _focusNode.addListener(_onFocusChange);
     _controller.addListener(_onTextChange);
     final activeId = ref.read(activeSessionIdProvider);
     _currentDraftKey = activeId ?? kNewSessionDraftKey;
-    _restoreDraft(_currentDraftKey, notify: false);
+    _currentHostId = ref.read(hostsProvider).activeHostId;
+    _restoreDraft(_currentDraftKey, hostId: _currentHostId, notify: false);
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.escape) {
+      if (_slashQuery != null) {
+        setState(() => _slashQuery = null);
+        return KeyEventResult.handled;
+      }
+      if (widget.editingMessage != null) {
+        widget.onCancelEdit?.call();
+        _restoreDraft(_currentDraftKey);
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) {
+      final hasCtrlOrMeta = HardwareKeyboard.instance.isControlPressed || HardwareKeyboard.instance.isMetaPressed;
+      if (hasCtrlOrMeta) {
+        final sending = ref.read(chatProvider).sending;
+        final isEditing = widget.editingMessage != null;
+        final canSend = (isEditing ? _hasText : _hasDraft) && !sending && !_encoding;
+        if (canSend) {
+          unawaited(_send());
+        }
+        return KeyEventResult.handled;
+      }
+    }
+    return KeyEventResult.ignored;
   }
 
   @override
@@ -111,14 +149,17 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     final prevEdit = oldWidget.editingMessage;
     if (nextEdit != null && nextEdit.key != prevEdit?.key) {
       _setControllerText(nextEdit.text.trim(), syncDraft: false, notify: false);
-      _focusNode.requestFocus();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _focusNode.requestFocus();
+      });
     } else if (nextEdit == null && prevEdit != null) {
       _restoreDraft(_currentDraftKey, notify: false);
     }
   }
 
-  void _restoreDraft(String draftKey, {bool notify = true}) {
-    final saved = ref.read(draftsProvider.notifier).draftFor(draftKey);
+  void _restoreDraft(String draftKey, {String? hostId, bool notify = true}) {
+    final targetHostId = hostId ?? _currentHostId;
+    final saved = ref.read(draftsProvider.notifier).draftFor(draftKey, hostId: targetHostId);
     _setControllerText(saved, syncDraft: false, notify: notify);
   }
 
@@ -149,7 +190,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   void _syncTextDerivedState({required bool writeDraft, required bool notify}) {
     final raw = _controller.text;
     if (writeDraft) {
-      ref.read(draftsProvider.notifier).setDraft(_currentDraftKey, raw);
+      ref.read(draftsProvider.notifier).setDraft(_currentDraftKey, raw, hostId: _currentHostId);
     }
     final nextHasText = raw.trim().isNotEmpty;
     final nextSlashQuery =
@@ -178,18 +219,21 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
 
   Future<void> _ensureSkillsLoaded() async {
     if (!ref.read(connectionProvider).isConnected) return;
+    final sid = ref.read(chatProvider).sessionId ?? ref.read(activeSessionIdProvider);
+    if (sid == null) return;
     if (_loadingSkills || _skillsLoaded) return;
     setState(() => _loadingSkills = true);
     try {
       final fetched = await ref.read(chatProvider.notifier).fetchAvailableSkills();
       if (!mounted) return;
+      final currentSid = ref.read(chatProvider).sessionId ?? ref.read(activeSessionIdProvider);
+      if (currentSid != sid) return;
       setState(() {
         _skills = fetched;
         _skillsLoaded = true;
       });
     } on Object {
-      if (!mounted) return;
-      setState(() => _skillsLoaded = true);
+      // Keep _skillsLoaded = false so transient RPC failures can retry cleanly.
     } finally {
       if (mounted) setState(() => _loadingSkills = false);
     }
@@ -255,7 +299,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   }
 
   Future<void> _pickImages() async {
-    if (_picking) return;
+    if (_picking || _encoding) return;
     final remaining = _kMaxAttachments - _attachmentCount;
     if (remaining <= 0) {
       _showSnack('Maximum $_kMaxAttachments attachments per message.');
@@ -324,7 +368,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   }
 
   Future<void> _pickFiles() async {
-    if (_picking) return;
+    if (_picking || _encoding) return;
     final remaining = _kMaxAttachments - _attachmentCount;
     if (remaining <= 0) {
       _showSnack('Maximum $_kMaxAttachments attachments per message.');
@@ -476,7 +520,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   }
 
   void _clearComposerAndDraft() {
-    ref.read(draftsProvider.notifier).clearDraft(_currentDraftKey);
+    ref.read(draftsProvider.notifier).clearDraft(_currentDraftKey, hostId: _currentHostId);
     _setControllerText('', syncDraft: false);
   }
 
@@ -507,7 +551,8 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
 
   Future<void> _send() async {
     if (_encoding) return;
-    final text = _controller.text.trim();
+    final rawTextSnapshot = _controller.text;
+    final text = rawTextSnapshot.trim();
     if (text.isEmpty && _images.isEmpty && _files.isEmpty) return;
 
     final editing = widget.editingMessage;
@@ -518,9 +563,12 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
         return;
       }
       FeatherHaptics.light(_hapticsEnabled);
-      _setControllerText('', syncDraft: false);
-      widget.onCancelEdit?.call();
-      await ref.read(chatProvider.notifier).editAndResend(editing, text);
+      final ok = await ref.read(chatProvider.notifier).editAndResend(editing, text);
+      if (!mounted) return;
+      if (ok) {
+        _setControllerText('', syncDraft: false);
+        widget.onCancelEdit?.call();
+      }
       return;
     }
 
@@ -537,9 +585,11 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     FeatherHaptics.light(_hapticsEnabled);
 
     final sendDraftKey = _currentDraftKey;
+    final sendHostId = _currentHostId;
     final queuedImages = List<_QueuedImage>.of(_images);
+    final queuedFiles = List<_QueuedFile>.of(_files);
     final files = [
-      for (final f in _files) (name: f.name, bytes: f.bytes),
+      for (final f in queuedFiles) (name: f.name, bytes: f.bytes),
     ];
 
     final needsIsolateEncode = queuedImages.any((img) => img.bytes.length > _kIsolateBase64ThresholdBytes);
@@ -550,10 +600,15 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
         images = await Future.wait([
           for (final img in queuedImages) _encodePromptImage(img),
         ]);
+      } on Object catch (e) {
+        if (mounted) {
+          _showSnack('Failed to encode image attachment: $e');
+        }
+        return;
       } finally {
         if (mounted) setState(() => _encoding = false);
       }
-      if (!mounted || _currentDraftKey != sendDraftKey) return;
+      if (!mounted || _currentDraftKey != sendDraftKey || _currentHostId != sendHostId) return;
     } else {
       images = [
         for (final img in queuedImages)
@@ -561,18 +616,28 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
       ];
     }
 
-    ref.read(draftsProvider.notifier).clearDraft(sendDraftKey);
-    _updatingController = true;
-    try {
-      _controller.clear();
-    } finally {
-      _updatingController = false;
+    final textUnchanged = _controller.text == rawTextSnapshot;
+    if (textUnchanged) {
+      ref.read(draftsProvider.notifier).clearDraft(sendDraftKey, hostId: sendHostId);
+      _updatingController = true;
+      try {
+        _controller.clear();
+      } finally {
+        _updatingController = false;
+      }
     }
     setState(() {
-      _hasText = false;
-      _slashQuery = null;
-      _images.clear();
-      _files.clear();
+      _images.removeWhere(queuedImages.contains);
+      _files.removeWhere(queuedFiles.contains);
+      final remainingText = _controller.text;
+      _hasText = remainingText.trim().isNotEmpty;
+      _slashQuery =
+          widget.editingMessage == null &&
+              _images.isEmpty &&
+              _files.isEmpty &&
+              _slashQueryRegex.hasMatch(remainingText)
+          ? remainingText
+          : null;
     });
 
     await ref.read(chatProvider.notifier).sendMessage(text, images: images, files: files);
@@ -595,13 +660,28 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   @override
   Widget build(BuildContext context) {
     ref.listen<String?>(activeSessionIdProvider, (previous, next) {
+      if (previous != next) {
+        _skills = const [];
+        _skillsLoaded = false;
+      }
       final nextKey = next ?? kNewSessionDraftKey;
       if (nextKey == _currentDraftKey) return;
       _currentDraftKey = nextKey;
       if (widget.editingMessage != null) {
         widget.onCancelEdit?.call();
       }
-      _restoreDraft(nextKey);
+      _restoreDraft(nextKey, hostId: _currentHostId);
+    });
+
+    ref.listen<String>(hostsProvider.select((h) => h.activeHostId), (previous, next) {
+      if (next == _currentHostId) return;
+      _currentHostId = next;
+      _skills = const [];
+      _skillsLoaded = false;
+      if (widget.editingMessage != null) {
+        widget.onCancelEdit?.call();
+      }
+      _restoreDraft(_currentDraftKey, hostId: next);
     });
 
     ref.listen<DshClient?>(connectionProvider.select((c) => c.client), (previous, next) {
@@ -630,21 +710,45 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     final canSend = (isEditing ? _hasText : _hasDraft) && !sending && !_encoding;
     final onPrimary = Theme.of(context).colorScheme.onPrimary;
 
+    final screenHeight = MediaQuery.sizeOf(context).height;
+    final localBottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final scaffoldState = Scaffold.maybeOf(context);
+    final scaffoldBottomInset =
+        scaffoldState?.context.getInheritedWidgetOfExactType<MediaQuery>()?.data.viewInsets.bottom ?? 0.0;
+    final effectiveBottomInset = math.max(localBottomInset, scaffoldBottomInset);
+    final appBarHeight = scaffoldState?.appBarMaxHeight ?? 0.0;
+    final liveAvailableHeight = math.max(0.0, screenHeight - effectiveBottomInset - appBarHeight);
+
     return SafeArea(
       top: false,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (_slashQuery != null && !isEditing)
-              SlashCommandPalette(
-                query: _slashQuery!,
-                skills: _skills,
-                loadingSkills: _loadingSkills,
-                onSelect: _onSelectSlashCommand,
-              ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final boundedHeight = constraints.hasBoundedHeight
+              ? math.min(constraints.maxHeight, liveAvailableHeight)
+              : liveAvailableHeight;
+          final paletteBudget = math.max(44.0, boundedHeight - 152.0);
+          final effectiveMaxPaletteHeight = math.min(
+            math.max(0.0, widget.maxPaletteHeight),
+            math.min(paletteBudget, math.max(44.0, boundedHeight * 0.34)),
+          );
+          final paletteWidget = (_slashQuery != null && !isEditing)
+              ? SlashCommandPalette(
+                  query: _slashQuery!,
+                  skills: _skills,
+                  loadingSkills: _loadingSkills,
+                  maxHeight: effectiveMaxPaletteHeight,
+                  onSelect: _onSelectSlashCommand,
+                )
+              : null;
+
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (paletteWidget != null)
+                  constraints.hasBoundedHeight ? Flexible(child: paletteWidget) : paletteWidget,
             AnimatedContainer(
               duration: FeatherStyle.animFast,
               curve: FeatherStyle.animCurve,
@@ -674,11 +778,15 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
                         children: [
                           Icon(Icons.edit_outlined, size: 14, color: c.accent),
                           const SizedBox(width: 6),
-                          Text(
-                            'Editing message',
-                            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: c.accent),
+                          Expanded(
+                            child: Text(
+                              'Editing message',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: c.accent),
+                            ),
                           ),
-                          const Spacer(),
+                          const SizedBox(width: 6),
                           InkWell(
                             onTap: () {
                               widget.onCancelEdit?.call();
@@ -725,15 +833,22 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
                                     height: 22,
                                     fit: BoxFit.cover,
                                     cacheWidth: 64,
+                                    errorBuilder: (_, _, _) => Container(
+                                      width: 22,
+                                      height: 22,
+                                      color: c.surfaceRaised,
+                                      alignment: Alignment.center,
+                                      child: Icon(Icons.broken_image_outlined, size: 14, color: c.inkMuted),
+                                    ),
                                   ),
                                 ),
-                                onRemove: () => setState(() => _images.removeAt(i)),
+                                onRemove: _encoding ? null : () => setState(() => _images.removeAt(i)),
                               ),
                             for (var i = 0; i < _files.length; i++)
                               _AttachmentChip(
                                 label: '${_files[i].name} · ${_formatBytes(_files[i].bytes.length)}',
                                 leading: Icon(Icons.description_outlined, size: 15, color: c.inkSecondary),
-                                onRemove: () => setState(() => _files.removeAt(i)),
+                                onRemove: _encoding ? null : () => setState(() => _files.removeAt(i)),
                               ),
                           ],
                         ),
@@ -745,7 +860,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
                       controller: _controller,
                       focusNode: _focusNode,
                       minLines: 1,
-                      maxLines: 6,
+                      maxLines: boundedHeight < 300 ? 3 : 6,
                       keyboardType: TextInputType.multiline,
                       textInputAction: TextInputAction.newline,
                       style: TextStyle(fontSize: 15, height: 1.45, color: c.ink),
@@ -762,88 +877,99 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
                     ),
                   ),
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(10, 4, 8, 8),
+                    padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
                     child: Row(
                       children: [
                         Expanded(
                           child: Row(
                             children: [
                               Flexible(
-                                child: InkWell(
-                                  onTap: () => unawaited(
-                                    showModelPickerSheet(context, onOpenSettings: widget.onOpenSettings),
-                                  ),
-                                  borderRadius: BorderRadius.circular(16),
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                    decoration: BoxDecoration(
-                                      color: c.bg,
-                                      borderRadius: BorderRadius.circular(16),
-                                      border: Border.all(color: c.border, width: 1),
+                                flex: 3,
+                                child: Tooltip(
+                                  message: 'Select model',
+                                  child: InkWell(
+                                    onTap: () => unawaited(
+                                      showModelPickerSheet(context, onOpenSettings: widget.onOpenSettings),
                                     ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        if (hasThinking && !canToggleDeepThink) ...[
-                                          Icon(Icons.psychology_alt_outlined, size: 14, color: c.accent),
-                                          const SizedBox(width: 5),
-                                        ],
-                                        Flexible(
-                                          child: Text(
-                                            _modelLabel(catalog, currentProvider, currentModel),
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 12.5,
-                                              fontWeight: FontWeight.w500,
-                                              color: c.ink,
+                                    borderRadius: BorderRadius.circular(16),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                      decoration: BoxDecoration(
+                                        color: c.bg,
+                                        borderRadius: BorderRadius.circular(16),
+                                        border: Border.all(color: c.border, width: 1),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (hasThinking && !canToggleDeepThink) ...[
+                                            Icon(Icons.psychology_alt_outlined, size: 14, color: c.accent),
+                                            const SizedBox(width: 4),
+                                          ],
+                                          Flexible(
+                                            child: Text(
+                                              _modelLabel(catalog, currentProvider, currentModel),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontSize: 12.5,
+                                                fontWeight: FontWeight.w500,
+                                                color: c.ink,
+                                              ),
                                             ),
                                           ),
-                                        ),
-                                        const SizedBox(width: 2),
-                                        Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: c.inkMuted),
-                                      ],
+                                          const SizedBox(width: 2),
+                                          Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: c.inkMuted),
+                                        ],
+                                      ),
                                     ),
                                   ),
                                 ),
                               ),
                               if (canToggleDeepThink) ...[
-                                const SizedBox(width: 6),
-                                Tooltip(
-                                  message: isDeepThinkActive ? 'Disable DeepThink' : 'Enable DeepThink',
-                                  child: InkWell(
-                                    onTap: _togglingThink ? null : () => unawaited(_toggleDeepThink()),
-                                    borderRadius: BorderRadius.circular(16),
-                                    child: AnimatedContainer(
-                                      duration: FeatherStyle.animFast,
-                                      curve: FeatherStyle.animCurve,
-                                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
-                                      decoration: BoxDecoration(
-                                        color: isDeepThinkActive ? c.accentSoft : c.surfaceRaised,
-                                        borderRadius: BorderRadius.circular(16),
-                                        border: Border.all(
-                                          color: isDeepThinkActive ? c.accent : c.border,
-                                          width: 1,
-                                        ),
-                                      ),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(
-                                            Icons.psychology_alt_outlined,
-                                            size: 14,
-                                            color: isDeepThinkActive ? c.accent : c.inkSecondary,
+                                const SizedBox(width: 4),
+                                Flexible(
+                                  flex: 2,
+                                  child: Tooltip(
+                                    message: isDeepThinkActive ? 'Disable DeepThink' : 'Enable DeepThink',
+                                    child: InkWell(
+                                      onTap: _togglingThink ? null : () => unawaited(_toggleDeepThink()),
+                                      borderRadius: BorderRadius.circular(16),
+                                      child: AnimatedContainer(
+                                        duration: FeatherStyle.animFast,
+                                        curve: FeatherStyle.animCurve,
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                        decoration: BoxDecoration(
+                                          color: isDeepThinkActive ? c.accentSoft : c.surfaceRaised,
+                                          borderRadius: BorderRadius.circular(16),
+                                          border: Border.all(
+                                            color: isDeepThinkActive ? c.accent : c.border,
+                                            width: 1,
                                           ),
-                                          const SizedBox(width: 4),
-                                          Text(
-                                            'DeepThink',
-                                            style: TextStyle(
-                                              fontSize: 12,
-                                              fontWeight: isDeepThinkActive ? FontWeight.w600 : FontWeight.w500,
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              Icons.psychology_alt_outlined,
+                                              size: 14,
                                               color: isDeepThinkActive ? c.accent : c.inkSecondary,
                                             ),
-                                          ),
-                                        ],
+                                            const SizedBox(width: 4),
+                                            Flexible(
+                                              child: Text(
+                                                'DeepThink',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 12,
+                                                  fontWeight: isDeepThinkActive ? FontWeight.w600 : FontWeight.w500,
+                                                  color: isDeepThinkActive ? c.accent : c.inkSecondary,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -853,58 +979,72 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
                           ),
                         ),
                         if (!isEditing) ...[
-                          const SizedBox(width: 4),
-                          IconButton(
-                            onPressed: _picking ? null : _pickImages,
-                            tooltip: 'Attach image',
-                            visualDensity: VisualDensity.compact,
-                            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                            padding: EdgeInsets.zero,
-                            icon: Icon(Icons.image_outlined, size: 20, color: c.inkSecondary),
-                          ),
                           const SizedBox(width: 2),
                           IconButton(
-                            onPressed: _picking ? null : _pickFiles,
+                            onPressed: (_picking || _encoding) ? null : _pickImages,
+                            tooltip: 'Attach image',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                            padding: EdgeInsets.zero,
+                            icon: Icon(Icons.image_outlined, size: 19, color: c.inkSecondary),
+                          ),
+                          IconButton(
+                            onPressed: (_picking || _encoding) ? null : _pickFiles,
                             tooltip: 'Attach file',
                             visualDensity: VisualDensity.compact,
-                            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                             padding: EdgeInsets.zero,
-                            icon: Icon(Icons.attach_file_rounded, size: 20, color: c.inkSecondary),
+                            icon: Icon(Icons.attach_file_rounded, size: 19, color: c.inkSecondary),
                           ),
                         ],
-                        const SizedBox(width: 6),
+                        const SizedBox(width: 4),
                         if (running && !isEditing)
-                          Material(
-                            color: c.ink,
-                            shape: const CircleBorder(),
-                            child: InkWell(
-                              customBorder: const CircleBorder(),
-                              onTap: () => unawaited(ref.read(chatProvider.notifier).cancelTurn()),
-                              child: SizedBox.square(
-                                dimension: 34,
-                                child: Icon(Icons.stop_rounded, size: 18, color: c.bg),
+                          Tooltip(
+                            message: 'Stop generating',
+                            child: Semantics(
+                              button: true,
+                              label: 'Stop generating',
+                              child: Material(
+                                color: c.ink,
+                                shape: const CircleBorder(),
+                                child: InkWell(
+                                  customBorder: const CircleBorder(),
+                                  onTap: () => unawaited(ref.read(chatProvider.notifier).cancelTurn()),
+                                  child: SizedBox.square(
+                                    dimension: 34,
+                                    child: Icon(Icons.stop_rounded, size: 18, color: c.bg),
+                                  ),
+                                ),
                               ),
                             ),
                           )
                         else
-                          Material(
-                            color: canSend ? c.accent : c.surfaceRaised,
-                            shape: const CircleBorder(),
-                            child: InkWell(
-                              customBorder: const CircleBorder(),
-                              onTap: canSend ? _send : null,
-                              child: SizedBox.square(
-                                dimension: 34,
-                                child: (sending || _encoding)
-                                    ? Padding(
-                                        padding: const EdgeInsets.all(9),
-                                        child: CircularProgressIndicator(strokeWidth: 1.8, color: c.inkMuted),
-                                      )
-                                    : Icon(
-                                        isEditing ? Icons.check_rounded : Icons.arrow_upward_rounded,
-                                        size: 19,
-                                        color: canSend ? onPrimary : c.inkMuted,
-                                      ),
+                          Tooltip(
+                            message: isEditing ? 'Save edit' : 'Send message',
+                            child: Semantics(
+                              button: true,
+                              enabled: canSend,
+                              label: isEditing ? 'Save edit' : 'Send message',
+                              child: Material(
+                                color: canSend ? c.accent : c.surfaceRaised,
+                                shape: const CircleBorder(),
+                                child: InkWell(
+                                  customBorder: const CircleBorder(),
+                                  onTap: canSend ? _send : null,
+                                  child: SizedBox.square(
+                                    dimension: 34,
+                                    child: (sending || _encoding)
+                                        ? Padding(
+                                            padding: const EdgeInsets.all(9),
+                                            child: CircularProgressIndicator(strokeWidth: 1.8, color: c.inkMuted),
+                                          )
+                                        : Icon(
+                                            isEditing ? Icons.check_rounded : Icons.arrow_upward_rounded,
+                                            size: 19,
+                                            color: canSend ? onPrimary : c.inkMuted,
+                                          ),
+                                  ),
+                                ),
                               ),
                             ),
                           ),
@@ -914,8 +1054,10 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
                 ],
               ),
             ),
-          ],
-        ),
+              ],
+            ),
+          );
+        },
       ),
     );
   }
@@ -930,7 +1072,7 @@ class _AttachmentChip extends StatelessWidget {
 
   final String label;
   final Widget leading;
-  final VoidCallback onRemove;
+  final VoidCallback? onRemove;
 
   @override
   Widget build(BuildContext context) {
@@ -958,12 +1100,24 @@ class _AttachmentChip extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 4),
-          InkWell(
-            onTap: onRemove,
-            borderRadius: BorderRadius.circular(10),
-            child: Padding(
-              padding: const EdgeInsets.all(2),
-              child: Icon(Icons.close_rounded, size: 14, color: c.inkMuted),
+          Tooltip(
+            message: 'Remove $label',
+            child: Semantics(
+              button: true,
+              enabled: onRemove != null,
+              label: 'Remove $label',
+              child: InkWell(
+                onTap: onRemove,
+                borderRadius: BorderRadius.circular(10),
+                child: Padding(
+                  padding: const EdgeInsets.all(2),
+                  child: Icon(
+                    Icons.close_rounded,
+                    size: 14,
+                    color: onRemove == null ? c.inkMuted.withValues(alpha: 0.45) : c.inkMuted,
+                  ),
+                ),
+              ),
             ),
           ),
         ],

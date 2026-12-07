@@ -90,7 +90,7 @@ class EngineHibernateScheduler {
 
   void onEngineRunningChanged(bool running) {
     if (_disposed) return;
-    if (running && _hibernated && !_stopping && !_waking) {
+    if (running && _hibernated && !_stopping) {
       _setHibernated(false);
     }
     _evaluate();
@@ -112,10 +112,22 @@ class EngineHibernateScheduler {
         _setHibernated(false);
       }
     } on Object {
-      // Keep `_hibernated = true` when wake fails so a subsequent foreground
-      // resume or explicit tap can retry cleanly.
+      // If the engine actually started (e.g. statusStream emitted running while
+      // _doStart() was in flight or raced), clear _hibernated so state never
+      // gets stuck hibernated while running.
+      if (!_disposed && _checkRunning()) {
+        _setHibernated(false);
+      }
     } finally {
       _waking = false;
+      if (!_disposed) {
+        if (_hibernated && _checkRunning() && !_stopping) {
+          _setHibernated(false);
+        }
+        if (!_hibernated) {
+          _evaluate();
+        }
+      }
     }
   }
 

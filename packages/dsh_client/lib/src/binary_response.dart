@@ -21,6 +21,8 @@ import 'dart:typed_data';
 import 'errors.dart';
 import 'json.dart';
 
+final _partNamePattern = RegExp(r'''(?:^|;\s*)name="([^"]*)"''', caseSensitive: false);
+
 /// One `multipart/form-data` body split into its fields (name → bytes).
 Map<String, Uint8List> parseFormData(Uint8List body, String boundary) {
   final delimiter = ascii.encode('--$boundary');
@@ -38,7 +40,7 @@ Map<String, Uint8List> parseFormData(Uint8List body, String boundary) {
     final contentStart = headerEnd + 4;
     final next = _indexOf(body, [13, 10, ...delimiter], contentStart);
     if (next < 0) throw const DshProtocolException('multipart part without an end');
-    final name = RegExp(r'''name="([^"]*)"''', caseSensitive: false).firstMatch(headers)?.group(1);
+    final name = _partNamePattern.firstMatch(headers)?.group(1);
     if (name == null) throw const DshProtocolException('multipart part without a name');
     if (fields.containsKey(name)) throw DshProtocolException('multipart field $name appears twice');
     fields[name] = Uint8List.sublistView(body, contentStart, next);

@@ -1,0 +1,443 @@
+package io.github.mjyoke1111.dsh_feather.runtime
+
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Assume
+import org.junit.Before
+import org.junit.Test
+
+/**
+ * Real JVM <-> JNI <-> C (`libfeather_extract.so`) integration tests.
+ *
+ * On Linux hosts `buildHostNativeExtractor` compiles the native shared library
+ * automatically; when `-Dfeather.requireHostJni=true` is set, missing JNI fails
+ * hard instead of skipping.
+ */
+class NativeExtractorJniTest {
+
+    private lateinit var tempDir: File
+
+    @Before
+    fun setUp() {
+        tempDir = Files.createTempDirectory("feather-jni-test-").toFile()
+    }
+
+    @After
+    fun tearDown() {
+        FeatherRuntimeDownloader.deleteRecursivelySafely(tempDir)
+    }
+
+    private fun requireNativeExtractor() {
+        val required = System.getProperty("feather.requireHostJni")?.equals("true", ignoreCase = true) == true
+        if (required) {
+            assertTrue(
+                "Host JNI libfeather_extract.so is required (-Dfeather.requireHostJni=true) " +
+                    "but failed to load: ${NativeExtractor.loadError}",
+                NativeExtractor.isAvailable,
+            )
+        } else {
+            Assume.assumeTrue(
+                "Host JNI libfeather_extract.so not loaded (${NativeExtractor.loadError}); skipping JNI tests",
+                NativeExtractor.isAvailable,
+            )
+        }
+    }
+
+    @Test
+    fun extractsFullRootfsFeaturesEndToEndAcrossRealJni() {
+        requireNativeExtractor()
+
+        val destDir = File(tempDir, "rootfs").apply { mkdirs() }
+        // Pre-populate a nested 0555 read-only directory tree to verify JNI delete_path_safely() overwrite.
+        val roDir = File(destDir, "ro_dir").apply { mkdirs() }
+        val roSub = File(roDir, "nested").apply { mkdirs() }
+        File(roDir, "top.txt").writeText("old-top")
+        File(roSub, "deep.txt").writeText("old-deep")
+        val roPerms = PosixFilePermissions.fromString("r-xr-xr-x")
+        Files.setPosixFilePermissions(roSub.toPath(), roPerms)
+        Files.setPosixFilePermissions(roDir.toPath(), roPerms)
+
+        // >256 KiB sparse-hole payload (300 KiB with aligned 4 KiB all-zero pages + trailing zero page).
+        val sparseData = ByteArray(300 * 1024)
+        for (i in 0 until 4096) sparseData[i] = ((i * 7 + 3) and 0xFF).toByte()
+        for (i in 12288 until 20000) sparseData[i] = ((i * 13 + 5) and 0xFF).toByte()
+        for (i in 262144 until 270000) sparseData[i] = ((i * 29 + 11) and 0xFF).toByte()
+
+        val tarBytes = buildTar(
+            listOf(
+                TarEntry.dir("etc", mode = 0x1ED),
+                TarEntry.file("etc/hello.txt", "hello-real-jni".toByteArray(), mode = 0x1A4),
+                TarEntry.file("etc/empty.txt", ByteArray(0), mode = 0x1A4),
+                TarEntry.dir("usr", mode = 0x1ED),
+                TarEntry.dir("usr/bin", mode = 0x1ED),
+                TarEntry.symlink("bin", "usr/bin"),
+                TarEntry.file("usr/bin/tool", "#!/bin/sh\necho v1\n".toByteArray(), mode = 0x1ED),
+                // Overwrite via usr-merge symlink `bin/tool` -> must canonicalize into `usr/bin/tool`.
+                TarEntry.file("bin/tool", "#!/bin/sh\necho v2\n".toByteArray(), mode = 0x1ED),
+                // SUID executable mode (04755): exec bits (0755) must survive on all filesystems.
+                TarEntry.file("usr/bin/passwd", "#!/bin/sh\necho pw\n".toByteArray(), mode = 0x9ED),
+                // Hardlink with mode=0 must inherit executable permission from source.
+                TarEntry.hardlink("usr/bin/tool_hl", "usr/bin/tool", mode = 0),
+                TarEntry.file("opt/blob.bin", sparseData, mode = 0x1A4),
+                // Replace pre-existing 0555 read-only directory tree with a regular file.
+                TarEntry.file("ro_dir", "replaced-0555-dir".toByteArray(), mode = 0x1A4),
+            ),
+        )
+        val archive = writeZstFile("full.tar.zst", tarBytes)
+
+        NativeExtractor.extractZstdTar(archiveFile = archive, destDir = destDir, workers = 4)
+
+        assertEquals("hello-real-jni", File(destDir, "etc/hello.txt").readText())
+        assertEquals(0L, File(destDir, "etc/empty.txt").length())
+        assertTrue(Files.isSymbolicLink(File(destDir, "bin").toPath()))
+        assertEquals("usr/bin", Files.readSymbolicLink(File(destDir, "bin").toPath()).toString())
+        assertEquals("#!/bin/sh\necho v2\n", File(destDir, "usr/bin/tool").readText())
+        assertTrue(File(destDir, "usr/bin/tool").canExecute())
+
+        val passwdPerms = Files.getPosixFilePermissions(File(destDir, "usr/bin/passwd").toPath())
+        assertTrue(PosixFilePermission.OWNER_EXECUTE in passwdPerms)
+        assertTrue(PosixFilePermission.GROUP_EXECUTE in passwdPerms)
+        assertTrue(PosixFilePermission.OTHERS_EXECUTE in passwdPerms)
+
+        val toolHl = File(destDir, "usr/bin/tool_hl")
+        assertEquals("#!/bin/sh\necho v2\n", toolHl.readText())
+        assertTrue("Hardlink with mode=0 must inherit executable bit", toolHl.canExecute())
+
+        val extractedBlob = File(destDir, "opt/blob.bin")
+        assertEquals(sparseData.size.toLong(), extractedBlob.length())
+        assertArrayEquals(sparseData, extractedBlob.readBytes())
+
+        assertTrue(Files.isRegularFile(roDir.toPath(), LinkOption.NOFOLLOW_LINKS))
+        assertEquals("replaced-0555-dir", roDir.readText())
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+    }
+
+    @Test
+    fun progressCallbackAdvancesMonotonicallyAcrossRealJni() {
+        requireNativeExtractor()
+
+        val payload = ByteArray(10 * 1024) { ((it * 17 + 5) and 0xFF).toByte() }
+        val entries = (0 until 260).map { idx ->
+            TarEntry.file("pkg_${idx / 50}/file_$idx.dat", payload, mode = 0x1A4)
+        }
+        val archive = writeZstFile("progress.tar.zst", buildTar(entries))
+        val destDir = File(tempDir, "dest-progress")
+        val events = CopyOnWriteArrayList<Triple<Long, Long, Int>>()
+
+        NativeExtractor.extractZstdTar(
+            archiveFile = archive,
+            destDir = destDir,
+            workers = 4,
+            onProgress = { readBytes, totalBytes, entryCount ->
+                events += Triple(readBytes, totalBytes, entryCount)
+            },
+        )
+
+        assertTrue("Expected >= 2 JNI progress callbacks for >2.5 MiB archive, got ${events.size}", events.size >= 2)
+        val expectedTotal = archive.length()
+        for (i in events.indices) {
+            val (read, total, count) = events[i]
+            assertEquals(expectedTotal, total)
+            assertTrue("readBytes must be in 0..total, got $read", read in 0L..expectedTotal)
+            assertTrue("entries must be non-negative, got $count", count >= 0)
+            if (i > 0) {
+                assertTrue("readBytes regressed: ${events[i - 1].first} -> $read", read >= events[i - 1].first)
+                assertTrue("entries regressed: ${events[i - 1].third} -> $count", count >= events[i - 1].third)
+            }
+        }
+        assertTrue("Final reported entries must be > 0", events.last().third > 0)
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+    }
+
+    @Test
+    fun midStreamCancellationThrowsInterruptedIOExceptionAndCleansCallbacks() {
+        requireNativeExtractor()
+
+        val payload = ByteArray(12 * 1024) { (it and 0xFF).toByte() }
+        val entries = (0 until 260).map { idx ->
+            TarEntry.file("batch/item_$idx.bin", payload, mode = 0x1A4)
+        }
+        val archive = writeZstFile("cancel.tar.zst", buildTar(entries))
+
+        // 1. Pre-cancelled before entering JNI.
+        assertThrows(InterruptedIOException::class.java) {
+            NativeExtractor.extractZstdTar(
+                archiveFile = archive,
+                destDir = File(tempDir, "dest-precancel"),
+                isCancelled = { true },
+            )
+        }
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+
+        // 2. Cancelled mid-stream inside real JNI progress callback.
+        val cancelled = AtomicBoolean(false)
+        val progressCalls = AtomicInteger(0)
+        assertThrows(InterruptedIOException::class.java) {
+            NativeExtractor.extractZstdTar(
+                archiveFile = archive,
+                destDir = File(tempDir, "dest-midcancel"),
+                workers = 4,
+                isCancelled = { cancelled.get() },
+                onProgress = { _, _, _ ->
+                    if (progressCalls.incrementAndGet() >= 1) {
+                        cancelled.set(true)
+                    }
+                },
+            )
+        }
+        assertTrue("Expected at least one JNI progress callback before cancel", progressCalls.get() >= 1)
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+    }
+
+    @Test
+    fun exceptionThrownInsideKotlinProgressCallbackPropagatesCleanlyWithoutLeaking() {
+        requireNativeExtractor()
+
+        val payload = ByteArray(10 * 1024) { ((it * 13) and 0xFF).toByte() }
+        val entries = (0 until 200).map { idx ->
+            TarEntry.file("dir/file_$idx.bin", payload, mode = 0x1A4)
+        }
+        val archive = writeZstFile("throw-cb.tar.zst", buildTar(entries))
+
+        val thrown = assertThrows(IllegalStateException::class.java) {
+            NativeExtractor.extractZstdTar(
+                archiveFile = archive,
+                destDir = File(tempDir, "dest-throw"),
+                workers = 4,
+                onProgress = { _, _, _ ->
+                    throw IllegalStateException("boom from kotlin progress")
+                },
+            )
+        }
+        assertEquals("boom from kotlin progress", thrown.message)
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+
+        // Follow-up extraction must succeed cleanly, proving JNI state and callback map are intact.
+        val followUpArchive = writeZstFile(
+            "followup.tar.zst",
+            buildTar(listOf(TarEntry.file("ok.txt", "still-healthy".toByteArray(), mode = 0x1A4))),
+        )
+        val followUpDest = File(tempDir, "dest-followup")
+        NativeExtractor.extractZstdTar(followUpArchive, followUpDest)
+        assertEquals("still-healthy", File(followUpDest, "ok.txt").readText())
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+    }
+
+    @Test
+    fun enforcesSecurityAndPropagatesNativeErrorsWithMessages() {
+        requireNativeExtractor()
+
+        // 1. Tar-Slip, absolute paths, and symlink escapes must be blocked without touching outside files.
+        val outsideDir = File(tempDir, "outside").apply { mkdirs() }
+        val destSec = File(tempDir, "dest-sec").apply { mkdirs() }
+        val secArchive = writeZstFile(
+            "security.tar.zst",
+            buildTar(
+                listOf(
+                    TarEntry.file("../escape.txt", "nope".toByteArray(), mode = 0x1A4),
+                    TarEntry.file("/etc/abs-escape.txt", "nope".toByteArray(), mode = 0x1A4),
+                    TarEntry.symlink("esc", outsideDir.absolutePath),
+                    TarEntry.file("esc/pwned.txt", "escaped".toByteArray(), mode = 0x1A4),
+                    TarEntry.file("safe/ok.txt", "clean".toByteArray(), mode = 0x1A4),
+                ),
+            ),
+        )
+        NativeExtractor.extractZstdTar(secArchive, destSec)
+        assertFalse(File(tempDir, "escape.txt").exists())
+        assertFalse(File(destSec, "etc/abs-escape.txt").exists())
+        assertFalse(File(outsideDir, "pwned.txt").exists())
+        assertEquals("clean", File(destSec, "safe/ok.txt").readText())
+
+        // 2. Corrupt .tar.zst must throw IOException with non-empty C error message.
+        val corruptFile = File(tempDir, "corrupt.tar.zst").apply {
+            writeBytes(byteArrayOf(0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07))
+        }
+        val corruptErr = assertThrows(IOException::class.java) {
+            NativeExtractor.extractZstdTar(corruptFile, File(tempDir, "dest-corrupt"))
+        }
+        assertTrue("Expected non-empty native error message", corruptErr.message.orEmpty().isNotBlank())
+
+        // 3. Malformed and overflowing PAX size= must propagate IOException with non-empty C message.
+        for ((label, badSize) in listOf("malformed" to "notanumber", "overflow" to "99999999999999999999999")) {
+            val badPaxTar = buildTar(
+                listOf(
+                    TarEntry.pax(mapOf("size" to badSize)),
+                    TarEntry.file("a.txt", "data".toByteArray(), mode = 0x1A4),
+                ),
+            )
+            val badPaxArchive = writeZstFile("pax-$label.tar.zst", badPaxTar)
+            val err = assertThrows(IOException::class.java) {
+                NativeExtractor.extractZstdTar(badPaxArchive, File(tempDir, "dest-pax-$label"))
+            }
+            assertTrue("Expected non-empty C error message for $label PAX size", err.message.orEmpty().isNotBlank())
+        }
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+    }
+
+    @Test
+    fun concurrentMultiThreadedExtractionsIsolateCallbackTokens() {
+        requireNativeExtractor()
+
+        val threads = 4
+        val archives = (0 until threads).map { t ->
+            val entries = (0 until 150).map { i ->
+                val body = "thread-$t-file-$i-".repeat(512).toByteArray()
+                TarEntry.file("t$t/f_$i.txt", body, mode = 0x1A4)
+            }
+            writeZstFile("concurrent-$t.tar.zst", buildTar(entries))
+        }
+
+        val barrier = CyclicBarrier(threads)
+        val pool = Executors.newFixedThreadPool(threads)
+        try {
+            val futures = (0 until threads).map { t ->
+                pool.submit {
+                    val dest = File(tempDir, "concurrent-dest-$t")
+                    val seenProgress = AtomicInteger(0)
+                    var lastRead = -1L
+                    barrier.await(10, TimeUnit.SECONDS)
+                    NativeExtractor.extractZstdTar(
+                        archiveFile = archives[t],
+                        destDir = dest,
+                        workers = 2,
+                        onProgress = { readBytes, totalBytes, _ ->
+                            assertEquals(archives[t].length(), totalBytes)
+                            assertTrue(readBytes >= lastRead)
+                            lastRead = readBytes
+                            seenProgress.incrementAndGet()
+                        },
+                    )
+                    assertTrue("Thread $t expected progress callbacks", seenProgress.get() >= 1)
+                    assertEquals(
+                        "thread-$t-file-149-".repeat(512),
+                        File(dest, "t$t/f_149.txt").readText(),
+                    )
+                }
+            }
+            for (f in futures) {
+                f.get(30, TimeUnit.SECONDS)
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+        assertEquals(0, NativeExtractor.activeCallbackCount())
+    }
+
+    private fun writeZstFile(name: String, tarBytes: ByteArray): File =
+        File(tempDir, name).apply { writeBytes(encodeZstdRawFrame(tarBytes)) }
+
+    /** Encodes [src] as a valid RFC 8878 Zstandard frame using 128 KiB RAW blocks. */
+    private fun encodeZstdRawFrame(src: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(src.size + 64)
+        out.write(byteArrayOf(0x28, 0xB5.toByte(), 0x2F, 0xFD.toByte(), 0x00, 0x38))
+        if (src.isEmpty()) {
+            out.write(byteArrayOf(0x01, 0x00, 0x00))
+            return out.toByteArray()
+        }
+        var off = 0
+        while (off < src.size) {
+            val chunk = minOf(131_072, src.size - off)
+            val last = if (off + chunk == src.size) 1 else 0
+            val bh = (chunk shl 3) or last
+            out.write(bh and 0xFF)
+            out.write((bh ushr 8) and 0xFF)
+            out.write((bh ushr 16) and 0xFF)
+            out.write(src, off, chunk)
+            off += chunk
+        }
+        return out.toByteArray()
+    }
+
+    private data class TarEntry(
+        val name: String,
+        val type: Char,
+        val data: ByteArray = ByteArray(0),
+        val linkTarget: String = "",
+        val mode: Int = 0x1A4,
+    ) {
+        companion object {
+            fun file(name: String, data: ByteArray, mode: Int = 0x1A4) =
+                TarEntry(name = name, type = '0', data = data, mode = mode)
+
+            fun dir(name: String, mode: Int = 0x1ED) =
+                TarEntry(name = name, type = '5', mode = mode)
+
+            fun symlink(name: String, target: String) =
+                TarEntry(name = name, type = '2', linkTarget = target, mode = 0x1FF)
+
+            fun hardlink(name: String, target: String, mode: Int = 0) =
+                TarEntry(name = name, type = '1', linkTarget = target, mode = mode)
+
+            fun pax(records: Map<String, String>) =
+                TarEntry(name = "PaxHeader", type = 'x', data = encodePax(records), mode = 0x1A4)
+
+            private fun encodePax(records: Map<String, String>): ByteArray {
+                val out = ByteArrayOutputStream()
+                for ((k, v) in records) {
+                    val body = " $k=$v\n".toByteArray(Charsets.UTF_8)
+                    var len = body.size + 1
+                    while (len.toString().length + body.size != len) {
+                        len = len.toString().length + body.size
+                    }
+                    out.write(len.toString().toByteArray(Charsets.US_ASCII))
+                    out.write(body)
+                }
+                return out.toByteArray()
+            }
+        }
+    }
+
+    private fun buildTar(entries: List<TarEntry>): ByteArray {
+        val out = ByteArrayOutputStream()
+        for (entry in entries) {
+            val header = ByteArray(512)
+            writeAscii(header, 0, 100, entry.name)
+            writeAscii(header, 100, 8, "%07o\u0000".format(entry.mode))
+            writeAscii(header, 108, 8, "0000000\u0000")
+            writeAscii(header, 116, 8, "0000000\u0000")
+            writeAscii(header, 124, 12, "%011o\u0000".format(entry.data.size))
+            writeAscii(header, 136, 12, "00000000000\u0000")
+            for (i in 148 until 156) header[i] = ' '.code.toByte()
+            header[156] = entry.type.code.toByte()
+            if (entry.linkTarget.isNotEmpty()) {
+                writeAscii(header, 157, 100, entry.linkTarget)
+            }
+            writeAscii(header, 257, 6, "ustar\u0000")
+            writeAscii(header, 263, 2, "00")
+            var sum = 0
+            for (b in header) sum += b.toInt() and 0xFF
+            writeAscii(header, 148, 8, "%06o\u0000 ".format(sum))
+            out.write(header)
+            if (entry.data.isNotEmpty()) {
+                out.write(entry.data)
+                val rem = entry.data.size % 512
+                if (rem != 0) out.write(ByteArray(512 - rem))
+            }
+        }
+        out.write(ByteArray(1024))
+        return out.toByteArray()
+    }
+
+    private fun writeAscii(dest: ByteArray, off: Int, maxLen: Int, text: String) {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        System.arraycopy(bytes, 0, dest, off, minOf(bytes.size, maxLen))
+    }
+}

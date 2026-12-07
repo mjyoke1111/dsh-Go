@@ -47,24 +47,32 @@ class DraftsController extends Notifier<Map<String, String>> {
     return Map<String, String>.unmodifiable(_ordered);
   }
 
-  /// Returns the saved draft for [sessionId] (or [kNewSessionDraftKey] when null/empty).
-  String draftFor(String? sessionId) => state[_normalizeKey(sessionId)] ?? '';
+  /// Returns the saved draft for [sessionId] (or [kNewSessionDraftKey] when null/empty),
+  /// optionally scoped to [hostId].
+  String draftFor(String? sessionId, {String? hostId}) =>
+      state[_storageKey(sessionId, hostId: hostId)] ?? '';
 
-  /// Returns `true` when [sessionId] has a non-whitespace draft saved.
-  bool hasDraft(String? sessionId) {
-    final value = state[_normalizeKey(sessionId)];
+  /// Returns `true` when [sessionId] has a non-whitespace draft saved,
+  /// optionally scoped to [hostId].
+  bool hasDraft(String? sessionId, {String? hostId}) {
+    final value = state[_storageKey(sessionId, hostId: hostId)];
     return value != null && value.trim().isNotEmpty;
   }
 
-  /// Updates the draft for [sessionId] and schedules a debounced persistence write.
-  void setDraft(String? sessionId, String text) {
-    final key = _normalizeKey(sessionId);
+  /// Updates the draft for [sessionId] (optionally scoped to [hostId]) and
+  /// schedules a debounced persistence write.
+  void setDraft(String? sessionId, String text, {String? hostId}) {
+    final key = _storageKey(sessionId, hostId: hostId);
     if (text.isEmpty) {
-      clearDraft(key);
+      clearDraft(sessionId, hostId: hostId);
       return;
     }
 
-    final bounded = _truncateUtf8(text, maxTotalBytes - 128);
+    final bounded = _boundDraftValue(key, text);
+    if (bounded.isEmpty) {
+      clearDraft(sessionId, hostId: hostId);
+      return;
+    }
     if (_ordered[key] == bounded) return;
 
     // Move updated key to the MRU tail so LRU eviction keeps recent drafts.
@@ -76,9 +84,9 @@ class DraftsController extends Notifier<Map<String, String>> {
     _scheduleSave();
   }
 
-  /// Removes any saved draft for [sessionId].
-  void clearDraft(String? sessionId) {
-    final key = _normalizeKey(sessionId);
+  /// Removes any saved draft for [sessionId] (optionally scoped to [hostId]).
+  void clearDraft(String? sessionId, {String? hostId}) {
+    final key = _storageKey(sessionId, hostId: hostId);
     if (!_ordered.containsKey(key)) return;
     _ordered.remove(key);
     state = Map<String, String>.unmodifiable(_ordered);
@@ -111,7 +119,10 @@ class DraftsController extends Notifier<Map<String, String>> {
         if (key is! String || key.isEmpty || value is! String || value.isEmpty) {
           continue;
         }
-        _ordered[key] = _truncateUtf8(value, maxTotalBytes - 128);
+        final bounded = _boundDraftValue(key, value);
+        if (bounded.isNotEmpty) {
+          _ordered[key] = bounded;
+        }
       }
       _enforceBounds();
     } on Object {
@@ -154,6 +165,15 @@ class DraftsController extends Notifier<Map<String, String>> {
       if (evictKey == null) break;
       _ordered.remove(evictKey);
     }
+    if (_ordered.length == 1 && _encodedUtf8Length(_ordered) > maxTotalBytes) {
+      final soleKey = _ordered.keys.first;
+      final trimmed = _truncateForJsonLimit(soleKey, _ordered[soleKey]!, maxTotalBytes);
+      if (trimmed.isEmpty) {
+        _ordered.remove(soleKey);
+      } else {
+        _ordered[soleKey] = trimmed;
+      }
+    }
   }
 
   String? _oldestEvictableKey(String? protectedKey) {
@@ -168,7 +188,55 @@ class DraftsController extends Notifier<Map<String, String>> {
     return utf8.encode(jsonEncode(map)).length;
   }
 
+  static String _boundDraftValue(String key, String text) {
+    final rawBounded = _truncateUtf8(text, maxTotalBytes - 128);
+    return _truncateForJsonLimit(key, rawBounded, maxTotalBytes);
+  }
+
+  static String _truncateForJsonLimit(String key, String value, int maxJsonBytes) {
+    if (_encodedUtf8Length(<String, String>{key: value}) <= maxJsonBytes) {
+      return value;
+    }
+    var lo = 0;
+    var hi = value.length;
+    while (lo < hi) {
+      final mid = (lo + hi + 1) >> 1;
+      var safeMid = mid;
+      if (safeMid > 0 &&
+          safeMid < value.length &&
+          value.codeUnitAt(safeMid - 1) >= 0xD800 &&
+          value.codeUnitAt(safeMid - 1) <= 0xDBFF) {
+        safeMid--;
+      }
+      if (safeMid <= lo) {
+        // Advance past a surrogate pair only if both units fit.
+        if (mid < value.length &&
+            _encodedUtf8Length(<String, String>{key: value.substring(0, mid + 1)}) <= maxJsonBytes) {
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+        continue;
+      }
+      final candidate = value.substring(0, safeMid);
+      if (_encodedUtf8Length(<String, String>{key: candidate}) <= maxJsonBytes) {
+        lo = safeMid;
+      } else {
+        hi = safeMid - 1;
+      }
+    }
+    if (lo <= 0) return '';
+    var finalEnd = lo;
+    if (finalEnd < value.length &&
+        value.codeUnitAt(finalEnd - 1) >= 0xD800 &&
+        value.codeUnitAt(finalEnd - 1) <= 0xDBFF) {
+      finalEnd--;
+    }
+    return value.substring(0, finalEnd);
+  }
+
   static String _truncateUtf8(String value, int maxBytes) {
+    if (maxBytes <= 0) return '';
     final encoded = utf8.encode(value);
     if (encoded.length <= maxBytes) return value;
     // Slice conservatively on UTF-8 bytes and decode with malformed replacement stripped.
@@ -181,6 +249,13 @@ class DraftsController extends Notifier<Map<String, String>> {
 
   static String _normalizeKey(String? sessionId) =>
       (sessionId == null || sessionId.isEmpty) ? kNewSessionDraftKey : sessionId;
+
+  static String _storageKey(String? sessionId, {String? hostId}) {
+    final base = _normalizeKey(sessionId);
+    final trimmedHost = hostId?.trim();
+    if (trimmedHost == null || trimmedHost.isEmpty) return base;
+    return '$trimmedHost::$base';
+  }
 }
 
 final draftsProvider = NotifierProvider<DraftsController, Map<String, String>>(

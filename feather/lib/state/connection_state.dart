@@ -55,8 +55,10 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
 
   int _generation = 0;
   int _tunnelReconnectAttempt = 0;
+  bool _manuallyDisconnected = false;
   DshClient? _client;
   FeatherSshTunnel? _tunnel;
+  void Function()? _cancelPendingTunnelOpen;
   StreamSubscription<DshConnectionState>? _muxStateSub;
   StreamSubscription<bool>? _networkSub;
   Timer? _reconnectTimer;
@@ -90,6 +92,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
         return;
       }
 
+      _manuallyDisconnected = false;
       _tunnelReconnectAttempt = 0;
       unawaited(_connectForHost(nextHost));
     });
@@ -106,10 +109,11 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
       if (!runtimeChanged) return;
 
       if (next.isRunning) {
+        _manuallyDisconnected = false;
         _tunnelReconnectAttempt = 0;
         unawaited(_connectForHost(activeHost));
       } else if (previous?.isRunning ?? false) {
-        unawaited(disconnect());
+        unawaited(_disconnectInternal(manual: false));
       }
     });
 
@@ -147,12 +151,16 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
   }
 
   Future<void> reconnect() {
+    _manuallyDisconnected = false;
     _tunnelReconnectAttempt = 0;
     final host = ref.read(hostsProvider).activeHost;
     return _connectForHost(host);
   }
 
-  Future<void> disconnect() async {
+  Future<void> disconnect() => _disconnectInternal(manual: true);
+
+  Future<void> _disconnectInternal({required bool manual}) async {
+    _manuallyDisconnected = manual;
     _generation++;
     _tunnelReconnectAttempt = 0;
     _detachAndCloseActiveResources();
@@ -174,21 +182,25 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
   /// Probes active tunnel/mux health when returning to foreground and
   /// immediately reconnects if the transport died while backgrounded.
   Future<void> onAppResumed() async {
-    if (!ref.mounted) return;
-    _tunnelReconnectAttempt = 0;
+    if (!ref.mounted || _manuallyDisconnected) return;
+    if (state.phase != ConnectionPhase.connecting) {
+      _tunnelReconnectAttempt = 0;
+    }
     await _recoverConnectionIfNeeded(forceProbe: true);
   }
 
   void _onNetworkChanged(bool available) {
-    if (!ref.mounted || !available) return;
+    if (!ref.mounted || !available || _manuallyDisconnected) return;
     final activeHost = ref.read(hostsProvider).activeHost;
     if (activeHost.isLocal) return;
-    _tunnelReconnectAttempt = 0;
+    if (state.phase != ConnectionPhase.connecting) {
+      _tunnelReconnectAttempt = 0;
+    }
     unawaited(_recoverConnectionIfNeeded(forceProbe: true));
   }
 
   Future<void> _recoverConnectionIfNeeded({required bool forceProbe}) async {
-    if (!ref.mounted) return;
+    if (!ref.mounted || _manuallyDisconnected) return;
     final hostsState = ref.read(hostsProvider);
     final host = hostsState.activeHost;
     if (!hostsState.secretsHydrated && host.hasEncryptedSecrets) return;
@@ -197,10 +209,11 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
       return;
     }
 
-    // If waiting in exponential backoff, reconnect right now instead of waiting.
+    // If waiting in exponential backoff, reconnect right now instead of waiting,
+    // without resetting backoff attempts while connecting.
     if (_reconnectTimer != null) {
       _cancelReconnectTimer();
-      await _connectForHost(host);
+      await _connectForHost(host, preserveBackoff: true);
       return;
     }
 
@@ -348,7 +361,17 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
             privateKeyPem: host.sshPrivateKey,
             remotePort: host.remotePort,
             prefs: _readSharedPrefsOrNull(),
+            onCancelHook: (cancel) {
+              if (!ref.mounted || gen != _generation) {
+                cancel();
+                return;
+              }
+              _cancelPendingTunnelOpen = cancel;
+            },
           );
+          if (gen == _generation) {
+            _cancelPendingTunnelOpen = null;
+          }
           if (!ref.mounted || gen != _generation) {
             unawaited(_safeCloseTunnel(newTunnel));
             return;
@@ -448,6 +471,9 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
         }
       });
     } on Object catch (error) {
+      if (gen == _generation) {
+        _cancelPendingTunnelOpen = null;
+      }
       unawaited(_safeCloseClient(newClient));
       unawaited(_safeCloseTunnel(newTunnel));
       if (!ref.mounted || gen != _generation) return;
@@ -521,13 +547,22 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
 
   void _detachAndCloseActiveResources() {
     _cancelReconnectTimer();
+    final cancelOpen = _cancelPendingTunnelOpen;
     final sub = _muxStateSub;
     final client = _client;
     final tunnel = _tunnel;
+    _cancelPendingTunnelOpen = null;
     _muxStateSub = null;
     _client = null;
     _tunnel = null;
 
+    if (cancelOpen != null) {
+      try {
+        cancelOpen();
+      } on Object {
+        // Ignore cancel hook errors during teardown.
+      }
+    }
     if (sub != null) {
       unawaited(sub.cancel().catchError((Object _) {}));
     }

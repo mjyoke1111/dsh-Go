@@ -1,6 +1,7 @@
 package io.github.mjyoke1111.dsh_feather.runtime
 
 import java.io.DataInputStream
+import java.io.EOFException
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -12,6 +13,7 @@ import java.nio.file.DirectoryIteratorException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.NotLinkException
@@ -240,7 +242,7 @@ object FeatherLaunch {
 
         if (preferred == LaunchMethod.DIRECT) {
             if (tawcrootLinksPending(canonicalRoot)) {
-                untangleTawcrootLinks(canonicalRoot)
+                untangleTawcrootLinks(canonicalRoot, onLog)
             }
             val (directProotArgv, directHostEnv) = buildArgvAndHostEnv(forDirect = true)
             try {
@@ -256,7 +258,7 @@ object FeatherLaunch {
                 )
             } catch (e: Exception) {
                 cachedDirect = null
-                onLog("[feather] direct launch preparation failed (${e.message}); falling back")
+                onLog("[feather] direct launch preparation failed (${e.message ?: e.javaClass.simpleName}); falling back")
             }
         }
 
@@ -268,13 +270,13 @@ object FeatherLaunch {
                 val tawcPlan = prepareTawcroot(rootPath, nativeLibraryDir, prootArgv, prootHostEnv, port)
                 tawcPlan.devView?.let { writeDevView(it) }
                 return tawcPlan
-            } catch (e: TawcrootUnsupported) {
-                onLog("[feather] tawcroot fallback: ${e.message}; using proot")
+            } catch (e: Exception) {
+                onLog("[feather] tawcroot fallback: ${e.message ?: e.javaClass.simpleName}; using proot")
             }
         }
 
         if (tawcrootLinksPending(canonicalRoot)) {
-            untangleTawcrootLinks(canonicalRoot)
+            untangleTawcrootLinks(canonicalRoot, onLog)
         }
         return LaunchPlan(
             method = LaunchMethod.PROOT,
@@ -762,14 +764,14 @@ object FeatherLaunch {
     }
 
     /** Converts tawcroot emulated hard links back to real files before PRoot/Direct starts. */
-    fun untangleTawcrootLinks(rootfs: File) {
+    fun untangleTawcrootLinks(rootfs: File, onLog: (String) -> Unit = {}) {
         if (!tawcrootLinksPending(rootfs)) return
         val root = rootfs.canonicalFile.toPath()
         val store = tawcrootStoreOf(rootfs).toPath()
         val objects = store.resolve("link")
         val random = SecureRandom()
 
-        recoverTawcrootNewNames(root, store, objects)
+        recoverTawcrootNewNames(root, store, objects, onLog)
 
         val names = ArrayList<Pair<Path, Path>>()
         var incomplete = false
@@ -816,7 +818,7 @@ object FeatherLaunch {
                     copies += temp to name
                 }
                 for ((temp, name) in copies) {
-                    Files.move(temp, name, StandardCopyOption.ATOMIC_MOVE)
+                    Files.move(temp, name, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
                 }
             } finally {
                 for ((temp, _) in copies) runCatching { Files.deleteIfExists(temp) }
@@ -827,26 +829,61 @@ object FeatherLaunch {
         }
     }
 
-    private fun recoverTawcrootNewNames(root: Path, store: Path, objects: Path) {
+    private fun recoverTawcrootNewNames(
+        root: Path,
+        store: Path,
+        objects: Path,
+        onLog: (String) -> Unit,
+    ) {
+        val intentPath = store.resolve("intent")
+        if (Files.isSymbolicLink(intentPath)) {
+            onLog("[feather] warning: removing symlinked tawcroot intent file")
+            runCatching { Files.deleteIfExists(intentPath) }
+            return
+        }
         val input = try {
-            Files.newInputStream(store.resolve("intent"))
+            Files.newInputStream(intentPath)
         } catch (_: NoSuchFileException) {
             return
         }
-        val (token, source, destination) = DataInputStream(input).use { stream ->
-            val header = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
-            stream.readFully(header.array())
-            if (header.getInt(0) != 0x494c5754) return
-            if (header.getInt(4) != 3) return
-            val tokenSize = header.getInt(16)
-            val sourceSize = header.getInt(20)
-            val destSize = header.getInt(24)
-            if (tokenSize !in 1..31 || sourceSize !in 0..4095 || destSize !in 0..4095) return
-            fun text(size: Int) = ByteArray(size).also { stream.readFully(it) }.toString(Charsets.UTF_8)
-            val tok = text(tokenSize)
-            if (!TAWC_TOKEN.matches(tok)) return
-            Triple(tok, text(sourceSize), text(destSize))
+        val parsed = try {
+            DataInputStream(input).use { stream ->
+                val header = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+                stream.readFully(header.array())
+                if (header.getInt(0) != 0x494c5754 || header.getInt(4) != 3) {
+                    onLog("[feather] warning: ignoring corrupt tawcroot intent header; cleaning up")
+                    null
+                } else {
+                    val tokenSize = header.getInt(16)
+                    val sourceSize = header.getInt(20)
+                    val destSize = header.getInt(24)
+                    if (tokenSize !in 1..31 || sourceSize !in 0..4095 || destSize !in 0..4095) {
+                        onLog("[feather] warning: ignoring invalid tawcroot intent sizes; cleaning up")
+                        null
+                    } else {
+                        fun text(size: Int) = ByteArray(size).also { stream.readFully(it) }.toString(Charsets.UTF_8)
+                        val tok = text(tokenSize)
+                        if (!TAWC_TOKEN.matches(tok)) {
+                            onLog("[feather] warning: ignoring invalid tawcroot intent token; cleaning up")
+                            null
+                        } else {
+                            Triple(tok, text(sourceSize), text(destSize))
+                        }
+                    }
+                }
+            }
+        } catch (e: EOFException) {
+            onLog("[feather] warning: ignoring truncated tawcroot intent file (${e.message ?: "EOF"}); cleaning up")
+            null
+        } catch (e: IOException) {
+            onLog("[feather] warning: ignoring unreadable tawcroot intent file (${e.message ?: e.javaClass.simpleName}); cleaning up")
+            null
         }
+        if (parsed == null) {
+            runCatching { Files.deleteIfExists(intentPath) }
+            return
+        }
+        val (token, source, destination) = parsed
         val objectPresent = Files.exists(objects.resolve(token), LinkOption.NOFOLLOW_LINKS)
         val work = store.resolve("work")
         val staged = listOf(work.resolve("$token.dst") to destination, work.resolve("$token.src") to source)
@@ -861,7 +898,11 @@ object FeatherLaunch {
 
         fun recoveryPath(recorded: String): Path? {
             if (recorded.isEmpty()) return null
-            val path = root.fileSystem.getPath(recorded)
+            val path = try {
+                root.fileSystem.getPath(recorded)
+            } catch (_: InvalidPathException) {
+                return null
+            }
             if (!path.isAbsolute || !path.normalize().startsWith(root) || path == root) return null
             val parent = try {
                 path.parent.toRealPath()

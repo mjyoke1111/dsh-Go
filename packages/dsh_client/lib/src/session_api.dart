@@ -1049,12 +1049,12 @@ class _SessionWatch {
       }
       _hostSub = client.mux.hostEvents.listen(_forwardHost);
     }
-    if (options.includeConnectionEvents) {
-      _stateSub = client.mux.states.listen((state) {
-        if (state != DshConnectionState.connected) _epoch?.retire();
+    _stateSub = client.mux.states.listen((state) {
+      if (state != DshConnectionState.connected) _epoch?.retire();
+      if (options.includeConnectionEvents) {
         _emit(ConnectionStateEvent(state, error: client.mux.lastError));
-      });
-    }
+      }
+    });
     unawaited(_loop());
   }
 

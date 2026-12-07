@@ -817,6 +817,8 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Clear All'));
       await tester.pumpAndSettle();
+      await tester.tap(find.text('Clear All').last);
+      await tester.pumpAndSettle();
       expect(find.text('gpu.internal:2222'), findsNothing);
       expect(find.textContaining('No pinned SSH host fingerprints yet'), findsOneWidget);
     });

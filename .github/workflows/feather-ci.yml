@@ -169,8 +169,17 @@ jobs:
             test/watch_window_test.dart
             test/websocket_ownership_test.dart
             test/feather_perf_and_resume_test.dart
+            test/v25_protocol_hardening_test.dart
           )
           dart test --reporter expanded "${core_tests[@]}"
+
+      - name: Dart pub get, analyze & tests (packages/dartssh2)
+        working-directory: packages/dartssh2
+        run: |
+          set -euo pipefail
+          dart pub get
+          dart analyze lib/src/ssh_keepalive.dart lib/src/ssh_client.dart lib/src/ssh_transport.dart test/src/ssh_keepalive_test.dart
+          dart test --reporter compact
 
   kotlin-verify:
     if: github.repository != 'ccch1mneyyy/dsh-Go'
@@ -257,9 +266,9 @@ jobs:
           "$RUNNER_TEMP/feather_extract_test"
           rm -f "$RUNNER_TEMP/zstddeclib.o" "$RUNNER_TEMP/feather_extract_test"
 
-      - name: Run Kotlin JUnit 4 tests (skip Dart compile)
+      - name: Run Kotlin JUnit 4 + real host-Linux JNI tests (skip Dart compile)
         working-directory: feather/android
-        run: gradle --stacktrace --no-daemon :app:testDebugUnitTest -x :app:compileFlutterBuildDebug
+        run: gradle --stacktrace --no-daemon :app:testDebugUnitTest -x :app:compileFlutterBuildDebug -Dfeather.requireHostJni=true
 
   build-apk:
     if: github.repository != 'ccch1mneyyy/dsh-Go'

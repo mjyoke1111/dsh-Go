@@ -107,7 +107,7 @@ extension SessionActivationApi on DshClient {
       }
       return identical(mux.generation, generation) &&
           mux.state == DshConnectionState.connected &&
-          (version == '0.2.2-alpha.2' || version == '0.2.2-rc.1');
+          supportsSessionActivationRelease(version);
     } on Object {
       // Negative and unknown results are cached only for this generation.
       return false;
@@ -134,5 +134,68 @@ extension SessionActivationApi on DshClient {
         // A carrier closing concurrently must not leak a cleanup error.
       }
     }
+  }
+}
+
+final _semVerPattern = RegExp(
+  r'^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)'
+  r'(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)'
+  r'(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?'
+  r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$',
+);
+final _digitsOnly = RegExp(r'^\d+$');
+
+const _minActivationRelease = _SemVer(0, 2, 2, ['alpha', '2']);
+
+/// Returns true when [version] is a valid SemVer release `>= 0.2.2-alpha.2`.
+bool supportsSessionActivationRelease(String? version) {
+  final parsed = _SemVer.tryParse(version);
+  return parsed != null && parsed.compareTo(_minActivationRelease) >= 0;
+}
+
+final class _SemVer implements Comparable<_SemVer> {
+  const _SemVer(this.major, this.minor, this.patch, this.prerelease);
+
+  final int major;
+  final int minor;
+  final int patch;
+  final List<String> prerelease;
+
+  static _SemVer? tryParse(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    final match = _semVerPattern.firstMatch(raw);
+    if (match == null) return null;
+    final major = int.tryParse(match.group(1)!);
+    final minor = int.tryParse(match.group(2)!);
+    final patch = int.tryParse(match.group(3)!);
+    if (major == null || minor == null || patch == null) return null;
+    final pre = match.group(4);
+    return _SemVer(major, minor, patch, pre == null ? const [] : pre.split('.'));
+  }
+
+  @override
+  int compareTo(_SemVer other) {
+    final byMajor = major.compareTo(other.major);
+    if (byMajor != 0) return byMajor;
+    final byMinor = minor.compareTo(other.minor);
+    if (byMinor != 0) return byMinor;
+    final byPatch = patch.compareTo(other.patch);
+    if (byPatch != 0) return byPatch;
+    if (prerelease.isEmpty && other.prerelease.isEmpty) return 0;
+    if (prerelease.isEmpty) return 1;
+    if (other.prerelease.isEmpty) return -1;
+    final shared = prerelease.length < other.prerelease.length ? prerelease.length : other.prerelease.length;
+    for (var i = 0; i < shared; i++) {
+      final a = prerelease[i];
+      final b = other.prerelease[i];
+      if (a == b) continue;
+      final aNum = _digitsOnly.hasMatch(a) ? BigInt.tryParse(a) : null;
+      final bNum = _digitsOnly.hasMatch(b) ? BigInt.tryParse(b) : null;
+      if (aNum != null && bNum != null) return aNum.compareTo(bNum);
+      if (aNum != null) return -1;
+      if (bNum != null) return 1;
+      return a.compareTo(b);
+    }
+    return prerelease.length.compareTo(other.prerelease.length);
   }
 }

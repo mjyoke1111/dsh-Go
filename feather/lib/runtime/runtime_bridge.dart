@@ -243,8 +243,6 @@ class MethodChannelRuntimeBridge implements FeatherRuntimeBridge {
       ];
     } on MissingPluginException {
       return const [];
-    } on PlatformException {
-      return const [];
     }
   }
 
@@ -290,10 +288,13 @@ class FeatherSecureStorage {
 
   static bool isEncrypted(String? value) => value != null && value.startsWith(encryptedPrefix);
 
-  /// Encrypts [plaintext] using the native Keystore channel, returning
-  /// [plaintext] unchanged when unavailable or already encrypted.
+  /// Encrypts [plaintext] using the native Keystore channel.
+  ///
+  /// Falls back to [plaintext] ONLY when the native plugin is unavailable
+  /// ([MissingPluginException], e.g. non-Android hosts or unit tests). Fails
+  /// closed by propagating [PlatformException] if Android Keystore fails.
   Future<String> encryptSecret(String plaintext) async {
-    if (plaintext.isEmpty || isEncrypted(plaintext)) return plaintext;
+    if (plaintext.isEmpty) return plaintext;
     try {
       final encrypted = await _methodChannel.invokeMethod<String>(
         kFeatherMethodEncryptSecret,
@@ -304,22 +305,23 @@ class FeatherSecureStorage {
         },
       );
       if (encrypted == null || encrypted.isEmpty || encrypted == plaintext) {
-        return plaintext;
+        throw PlatformException(
+          code: 'keystore_encrypt_failed',
+          message: 'Native Keystore returned an empty or unencrypted value.',
+        );
       }
       return isEncrypted(encrypted) ? encrypted : '$encryptedPrefix$encrypted';
     } on MissingPluginException {
-      return plaintext;
-    } on PlatformException {
       return plaintext;
     }
   }
 
   /// Decrypts [stored] if it carries [encryptedPrefix].
   ///
-  /// Returns [stored] unchanged for unencrypted entries or when the native
-  /// plugin is unavailable ([MissingPluginException]). Returns `null` when
-  /// native decryption fails or throws [PlatformException] so callers never
-  /// mistake ciphertext for plaintext.
+  /// Returns [stored] unchanged for legacy unencrypted entries. Returns `null`
+  /// when native decryption fails, throws [PlatformException], or the native
+  /// Keystore plugin is unavailable ([MissingPluginException]) for an
+  /// `enc:v1:...` blob so callers never mistake ciphertext for plaintext.
   Future<String?> decryptSecret(String stored) async {
     if (stored.isEmpty || !isEncrypted(stored)) return stored;
     try {
@@ -332,7 +334,7 @@ class FeatherSecureStorage {
         },
       );
     } on MissingPluginException {
-      return stored;
+      return null;
     } on PlatformException {
       return null;
     }

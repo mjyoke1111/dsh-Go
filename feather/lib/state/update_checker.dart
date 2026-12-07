@@ -7,9 +7,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'shared_prefs_provider.dart';
 
-const String kFeatherAppVersion = '2.4.0';
+const String kFeatherAppVersion = '2.5.0';
 const String kFeatherReleasesApiUrl =
-    'https://api.github.com/repos/mjyoke1111/dsh-Go/releases?per_page=10';
+    'https://api.github.com/repos/mjyoke1111/dsh-Go/releases?per_page=30';
 const String kFeatherReleasesWebUrl =
     'https://github.com/mjyoke1111/dsh-Go/releases';
 
@@ -229,12 +229,31 @@ class UpdateCheckerController extends Notifier<UpdateCheckerState> {
           .timeout(remaining());
       if (!ref.mounted) return;
 
-      if (response.statusCode == HttpStatus.forbidden || response.statusCode == HttpStatus.tooManyRequests) {
+      final remainingHeader = response.headers.value('x-ratelimit-remaining')?.trim();
+      final isRateLimited =
+          response.statusCode == HttpStatus.tooManyRequests ||
+          (response.statusCode == HttpStatus.forbidden && remainingHeader == '0');
+      if (isRateLimited) {
         final resetHeader = response.headers.value('x-ratelimit-reset')?.trim();
         final resetEpochSec = resetHeader != null ? int.tryParse(resetHeader) : null;
-        final resetAt = resetEpochSec != null && resetEpochSec > 0
-            ? DateTime.fromMillisecondsSinceEpoch(resetEpochSec * 1000, isUtc: true).toLocal()
-            : checkedNow.add(const Duration(minutes: 15));
+        final minReset = checkedNow.add(const Duration(minutes: 1));
+        final maxReset = checkedNow.add(const Duration(hours: 2));
+        final DateTime resetAt;
+        if (resetEpochSec != null && resetEpochSec > 0) {
+          final parsedReset = DateTime.fromMillisecondsSinceEpoch(
+            resetEpochSec * 1000,
+            isUtc: true,
+          ).toLocal();
+          if (!parsedReset.isAfter(checkedNow)) {
+            resetAt = minReset;
+          } else if (parsedReset.isAfter(maxReset)) {
+            resetAt = maxReset;
+          } else {
+            resetAt = parsedReset;
+          }
+        } else {
+          resetAt = checkedNow.add(const Duration(minutes: 15));
+        }
         await _writeRateLimitReset(cached, resetAt);
         if (!ref.mounted) return;
         final waitMins = resetAt.difference(checkedNow).inMinutes.clamp(1, 120);
@@ -520,8 +539,15 @@ Future<FeatherUpdateInfo> checkForFeatherUpdates({
         .timeout(remaining());
 
     if (response.statusCode != HttpStatus.ok) {
-      if (response.statusCode == HttpStatus.forbidden) {
-        throw HttpException('GitHub API rate limit exceeded (HTTP 403)', uri: uri);
+      final remainingHeader = response.headers.value('x-ratelimit-remaining')?.trim();
+      final isRateLimited =
+          response.statusCode == HttpStatus.tooManyRequests ||
+          (response.statusCode == HttpStatus.forbidden && remainingHeader == '0');
+      if (isRateLimited) {
+        throw HttpException(
+          'GitHub API rate limit exceeded (HTTP ${response.statusCode})',
+          uri: uri,
+        );
       }
       throw HttpException(
         'GitHub releases check failed (HTTP ${response.statusCode})',

@@ -45,18 +45,30 @@ void main() {
 
       expect(theme.brightness, Brightness.light);
       _expectColorsEqual(colors, FeatherColors.light);
+      expect(colors.inkMuted, const Color(0xFF526074));
 
-      _expectWcagAa(colors.ink, colors.bg, 'light ink on bg');
-      _expectWcagAa(colors.ink, colors.surface, 'light ink on surface');
+      final surfaces = <(String, Color)>[
+        ('bg', colors.bg),
+        ('surface', colors.surface),
+        ('surfaceRaised', colors.surfaceRaised),
+        ('codeBg', colors.codeBg),
+      ];
+      for (final (surfaceName, bg) in surfaces) {
+        _expectWcagAa(colors.ink, bg, 'light ink on $surfaceName');
+        _expectWcagAa(colors.inkSecondary, bg, 'light inkSecondary on $surfaceName');
+        _expectWcagAa(colors.inkMuted, bg, 'light inkMuted on $surfaceName');
+      }
       _expectWcagAa(colors.ink, colors.userBubble, 'light ink on userBubble');
-      _expectWcagAa(colors.inkSecondary, colors.bg, 'light inkSecondary on bg');
-      _expectWcagAa(colors.inkSecondary, colors.surface, 'light inkSecondary on surface');
       _expectWcagAa(colors.accent, colors.bg, 'light accent on bg');
 
       expect(theme.colorScheme.primary, colors.accent);
       expect(theme.colorScheme.onPrimary, const Color(0xFFFFFFFF));
       _expectWcagAa(Colors.white, colors.accent, 'light white on accent');
       _expectWcagAa(theme.colorScheme.onPrimary, colors.accent, 'light onPrimary on accent');
+
+      expect(theme.colorScheme.error, colors.danger);
+      expect(theme.colorScheme.onError, const Color(0xFFFFFFFF));
+      _expectWcagAa(theme.colorScheme.onError, theme.colorScheme.error, 'light onError on error');
 
       final buttonStyle = theme.filledButtonTheme.style!;
       final buttonFg = buttonStyle.foregroundColor!.resolve(const <WidgetState>{})!;
@@ -72,17 +84,29 @@ void main() {
 
       expect(theme.brightness, Brightness.dark);
       _expectColorsEqual(colors, FeatherColors.dark);
+      expect(colors.inkMuted, const Color(0xFF8B9BB2));
 
-      _expectWcagAa(colors.ink, colors.bg, 'dark ink on bg');
-      _expectWcagAa(colors.ink, colors.surface, 'dark ink on surface');
+      final surfaces = <(String, Color)>[
+        ('bg', colors.bg),
+        ('surface', colors.surface),
+        ('surfaceRaised', colors.surfaceRaised),
+        ('codeBg', colors.codeBg),
+      ];
+      for (final (surfaceName, bg) in surfaces) {
+        _expectWcagAa(colors.ink, bg, 'dark ink on $surfaceName');
+        _expectWcagAa(colors.inkSecondary, bg, 'dark inkSecondary on $surfaceName');
+        _expectWcagAa(colors.inkMuted, bg, 'dark inkMuted on $surfaceName');
+      }
       _expectWcagAa(colors.ink, colors.userBubble, 'dark ink on userBubble');
-      _expectWcagAa(colors.inkSecondary, colors.bg, 'dark inkSecondary on bg');
-      _expectWcagAa(colors.inkSecondary, colors.surface, 'dark inkSecondary on surface');
       _expectWcagAa(colors.accent, colors.bg, 'dark accent on bg');
 
       expect(theme.colorScheme.primary, colors.accent);
       expect(theme.colorScheme.onPrimary, const Color(0xFF0B1020));
       _expectWcagAa(theme.colorScheme.onPrimary, colors.accent, 'dark onPrimary on accent');
+
+      expect(theme.colorScheme.error, colors.danger);
+      expect(theme.colorScheme.onError, const Color(0xFF1F0909));
+      _expectWcagAa(theme.colorScheme.onError, theme.colorScheme.error, 'dark onError on error');
 
       final buttonStyle = theme.filledButtonTheme.style!;
       final buttonFg = buttonStyle.foregroundColor!.resolve(const <WidgetState>{})!;

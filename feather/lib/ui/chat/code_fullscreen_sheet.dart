@@ -48,6 +48,7 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
   final ScrollController _horizontalController = ScrollController();
 
   double _fontSize = CodeFullscreenSheet.defaultFontSize;
+  bool _softWrap = false;
   bool _copied = false;
   Timer? _copyResetTimer;
 
@@ -175,6 +176,165 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
         final maxHeight = constraints.hasBoundedHeight
             ? constraints.maxHeight
             : MediaQuery.sizeOf(context).height;
+        final textScale = MediaQuery.textScalerOf(context).scale(14) / 14.0;
+        final useCompactHeader = constraints.maxWidth < 460 || textScale > 1.15;
+
+        final langPill = Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+          decoration: BoxDecoration(
+            color: c.surface,
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(color: c.border, width: 1),
+          ),
+          child: Text(
+            _languageLabel,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: FeatherStyle.mono(
+              fontSize: 11.5,
+              height: 1.2,
+              fontWeight: FontWeight.w600,
+              color: c.ink,
+            ),
+          ),
+        );
+
+        final lineCountText = Text(
+          lineLabel,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: FeatherStyle.mono(
+            fontSize: 11,
+            height: 1.2,
+            color: c.inkMuted,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        );
+
+        final zoomControl = Container(
+          decoration: BoxDecoration(
+            color: c.surface,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: c.border, width: 1),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _ZoomButton(
+                label: 'A-',
+                tooltip: 'Decrease font size',
+                enabled: canZoomOut,
+                onTap: _zoomOut,
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: Text(
+                  '${_fontSize.round()}px',
+                  style: FeatherStyle.mono(
+                    fontSize: 10.5,
+                    height: 1.2,
+                    color: c.inkMuted,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+              _ZoomButton(
+                label: 'A+',
+                tooltip: 'Increase font size',
+                enabled: canZoomIn,
+                onTap: _zoomIn,
+              ),
+            ],
+          ),
+        );
+
+        final wrapToggle = Tooltip(
+          message: _softWrap ? 'Disable line wrap' : 'Enable line wrap',
+          child: Semantics(
+            button: true,
+            toggled: _softWrap,
+            label: _softWrap ? 'Disable line wrap' : 'Enable line wrap',
+            child: InkWell(
+              onTap: () => setState(() => _softWrap = !_softWrap),
+              borderRadius: BorderRadius.circular(8),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                decoration: BoxDecoration(
+                  color: _softWrap ? c.accentSoft : c.surface,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: _softWrap ? c.accent : c.border, width: 1),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.wrap_text_rounded,
+                      size: 13.5,
+                      color: _softWrap ? c.accent : c.inkSecondary,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      'Wrap',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: _softWrap ? FontWeight.w600 : FontWeight.w500,
+                        color: _softWrap ? c.accent : c.inkSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final copyButton = Tooltip(
+          message: _copied ? 'Copied' : 'Copy code',
+          child: InkWell(
+            onTap: _copy,
+            borderRadius: BorderRadius.circular(8),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              decoration: BoxDecoration(
+                color: c.surface,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: c.border, width: 1),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    _copied ? Icons.check_rounded : Icons.copy_rounded,
+                    size: 13.5,
+                    color: _copied ? c.success : c.inkSecondary,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    _copied ? 'Copied' : 'Copy',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: _copied ? c.success : c.inkSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        final closeButton = IconButton(
+          tooltip: 'Close',
+          visualDensity: VisualDensity.compact,
+          constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+          padding: EdgeInsets.zero,
+          onPressed: () {
+            final nav = Navigator.of(context);
+            if (nav.canPop()) nav.pop();
+          },
+          icon: Icon(Icons.close_rounded, size: 19, color: c.inkSecondary),
+        );
+
         return SizedBox(
           height: maxHeight * 0.92,
           child: Column(
@@ -182,127 +342,52 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
             children: [
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Row(
+                child: useCompactHeader
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          Flexible(
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                              decoration: BoxDecoration(
-                                color: c.surface,
-                                borderRadius: BorderRadius.circular(6),
-                                border: Border.all(color: c.border, width: 1),
-                              ),
-                              child: Text(
-                                _languageLabel,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: FeatherStyle.mono(
-                                  fontSize: 11.5,
-                                  height: 1.2,
-                                  fontWeight: FontWeight.w600,
-                                  color: c.ink,
-                                ),
-                              ),
+                          Row(
+                            children: [
+                              Flexible(child: langPill),
+                              const SizedBox(width: 8),
+                              Expanded(child: lineCountText),
+                              const SizedBox(width: 4),
+                              closeButton,
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          Padding(
+                            padding: const EdgeInsets.only(right: 6),
+                            child: Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [zoomControl, wrapToggle, copyButton],
+                            ),
+                          ),
+                        ],
+                      )
+                    : Row(
+                        children: [
+                          Expanded(
+                            child: Row(
+                              children: [
+                                Flexible(flex: 2, child: langPill),
+                                const SizedBox(width: 8),
+                                Flexible(child: lineCountText),
+                              ],
                             ),
                           ),
                           const SizedBox(width: 8),
-                          Text(
-                            lineLabel,
-                            style: FeatherStyle.mono(
-                              fontSize: 11,
-                              height: 1.2,
-                              color: c.inkMuted,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                            ),
-                          ),
+                          zoomControl,
+                          const SizedBox(width: 6),
+                          wrapToggle,
+                          const SizedBox(width: 6),
+                          copyButton,
+                          closeButton,
                         ],
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Container(
-                      decoration: BoxDecoration(
-                        color: c.surface,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: c.border, width: 1),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          _ZoomButton(
-                            label: 'A-',
-                            tooltip: 'Decrease font size',
-                            enabled: canZoomOut,
-                            onTap: _zoomOut,
-                          ),
-                          Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 4),
-                            child: Text(
-                              '${_fontSize.round()}px',
-                              style: FeatherStyle.mono(
-                                fontSize: 10.5,
-                                height: 1.2,
-                                color: c.inkMuted,
-                                fontFeatures: const [FontFeature.tabularFigures()],
-                              ),
-                            ),
-                          ),
-                          _ZoomButton(
-                            label: 'A+',
-                            tooltip: 'Increase font size',
-                            enabled: canZoomIn,
-                            onTap: _zoomIn,
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    InkWell(
-                      onTap: _copy,
-                      borderRadius: BorderRadius.circular(8),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                        decoration: BoxDecoration(
-                          color: c.surface,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: c.border, width: 1),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              _copied ? Icons.check_rounded : Icons.copy_rounded,
-                              size: 13.5,
-                              color: _copied ? c.success : c.inkSecondary,
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              _copied ? 'Copied' : 'Copy',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w500,
-                                color: _copied ? c.success : c.inkSecondary,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: 'Close',
-                      visualDensity: VisualDensity.compact,
-                      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-                      padding: EdgeInsets.zero,
-                      onPressed: () {
-                        final nav = Navigator.of(context);
-                        if (nav.canPop()) nav.pop();
-                      },
-                      icon: Icon(Icons.close_rounded, size: 19, color: c.inkSecondary),
-                    ),
-                  ],
-                ),
               ),
               Divider(color: c.border, height: 1),
               Expanded(
@@ -314,37 +399,48 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
                     child: SingleChildScrollView(
                       controller: _verticalController,
                       padding: const EdgeInsets.symmetric(vertical: 12),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.only(left: 12, right: 10),
-                            decoration: BoxDecoration(
-                              border: Border(right: BorderSide(color: c.border, width: 1)),
-                            ),
-                            child: Text(
-                              _lineNumbersText,
-                              textAlign: TextAlign.right,
-                              style: lineNumberStyle,
-                              strutStyle: strutStyle,
-                            ),
-                          ),
-                          Expanded(
-                            child: SingleChildScrollView(
-                              controller: _horizontalController,
-                              scrollDirection: Axis.horizontal,
+                      child: _softWrap
+                          ? Padding(
                               padding: const EdgeInsets.symmetric(horizontal: 14),
                               child: SelectionArea(
                                 child: Text.rich(
                                   span,
-                                  softWrap: false,
+                                  softWrap: true,
                                   strutStyle: strutStyle,
                                 ),
                               ),
+                            )
+                          : Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.only(left: 12, right: 10),
+                                  decoration: BoxDecoration(
+                                    border: Border(right: BorderSide(color: c.border, width: 1)),
+                                  ),
+                                  child: Text(
+                                    _lineNumbersText,
+                                    textAlign: TextAlign.right,
+                                    style: lineNumberStyle,
+                                    strutStyle: strutStyle,
+                                  ),
+                                ),
+                                Expanded(
+                                  child: SingleChildScrollView(
+                                    controller: _horizontalController,
+                                    scrollDirection: Axis.horizontal,
+                                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                                    child: SelectionArea(
+                                      child: Text.rich(
+                                        span,
+                                        softWrap: false,
+                                        strutStyle: strutStyle,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
-                          ),
-                        ],
-                      ),
                     ),
                   ),
                 ),

@@ -42,7 +42,7 @@ void main() {
     }).timeout(const Duration(seconds: 5));
   }
 
-  for (final version in ['0.2.1-rc.2', '0.2.1-rc.4', null, 'bogus', '0.2.2-alpha.3']) {
+  for (final version in ['0.2.1-rc.2', '0.2.1-rc.4', null, 'bogus', '0.2.2-alpha.1']) {
     test('interactive watch omits activation for unconfirmed release $version', () async {
       final (host, client, requests) = await setup(version);
       final checked = Completer<bool>();

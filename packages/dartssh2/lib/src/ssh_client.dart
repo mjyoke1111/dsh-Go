@@ -1015,6 +1015,10 @@ class SSHClient {
       _sendMessage(request);
     } catch (error, stackTrace) {
       _terminatePendingOperations(error, stackTrace);
+      _transport.closeWithError(
+        error is SSHError ? error : SSHSocketError(error),
+        stackTrace,
+      );
     }
     return await reply;
   }

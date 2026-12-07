@@ -158,11 +158,22 @@ class _ToolCardState extends State<ToolCard> {
     }
   }
 
+  String? _formattedFailure() {
+    final failure = widget.item.failure;
+    if (failure == null) return null;
+    final parts = [
+      if (failure.name.trim().isNotEmpty) failure.name.trim(),
+      if (failure.reason != null && failure.reason!.trim().isNotEmpty) failure.reason!.trim(),
+    ];
+    if (parts.isEmpty) return null;
+    return parts.join(': ');
+  }
+
   void _copyContent() {
     final buf = StringBuffer();
     final args = _prettyArgs();
     final result = widget.item.resultText.trim();
-    final failure = widget.item.failure?.reason ?? widget.item.failure?.name;
+    final failure = _formattedFailure();
     if (args.isNotEmpty) {
       buf.writeln('# ${widget.item.name} arguments');
       buf.writeln(args);
@@ -171,7 +182,8 @@ class _ToolCardState extends State<ToolCard> {
       if (buf.isNotEmpty) buf.writeln();
       buf.writeln('# result');
       buf.writeln(result);
-    } else if (failure != null && failure.isNotEmpty) {
+    }
+    if (failure != null && failure.isNotEmpty) {
       if (buf.isNotEmpty) buf.writeln();
       buf.writeln('# error');
       buf.writeln(failure);
@@ -190,11 +202,11 @@ class _ToolCardState extends State<ToolCard> {
     final item = widget.item;
     final preview = _cachedPreview;
     final resultText = item.resultText.trim();
-    final failureText = item.failure == null
-        ? null
-        : [item.failure!.name, if (item.failure!.reason != null) item.failure!.reason!].join(': ');
-    final hasDetails = _hasArgs || resultText.isNotEmpty || (failureText != null && failureText.isNotEmpty);
+    final failureText = _formattedFailure();
+    final hasFailure = failureText != null && failureText.isNotEmpty;
+    final hasDetails = _hasArgs || resultText.isNotEmpty || hasFailure;
     final args = _expanded && _hasArgs ? _prettyArgs() : '';
+    final isErrorStatus = item.status == ToolStatus.failed || item.status == ToolStatus.denied;
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
@@ -224,18 +236,24 @@ class _ToolCardState extends State<ToolCard> {
                     children: [
                       _StatusDot(status: item.status),
                       const SizedBox(width: 8),
-                      Text(
-                        item.name.isEmpty ? 'tool' : item.name,
-                        style: FeatherStyle.mono(
-                          fontSize: 12,
-                          height: 1.2,
-                          fontWeight: FontWeight.w600,
-                          color: c.ink,
-                        ),
-                      ),
                       if (preview.isNotEmpty) ...[
+                        Flexible(
+                          flex: 3,
+                          child: Text(
+                            item.name.isEmpty ? 'tool' : item.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: FeatherStyle.mono(
+                              fontSize: 12,
+                              height: 1.2,
+                              fontWeight: FontWeight.w600,
+                              color: c.ink,
+                            ),
+                          ),
+                        ),
                         const SizedBox(width: 8),
                         Expanded(
+                          flex: 2,
                           child: Text(
                             preview,
                             maxLines: 1,
@@ -244,7 +262,19 @@ class _ToolCardState extends State<ToolCard> {
                           ),
                         ),
                       ] else
-                        const Spacer(),
+                        Expanded(
+                          child: Text(
+                            item.name.isEmpty ? 'tool' : item.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: FeatherStyle.mono(
+                              fontSize: 12,
+                              height: 1.2,
+                              fontWeight: FontWeight.w600,
+                              color: c.ink,
+                            ),
+                          ),
+                        ),
                       if (hasDetails) ...[
                         const SizedBox(width: 6),
                         AnimatedRotation(
@@ -322,16 +352,14 @@ class _ToolCardState extends State<ToolCard> {
                                 ),
                               ),
                             ],
-                            if (resultText.isNotEmpty || (failureText != null && failureText.isNotEmpty)) ...[
+                            if (resultText.isNotEmpty) ...[
                               const SizedBox(height: 8),
                               Text(
-                                item.status == ToolStatus.failed || item.status == ToolStatus.denied ? 'Error' : 'Output',
+                                isErrorStatus && !hasFailure ? 'Error' : 'Output',
                                 style: TextStyle(
                                   fontSize: 11,
                                   fontWeight: FontWeight.w600,
-                                  color: item.status == ToolStatus.failed || item.status == ToolStatus.denied
-                                      ? c.danger
-                                      : c.inkMuted,
+                                  color: isErrorStatus && !hasFailure ? c.danger : c.inkMuted,
                                 ),
                               ),
                               const SizedBox(height: 4),
@@ -339,13 +367,36 @@ class _ToolCardState extends State<ToolCard> {
                                 constraints: const BoxConstraints(maxHeight: 220),
                                 child: SingleChildScrollView(
                                   child: SelectableText(
-                                    resultText.isNotEmpty ? resultText : failureText!,
+                                    resultText,
                                     style: FeatherStyle.mono(
                                       fontSize: 12,
                                       height: 1.45,
-                                      color: item.status == ToolStatus.failed || item.status == ToolStatus.denied
-                                          ? c.danger
-                                          : c.inkSecondary,
+                                      color: isErrorStatus && !hasFailure ? c.danger : c.inkSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                            if (hasFailure) ...[
+                              const SizedBox(height: 8),
+                              Text(
+                                'Error',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: c.danger,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              ConstrainedBox(
+                                constraints: const BoxConstraints(maxHeight: 220),
+                                child: SingleChildScrollView(
+                                  child: SelectableText(
+                                    failureText,
+                                    style: FeatherStyle.mono(
+                                      fontSize: 12,
+                                      height: 1.45,
+                                      color: c.danger,
                                     ),
                                   ),
                                 ),

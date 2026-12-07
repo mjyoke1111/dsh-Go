@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/haptics.dart';
@@ -8,19 +11,25 @@ import '../../theme/feather_theme.dart';
 /// DeepSeek-style collapsible reasoning/thinking block.
 ///
 /// Auto-expands while actively streaming reasoning before answer text arrives,
-/// collapses automatically once answered, renders lightweight [Text] while
-/// streaming and [SelectableText] once settled, and lets the user toggle anytime.
+/// collapses automatically once answered, persists user expand/collapse choices
+/// via [PageStorage] across sliver transitions, renders lightweight [Text]
+/// while streaming and [SelectableText] once settled, and provides 1-tap copy.
 class ThinkingBlock extends StatefulWidget {
   const ThinkingBlock({
     super.key,
     required this.reasoning,
     required this.streaming,
     required this.hasAnswerText,
+    this.storageKey,
   });
 
   final String reasoning;
   final bool streaming;
   final bool hasAnswerText;
+
+  /// Optional [PageStorage] identifier to preserve expand/collapse state across
+  /// `_LiveTailSliver` -> `_SettledItemsSliver` transitions.
+  final Object? storageKey;
 
   @override
   State<ThinkingBlock> createState() => _ThinkingBlockState();
@@ -28,6 +37,9 @@ class ThinkingBlock extends StatefulWidget {
 
 class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProviderStateMixin {
   bool? _userExpanded;
+  Object? _restoredStorageKey;
+  bool _copied = false;
+  Timer? _copyTimer;
   late final AnimationController _pulse;
   late final Animation<double> _pulseOpacity;
 
@@ -43,8 +55,19 @@ class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProvider
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _restoreStoredExpandedState();
+  }
+
+  @override
   void didUpdateWidget(ThinkingBlock oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.storageKey != widget.storageKey) {
+      _restoredStorageKey = null;
+      _userExpanded = null;
+      _restoreStoredExpandedState();
+    }
     if (_isActivelyThinking) {
       if (!_pulse.isAnimating) _pulse.repeat(reverse: true);
     } else if (_pulse.isAnimating) {
@@ -55,8 +78,19 @@ class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProvider
 
   @override
   void dispose() {
+    _copyTimer?.cancel();
     _pulse.dispose();
     super.dispose();
+  }
+
+  void _restoreStoredExpandedState() {
+    final key = widget.storageKey;
+    if (key == null || key == _restoredStorageKey) return;
+    _restoredStorageKey = key;
+    final stored = PageStorage.maybeOf(context)?.readState(context, identifier: key);
+    if (stored is bool) {
+      _userExpanded = stored;
+    }
   }
 
   void _toggleExpanded(bool currentlyExpanded) {
@@ -67,7 +101,23 @@ class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProvider
       // Standalone widget tests may mount ThinkingBlock without a ProviderScope.
     }
     FeatherHaptics.selection(hapticsEnabled);
-    setState(() => _userExpanded = !currentlyExpanded);
+    final next = !currentlyExpanded;
+    setState(() => _userExpanded = next);
+    final key = widget.storageKey;
+    if (key != null) {
+      PageStorage.maybeOf(context)?.writeState(context, next, identifier: key);
+    }
+  }
+
+  void _copyReasoning() {
+    final trimmed = widget.reasoning.trim();
+    if (trimmed.isEmpty) return;
+    unawaited(Clipboard.setData(ClipboardData(text: trimmed)));
+    setState(() => _copied = true);
+    _copyTimer?.cancel();
+    _copyTimer = Timer(const Duration(milliseconds: 1400), () {
+      if (mounted) setState(() => _copied = false);
+    });
   }
 
   @override
@@ -75,6 +125,7 @@ class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProvider
     final c = context.featherColors;
     final expanded = _expanded;
     final active = _isActivelyThinking;
+    final trimmedReasoning = widget.reasoning.trim();
     final reasoningStyle = TextStyle(
       fontSize: 13,
       height: 1.5,
@@ -86,46 +137,88 @@ class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProvider
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          InkWell(
-            onTap: () => _toggleExpanded(expanded),
-            borderRadius: BorderRadius.circular(8),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (active) ...[
-                    FadeTransition(
-                      opacity: _pulseOpacity,
-                      child: Container(
-                        width: 7,
-                        height: 7,
-                        decoration: BoxDecoration(color: c.accent, shape: BoxShape.circle),
+          Row(
+            children: [
+              Flexible(
+                child: InkWell(
+                  onTap: () => _toggleExpanded(expanded),
+                  borderRadius: BorderRadius.circular(8),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (active) ...[
+                          FadeTransition(
+                            opacity: _pulseOpacity,
+                            child: Container(
+                              width: 7,
+                              height: 7,
+                              decoration: BoxDecoration(color: c.accent, shape: BoxShape.circle),
+                            ),
+                          ),
+                          const SizedBox(width: 7),
+                        ] else ...[
+                          Icon(Icons.psychology_alt_outlined, size: 15, color: c.inkMuted),
+                          const SizedBox(width: 6),
+                        ],
+                        Flexible(
+                          child: Text(
+                            active ? 'Thinking...' : 'Thought process',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                              color: active ? c.ink : c.inkSecondary,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 3),
+                        AnimatedRotation(
+                          turns: expanded ? 0.5 : 0.0,
+                          duration: FeatherStyle.animFast,
+                          curve: FeatherStyle.animCurve,
+                          child: Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: c.inkMuted),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              if (trimmedReasoning.isNotEmpty) ...[
+                const SizedBox(width: 4),
+                Tooltip(
+                  message: _copied ? 'Copied' : 'Copy reasoning',
+                  child: InkWell(
+                    onTap: _copyReasoning,
+                    borderRadius: BorderRadius.circular(6),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _copied ? Icons.check_rounded : Icons.copy_rounded,
+                            size: 12.5,
+                            color: _copied ? c.success : c.inkMuted,
+                          ),
+                          const SizedBox(width: 3),
+                          Text(
+                            _copied ? 'Copied' : 'Copy',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w500,
+                              color: _copied ? c.success : c.inkMuted,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(width: 7),
-                  ] else ...[
-                    Icon(Icons.psychology_alt_outlined, size: 15, color: c.inkMuted),
-                    const SizedBox(width: 6),
-                  ],
-                  Text(
-                    active ? 'Thinking...' : 'Thought process',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500,
-                      color: active ? c.ink : c.inkSecondary,
-                    ),
                   ),
-                  const SizedBox(width: 3),
-                  AnimatedRotation(
-                    turns: expanded ? 0.5 : 0.0,
-                    duration: FeatherStyle.animFast,
-                    curve: FeatherStyle.animCurve,
-                    child: Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: c.inkMuted),
-                  ),
-                ],
-              ),
-            ),
+                ),
+              ],
+            ],
           ),
           AnimatedSize(
             duration: FeatherStyle.animMedium,
@@ -146,8 +239,8 @@ class _ThinkingBlockState extends State<ThinkingBlock> with SingleTickerProvider
                         ),
                       ),
                       child: widget.streaming
-                          ? Text(widget.reasoning.trim(), style: reasoningStyle)
-                          : SelectableText(widget.reasoning.trim(), style: reasoningStyle),
+                          ? Text(trimmedReasoning, style: reasoningStyle)
+                          : SelectableText(trimmedReasoning, style: reasoningStyle),
                     ),
                   )
                 : const SizedBox.shrink(),

@@ -455,6 +455,7 @@ class AssistantTurn extends StatelessWidget {
         children: [
           if (hasReasoning)
             ThinkingBlock(
+              storageKey: ValueKey<String>('thinking:${item.key}'),
               reasoning: item.reasoning,
               streaming: item.streaming,
               hasAnswerText: hasText,

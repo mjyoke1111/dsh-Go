@@ -2,6 +2,7 @@ import java.io.File
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.util.Properties
+import org.gradle.api.GradleException
 
 plugins {
     id("com.android.application")
@@ -151,6 +152,142 @@ dependencies {
     testImplementation("org.json:json:20240303")
 }
 
+val isLinuxHost = System.getProperty("os.name").lowercase().contains("linux")
+val requireHostJni = System.getProperty("feather.requireHostJni")?.equals("true", ignoreCase = true) == true
+
+fun findHostGcc(): File? {
+    val pathEnv = System.getenv("PATH").orEmpty()
+    for (dir in pathEnv.split(File.pathSeparatorChar)) {
+        if (dir.isBlank()) continue
+        val candidate = File(dir, "gcc")
+        if (candidate.isFile && candidate.canExecute()) return candidate
+    }
+    val fallback = File("/usr/bin/gcc")
+    return fallback.takeIf { it.isFile && it.canExecute() }
+}
+
+fun findHostJniIncludeDir(): File? {
+    val candidates = listOfNotNull(
+        System.getProperty("java.home"),
+        System.getenv("JAVA_HOME"),
+    ).map { File(it) }
+    for (home in candidates) {
+        val direct = File(home, "include")
+        if (File(direct, "jni.h").isFile && File(direct, "linux/jni_md.h").isFile) {
+            return direct
+        }
+        val parentInc = home.parentFile?.let { File(it, "include") }
+        if (parentInc != null && File(parentInc, "jni.h").isFile && File(parentInc, "linux/jni_md.h").isFile) {
+            return parentInc
+        }
+    }
+    return null
+}
+
+val hostGcc = if (isLinuxHost) findHostGcc() else null
+val hostJniInclude = if (isLinuxHost) findHostJniIncludeDir() else null
+val canBuildHostJni = isLinuxHost && hostGcc != null && hostJniInclude != null
+val hostJniDir = layout.buildDirectory.dir("host-jni")
+val hostJniLib = hostJniDir.map { it.file("libfeather_extract.so") }
+
+val buildHostNativeExtractor = tasks.register("buildHostNativeExtractor") {
+    val cppDir = layout.projectDirectory.dir("src/main/cpp")
+    val zstdSrc = cppDir.file("zstddeclib.c")
+    val extractSrc = cppDir.file("feather_extract.c")
+    val jniSrc = cppDir.file("feather_extract_jni.c")
+    val headerSrc = cppDir.file("feather_extract.h")
+
+    inputs.files(zstdSrc, extractSrc, jniSrc, headerSrc)
+    outputs.file(hostJniLib)
+    onlyIf { canBuildHostJni || requireHostJni }
+
+    doLast {
+        if (!isLinuxHost || hostGcc == null || hostJniInclude == null) {
+            throw GradleException(
+                "Host JNI build required (-Dfeather.requireHostJni=true) but prerequisites are missing: " +
+                    "linux=$isLinuxHost, gcc=${hostGcc?.absolutePath}, jniInclude=${hostJniInclude?.absolutePath}",
+            )
+        }
+        val outDir = hostJniDir.get().asFile.apply { mkdirs() }
+        val zstdObj = File(outDir, "zstddeclib.o")
+        val outLib = hostJniLib.get().asFile
+
+        fun runGcc(args: List<String>) {
+            val proc = ProcessBuilder(args)
+                .redirectErrorStream(true)
+                .start()
+            val output = proc.inputStream.bufferedReader().readText()
+            val rc = proc.waitFor()
+            if (rc != 0) {
+                throw GradleException("gcc failed (exit $rc):\n${args.joinToString(" ")}\n$output")
+            }
+        }
+
+        try {
+            runGcc(
+                listOf(
+                    hostGcc.absolutePath,
+                    "-std=c11",
+                    "-O2",
+                    "-fPIC",
+                    "-fvisibility=hidden",
+                    "-D_GNU_SOURCE",
+                    "-D_FILE_OFFSET_BITS=64",
+                    "-DZSTD_DISABLE_ASM=1",
+                    "-DZSTDLIB_VISIBLE=",
+                    "-DZSTDERRORLIB_VISIBLE=",
+                    "-c",
+                    zstdSrc.asFile.absolutePath,
+                    "-o",
+                    zstdObj.absolutePath,
+                ),
+            )
+            runGcc(
+                listOf(
+                    hostGcc.absolutePath,
+                    "-std=c11",
+                    "-O2",
+                    "-fPIC",
+                    "-fvisibility=hidden",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-D_GNU_SOURCE",
+                    "-D_FILE_OFFSET_BITS=64",
+                    "-DZSTD_DISABLE_ASM=1",
+                    "-DZSTDLIB_VISIBLE=",
+                    "-DZSTDERRORLIB_VISIBLE=",
+                    "-I${hostJniInclude.absolutePath}",
+                    "-I${File(hostJniInclude, "linux").absolutePath}",
+                    "-shared",
+                    extractSrc.asFile.absolutePath,
+                    jniSrc.asFile.absolutePath,
+                    zstdObj.absolutePath,
+                    "-lpthread",
+                    "-o",
+                    outLib.absolutePath,
+                ),
+            )
+        } finally {
+            zstdObj.delete()
+        }
+    }
+}
+
 tasks.withType<Test>().configureEach {
     maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
+    if (canBuildHostJni || requireHostJni) {
+        dependsOn(buildHostNativeExtractor)
+        val hostJniPath = hostJniDir.get().asFile.absolutePath
+        val existingLibPath = System.getProperty("java.library.path").orEmpty()
+        val combinedLibPath = if (existingLibPath.isNotEmpty()) {
+            "$hostJniPath${File.pathSeparator}$existingLibPath"
+        } else {
+            hostJniPath
+        }
+        systemProperty("java.library.path", combinedLibPath)
+    }
+    System.getProperty("feather.requireHostJni")?.let {
+        systemProperty("feather.requireHostJni", it)
+    }
 }

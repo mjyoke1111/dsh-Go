@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
 
@@ -98,6 +100,7 @@ class SlashCommandPalette extends StatelessWidget {
     required this.skills,
     required this.loadingSkills,
     required this.onSelect,
+    this.maxHeight = 220,
   });
 
   /// Current slash query starting with `'/'` (e.g. `'/'`, `'/mo'`).
@@ -105,6 +108,7 @@ class SlashCommandPalette extends StatelessWidget {
   final List<SkillInfo> skills;
   final bool loadingSkills;
   final ValueChanged<SlashCommandEntry> onSelect;
+  final double maxHeight;
 
   List<SlashCommandEntry> _filteredEntries() {
     final filter = query.startsWith('/') ? query.substring(1).toLowerCase() : query.toLowerCase();
@@ -148,9 +152,21 @@ class SlashCommandPalette extends StatelessWidget {
       return const SizedBox.shrink();
     }
 
+    final screenHeight = MediaQuery.sizeOf(context).height;
+    final localBottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final scaffoldBottomInset =
+        Scaffold.maybeOf(context)?.context.getInheritedWidgetOfExactType<MediaQuery>()?.data.viewInsets.bottom ?? 0.0;
+    final availableHeight = math.max(0.0, screenHeight - math.max(localBottomInset, scaffoldBottomInset));
+    final safeMaxHeight = math.max(0.0, maxHeight);
+    if (safeMaxHeight <= 0) {
+      return const SizedBox.shrink();
+    }
+    final desiredHeight = math.max(36.0, availableHeight * 0.34);
+    final effectiveMaxHeight = math.min(safeMaxHeight, desiredHeight);
+
     return Container(
       margin: const EdgeInsets.only(bottom: 6),
-      constraints: const BoxConstraints(maxHeight: 220),
+      constraints: BoxConstraints(maxHeight: effectiveMaxHeight),
       decoration: BoxDecoration(
         color: c.bg,
         borderRadius: BorderRadius.circular(14),
@@ -162,7 +178,7 @@ class SlashCommandPalette extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (loadingSkills)
+            if (loadingSkills && effectiveMaxHeight >= 32.0)
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 7, 12, 4),
                 child: Row(
@@ -172,7 +188,14 @@ class SlashCommandPalette extends StatelessWidget {
                       child: CircularProgressIndicator(strokeWidth: 1.5, color: c.accent),
                     ),
                     const SizedBox(width: 7),
-                    Text('Loading skills...', style: TextStyle(fontSize: 11, color: c.inkMuted)),
+                    Flexible(
+                      child: Text(
+                        'Loading skills...',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 11, color: c.inkMuted),
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -198,17 +221,23 @@ class SlashCommandPalette extends StatelessWidget {
                           children: [
                             Icon(entry.icon, size: 16, color: c.inkSecondary),
                             const SizedBox(width: 9),
-                            Text(
-                              entry.command,
-                              style: FeatherStyle.mono(
-                                fontSize: 12.5,
-                                height: 1.2,
-                                fontWeight: FontWeight.w600,
-                                color: c.ink,
+                            Flexible(
+                              flex: 2,
+                              child: Text(
+                                entry.command,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: FeatherStyle.mono(
+                                  fontSize: 12.5,
+                                  height: 1.2,
+                                  fontWeight: FontWeight.w600,
+                                  color: c.ink,
+                                ),
                               ),
                             ),
                             const SizedBox(width: 8),
                             Expanded(
+                              flex: 3,
                               child: Text(
                                 entry.description,
                                 maxLines: 1,

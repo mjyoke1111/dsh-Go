@@ -1,7 +1,7 @@
 import 'dart:async';
 
-/// A wrapper around [Timer] that calls [ping] every [interval], and can be
-/// started or stopped idempotently.
+/// A wrapper around one-shot [Timer]s that calls [ping] on [interval] cadence
+/// without overlapping probes, and can be started or stopped idempotently.
 class SSHKeepAlive {
   Timer? _timer;
 
@@ -20,7 +20,8 @@ class SSHKeepAlive {
   /// Called once [maxMissed] consecutive pings time out or fail.
   final void Function(TimeoutException error)? onTimeout;
 
-  bool _isPinging = false;
+  int _generation = 0;
+  bool _running = false;
   int _missed = 0;
 
   SSHKeepAlive({
@@ -32,52 +33,79 @@ class SSHKeepAlive {
   }) : assert(maxMissed >= 1, 'maxMissed must be at least 1');
 
   void start() {
-    if (_timer != null) return;
+    if (_running) return;
+    _running = true;
     _missed = 0;
-    _isPinging = false;
-    _timer = Timer.periodic(interval, (timer) async {
-      if (_isPinging) return;
-      _isPinging = true;
-      Object? lastError;
-      try {
-        final future = ping();
-        final limit = timeout;
-        if (limit != null) {
-          await future.timeout(limit);
-        } else {
-          await future;
-        }
-        if (identical(_timer, timer)) {
-          _missed = 0;
-        }
-      } catch (error) {
-        lastError = error;
-        if (identical(_timer, timer)) {
-          _missed++;
-        }
-      } finally {
-        if (identical(_timer, timer)) {
-          _isPinging = false;
-        }
-      }
-      if (!identical(_timer, timer)) return;
-      if (lastError != null && _missed >= maxMissed) {
-        final failure = lastError is TimeoutException
-            ? lastError
-            : TimeoutException(
-                'SSH keep-alive failed after $_missed missed probes: $lastError',
-                timeout,
-              );
-        stop();
-        onTimeout?.call(failure);
-      }
-    });
+    final generation = ++_generation;
+    _scheduleNext(interval, generation);
   }
 
   void stop() {
+    if (!_running && _timer == null) {
+      _missed = 0;
+      return;
+    }
+    _running = false;
+    _generation++;
     _timer?.cancel();
     _timer = null;
-    _isPinging = false;
     _missed = 0;
+  }
+
+  void _scheduleNext(Duration delay, int generation) {
+    if (!_running || generation != _generation) return;
+    _timer?.cancel();
+    _timer = Timer(delay, () {
+      unawaited(_runProbe(generation));
+    });
+  }
+
+  Future<void> _runProbe(int generation) async {
+    if (!_running || generation != _generation) return;
+    _timer = null;
+    Object? lastError;
+    var probeTimedOut = false;
+    final limit = timeout;
+    try {
+      final future = ping();
+      if (limit != null) {
+        await future.timeout(
+          limit,
+          onTimeout: () {
+            probeTimedOut = true;
+            throw TimeoutException(
+              'SSH keep-alive probe timed out after $limit',
+              limit,
+            );
+          },
+        );
+      } else {
+        await future;
+      }
+      if (!_running || generation != _generation) return;
+      _missed = 0;
+    } catch (error) {
+      if (!_running || generation != _generation) return;
+      lastError = error;
+      _missed++;
+    }
+
+    if (!_running || generation != _generation) return;
+    if (lastError != null && _missed >= maxMissed) {
+      final failure = lastError is TimeoutException
+          ? lastError
+          : TimeoutException(
+              'SSH keep-alive failed after $_missed missed probes: $lastError',
+              timeout,
+            );
+      stop();
+      onTimeout?.call(failure);
+      return;
+    }
+
+    final nextDelay = (probeTimedOut && limit != null)
+        ? (limit >= interval ? Duration.zero : interval - limit)
+        : interval;
+    _scheduleNext(nextDelay, generation);
   }
 }

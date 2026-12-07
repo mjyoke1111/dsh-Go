@@ -92,7 +92,8 @@ void main() {
       await notifier.saveHost(sshHost);
 
       var state = env.container.read(hostsProvider);
-      expect(state.hosts, [HostProfile.local, directHost, sshHost]);
+      final scrubbedDirect = directHost.copyWith(url: 'https://dsh.example.com:8443/api');
+      expect(state.hosts, [HostProfile.local, scrubbedDirect, sshHost]);
       expect(state.hosts.first, HostProfile.local);
 
       // Update an existing host in place without duplicating it or displacing local.

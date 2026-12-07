@@ -12,7 +12,9 @@ final initialRuntimeStatusProvider = Provider<RuntimeStatus?>((ref) => null);
 /// Reactive controller managing the on-device local DSH runtime lifecycle.
 class RuntimeController extends Notifier<RuntimeStatus> {
   int _buildGen = 0;
-  int _actionGen = 0;
+  int _lifecycleGen = 0;
+  int _refreshGen = 0;
+  int _inFlightLifecycleCount = 0;
   int _streamEventCount = 0;
 
   @override
@@ -20,7 +22,9 @@ class RuntimeController extends Notifier<RuntimeStatus> {
     final bridge = ref.watch(runtimeBridgeProvider);
     final prefetched = ref.watch(initialRuntimeStatusProvider);
     final buildGen = ++_buildGen;
-    _actionGen++;
+    _lifecycleGen++;
+    _refreshGen++;
+    _inFlightLifecycleCount = 0;
     final eventsAtBuild = _streamEventCount;
 
     final subscription = bridge.statusStream.listen(
@@ -37,7 +41,9 @@ class RuntimeController extends Notifier<RuntimeStatus> {
     );
     ref.onDispose(() {
       _buildGen++;
-      _actionGen++;
+      _lifecycleGen++;
+      _refreshGen++;
+      _inFlightLifecycleCount = 0;
       unawaited(subscription.cancel());
     });
 
@@ -66,35 +72,64 @@ class RuntimeController extends Notifier<RuntimeStatus> {
     }
   }
 
+  /// Queries the latest status without cancelling any concurrent lifecycle
+  /// transition (`start`, `stop`, `installAndStart`, `uninstall`).
   Future<void> refresh() async {
-    await _runStatusAction((bridge) => bridge.getStatus());
+    final buildGen = _buildGen;
+    final lifecycleGen = _lifecycleGen;
+    final refreshGen = ++_refreshGen;
+    final eventsBefore = _streamEventCount;
+    try {
+      final status = await ref.read(runtimeBridgeProvider).getStatus();
+      if (!ref.mounted ||
+          _buildGen != buildGen ||
+          _lifecycleGen != lifecycleGen ||
+          _refreshGen != refreshGen ||
+          _inFlightLifecycleCount > 0 ||
+          _streamEventCount != eventsBefore) {
+        return;
+      }
+      if (!_isStaleIntermediate(state, status, eventsBefore)) {
+        state = status;
+      }
+    } on Object catch (error) {
+      if (!ref.mounted ||
+          _buildGen != buildGen ||
+          _lifecycleGen != lifecycleGen ||
+          _refreshGen != refreshGen ||
+          _inFlightLifecycleCount > 0 ||
+          _streamEventCount != eventsBefore) {
+        return;
+      }
+      state = state.copyWith(phase: RuntimePhase.error, errorMessage: error.toString());
+    }
   }
 
   Future<bool> installAndStart() async {
-    final status = await _runStatusAction((bridge) => bridge.installAndStart());
+    final status = await _runLifecycleAction((bridge) => bridge.installAndStart());
     return status != null && status.phase != RuntimePhase.error;
   }
 
   Future<bool> start() async {
-    final status = await _runStatusAction((bridge) => bridge.start());
+    final status = await _runLifecycleAction((bridge) => bridge.start());
     return status != null &&
         status.phase != RuntimePhase.error &&
         status.phase != RuntimePhase.notInstalled;
   }
 
   Future<bool> stop() async {
-    final status = await _runStatusAction((bridge) => bridge.stop());
+    final status = await _runLifecycleAction((bridge) => bridge.stop());
     return status != null && status.phase != RuntimePhase.error && !status.isRunning;
   }
 
   Future<bool> restart() async {
-    await stop();
-    if (!ref.mounted) return false;
+    final stopped = await stop();
+    if (!ref.mounted || !stopped) return false;
     return start();
   }
 
   Future<bool> uninstall() async {
-    final status = await _runStatusAction((bridge) => bridge.uninstall());
+    final status = await _runLifecycleAction((bridge) => bridge.uninstall());
     return status != null && status.phase != RuntimePhase.error;
   }
 
@@ -114,19 +149,27 @@ class RuntimeController extends Notifier<RuntimeStatus> {
     }
   }
 
-  /// Runs a bridge lifecycle command isolated from live `statusStream` events.
+  /// Fetches native runtime logs and rethrows bridge errors so UI sheets can
+  /// distinguish real failures from empty logs.
+  Future<List<String>> fetchLogsStrict() => ref.read(runtimeBridgeProvider).getLogs();
+
+  /// Runs a bridge lifecycle command isolated from live `statusStream` events
+  /// and read-only [refresh] calls.
   ///
-  /// Uses [_actionGen] (never bumped by `statusStream`) so intermediate progress
-  /// events cannot swallow the command's final status or error.
-  Future<RuntimeStatus?> _runStatusAction(
+  /// Uses [_lifecycleGen] (never bumped by `statusStream` or [refresh]) so
+  /// intermediate progress events or background refreshes cannot swallow the
+  /// command's final status or error.
+  Future<RuntimeStatus?> _runLifecycleAction(
     Future<RuntimeStatus> Function(FeatherRuntimeBridge bridge) action,
   ) async {
     final buildGen = _buildGen;
-    final actionGen = ++_actionGen;
+    final lifecycleGen = ++_lifecycleGen;
+    _refreshGen++;
+    _inFlightLifecycleCount++;
     final eventsBefore = _streamEventCount;
     try {
       final status = await action(ref.read(runtimeBridgeProvider));
-      if (!ref.mounted || _buildGen != buildGen || _actionGen != actionGen) {
+      if (!ref.mounted || _buildGen != buildGen || _lifecycleGen != lifecycleGen) {
         return null;
       }
       if (!_isStaleIntermediate(state, status, eventsBefore)) {
@@ -134,12 +177,16 @@ class RuntimeController extends Notifier<RuntimeStatus> {
       }
       return state;
     } on Object catch (error) {
-      if (!ref.mounted || _buildGen != buildGen || _actionGen != actionGen) {
+      if (!ref.mounted || _buildGen != buildGen || _lifecycleGen != lifecycleGen) {
         return null;
       }
       final failed = state.copyWith(phase: RuntimePhase.error, errorMessage: error.toString());
       state = failed;
       return failed;
+    } finally {
+      if (_buildGen == buildGen && _inFlightLifecycleCount > 0) {
+        _inFlightLifecycleCount--;
+      }
     }
   }
 
@@ -149,6 +196,9 @@ class RuntimeController extends Notifier<RuntimeStatus> {
         incoming.phase == RuntimePhase.running ||
         incoming.phase == RuntimePhase.notInstalled) {
       return false;
+    }
+    if (current.phase == RuntimePhase.error) {
+      return true;
     }
     if (current.phase == RuntimePhase.running &&
         (incoming.phase == RuntimePhase.starting ||

@@ -10,6 +10,9 @@ import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
  * Flutter platform bridge implementing the exact contract in
@@ -29,12 +32,16 @@ class FeatherRuntimePlugin :
     private var controller: FeatherRuntimeController? = null
     private var statusListener: FeatherRuntimeController.StatusListener? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var cryptoWorker: ExecutorService? = null
     @Volatile private var activeSink: EventChannel.EventSink? = null
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         val app = binding.applicationContext
         appContext = app
         controller = FeatherRuntimeController.get(app)
+        cryptoWorker = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "feather-runtime-crypto").apply { isDaemon = true }
+        }
         methodChannel = MethodChannel(binding.binaryMessenger, METHOD_CHANNEL).also {
             it.setMethodCallHandler(this)
         }
@@ -49,6 +56,8 @@ class FeatherRuntimePlugin :
         statusListener?.let { controller?.removeStatusListener(it) }
         statusListener = null
         controller?.setTurnRunning(false)
+        cryptoWorker?.shutdown()
+        cryptoWorker = null
         methodChannel?.setMethodCallHandler(null)
         methodChannel = null
         eventChannel?.setStreamHandler(null)
@@ -130,7 +139,25 @@ class FeatherRuntimePlugin :
                 if (plaintext == null) {
                     result.error("invalid_args", "Missing plaintext string for encryptSecret", null)
                 } else {
-                    result.success(FeatherSecureStore.encrypt(plaintext))
+                    val executor = cryptoWorker
+                    if (executor == null || executor.isShutdown) {
+                        result.error("not_attached", "Runtime plugin is not attached", null)
+                    } else {
+                        executor.execute {
+                            try {
+                                val encrypted = FeatherSecureStore.encrypt(plaintext)
+                                postMain { result.success(encrypted) }
+                            } catch (t: Throwable) {
+                                postMain {
+                                    result.error(
+                                        "KEYSTORE_ERROR",
+                                        t.message ?: t.javaClass.simpleName,
+                                        null,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
             "decryptSecret" -> {
@@ -138,7 +165,25 @@ class FeatherRuntimePlugin :
                 if (ciphertext == null) {
                     result.error("invalid_args", "Missing ciphertext string for decryptSecret", null)
                 } else {
-                    result.success(FeatherSecureStore.decrypt(ciphertext))
+                    val executor = cryptoWorker
+                    if (executor == null || executor.isShutdown) {
+                        result.error("not_attached", "Runtime plugin is not attached", null)
+                    } else {
+                        executor.execute {
+                            try {
+                                val decrypted = FeatherSecureStore.decrypt(ciphertext)
+                                postMain { result.success(decrypted) }
+                            } catch (t: Throwable) {
+                                postMain {
+                                    result.error(
+                                        "KEYSTORE_ERROR",
+                                        t.message ?: t.javaClass.simpleName,
+                                        null,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
             else -> result.notImplemented()
@@ -182,6 +227,7 @@ class FeatherRuntimePlugin :
         }.getOrNull() ?: return
 
         val callback = object : ConnectivityManager.NetworkCallback() {
+            private val internetNetworks = ConcurrentHashMap.newKeySet<Network>()
             private var lastAvailable: Boolean? = null
 
             private fun emit(available: Boolean) {
@@ -199,19 +245,35 @@ class FeatherRuntimePlugin :
             }
 
             override fun onAvailable(network: Network) {
-                emit(true)
+                val hasInternet = runCatching {
+                    cm.getNetworkCapabilities(network)
+                        ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                }.getOrDefault(false)
+                if (hasInternet) {
+                    internetNetworks.add(network)
+                } else {
+                    internetNetworks.remove(network)
+                }
+                emit(internetNetworks.isNotEmpty())
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                val available = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                emit(available)
+                val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                if (hasInternet) {
+                    internetNetworks.add(network)
+                } else {
+                    internetNetworks.remove(network)
+                }
+                emit(internetNetworks.isNotEmpty())
             }
 
             override fun onLost(network: Network) {
-                emit(isNetworkAvailable(cm, lostNetwork = network))
+                internetNetworks.remove(network)
+                emit(internetNetworks.isNotEmpty())
             }
 
             override fun onUnavailable() {
+                internetNetworks.clear()
                 emit(false)
             }
         }
@@ -229,13 +291,6 @@ class FeatherRuntimePlugin :
             cm.unregisterNetworkCallback(callback)
         }
     }
-
-    private fun isNetworkAvailable(cm: ConnectivityManager, lostNetwork: Network? = null): Boolean = runCatching {
-        val active = cm.activeNetwork ?: return@runCatching false
-        if (active == lostNetwork) return@runCatching false
-        val caps = cm.getNetworkCapabilities(active) ?: return@runCatching false
-        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-    }.getOrDefault(false)
 
     private fun postMain(action: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {

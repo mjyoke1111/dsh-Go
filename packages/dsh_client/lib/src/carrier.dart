@@ -254,7 +254,7 @@ class _WebSocketMuxLink implements DshMuxLink {
     if (_lost) {
       final sub = _sub;
       _sub = null;
-      if (sub != null) unawaited(sub.cancel());
+      if (sub != null) unawaited(sub.cancel().catchError((Object _) {}));
     }
   }
 
@@ -287,18 +287,33 @@ class _WebSocketMuxLink implements DshMuxLink {
     _lost = true;
     final sub = _sub;
     _sub = null;
-    if (sub != null) unawaited(sub.cancel());
+    if (sub != null) unawaited(sub.cancel().catchError((Object _) {}));
     _onLost?.call(failure, cause);
+  }
+
+  void _closeSocket([int? code, String? reason]) {
+    try {
+      unawaited(_socket.close(code, reason).catchError((Object _) {}));
+    } on Object {
+      // Socket is already closing or closed.
+    }
   }
 
   void _protocolFailure(String reason) {
     _lose(DshCarrierLostException('protocol failure: $reason'), DshProtocolException(reason));
-    unawaited(_socket.close(4002, 'invalid Remote stream frame'));
+    _closeSocket(4002, 'invalid Remote stream frame');
   }
 
   void _send(Map<String, Object?> frame) {
+    if (_lost) return;
     if (_tracer case final trace?) trace(DshTraceEntry('out', 'mux', frame));
-    _socket.add(jsonEncode(frame));
+    final encoded = jsonEncode(frame);
+    try {
+      _socket.add(encoded);
+    } on Object catch (error) {
+      _lose(DshCarrierLostException('WebSocket send failed: $error'), null);
+      _closeSocket();
+    }
   }
 
   @override
@@ -319,7 +334,7 @@ class _WebSocketMuxLink implements DshMuxLink {
     _lost = true;
     final sub = _sub;
     _sub = null;
-    if (sub != null) unawaited(sub.cancel());
+    if (sub != null) unawaited(sub.cancel().catchError((Object _) {}));
     await _socket.close(code, reason);
   }
 }

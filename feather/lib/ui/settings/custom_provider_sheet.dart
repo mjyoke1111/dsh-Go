@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -5,18 +7,23 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../state/settings_state.dart';
 import '../../theme/feather_theme.dart';
 
-/// Opens the modal bottom sheet for configuring a custom `llm-pi-ai` provider.
-Future<void> showCustomProviderSheet(BuildContext context) {
+/// Opens the modal bottom sheet for configuring or editing a custom `llm-pi-ai` provider.
+Future<void> showCustomProviderSheet(
+  BuildContext context, {
+  ProviderProfile? existing,
+}) {
   return showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
-    builder: (_) => const CustomProviderSheet(),
+    builder: (_) => CustomProviderSheet(existing: existing),
   );
 }
 
 class CustomProviderSheet extends ConsumerStatefulWidget {
-  const CustomProviderSheet({super.key});
+  const CustomProviderSheet({super.key, this.existing});
+
+  final ProviderProfile? existing;
 
   @override
   ConsumerState<CustomProviderSheet> createState() => _CustomProviderSheetState();
@@ -30,12 +37,46 @@ class _CustomProviderSheetState extends ConsumerState<CustomProviderSheet> {
   final TextEditingController _manualModelController = TextEditingController();
 
   ProviderApi _api = ProviderApi.openaiCompletions;
+  bool _obscureApiKey = true;
   bool _discovering = false;
   bool _saving = false;
   String? _error;
 
   List<DiscoveredModel> _discovered = const [];
   final Map<String, ProviderModelSpec> _selectedModels = {};
+
+  bool get _isEditing => widget.existing != null;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncFromExisting(widget.existing);
+  }
+
+  @override
+  void didUpdateWidget(CustomProviderSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.existing != oldWidget.existing) {
+      _syncFromExisting(widget.existing);
+    }
+  }
+
+  void _syncFromExisting(ProviderProfile? existing) {
+    _routeController.text = existing?.route ?? '';
+    _nameController.text = existing?.displayName ?? '';
+    _baseUrlController.text = existing?.baseUrl ?? '';
+    _apiKeyController.clear();
+    _manualModelController.clear();
+    _api = ProviderApi.fromWire(existing?.api) ?? ProviderApi.openaiCompletions;
+    _discovered = const [];
+    _error = null;
+    _selectedModels.clear();
+    if (existing != null) {
+      for (final model in existing.models) {
+        _selectedModels[model.id] = model;
+      }
+    }
+  }
 
   @override
   void dispose() {
@@ -112,20 +153,33 @@ class _CustomProviderSheetState extends ConsumerState<CustomProviderSheet> {
       _error = null;
     });
     try {
+      final existing = widget.existing;
+      final existingKeyEnv = existing?.apiKeyEnv?.trim();
+      final effectiveApiKeyEnv = apiKey.isNotEmpty
+          ? ((existingKeyEnv != null && existingKeyEnv.isNotEmpty)
+                ? existingKeyEnv
+                : deriveProviderKeyRef(route))
+          : existingKeyEnv;
       final profile = ProviderProfile(
         route: route,
         displayName: name.isEmpty ? null : name,
         api: _api.wire,
         baseUrl: baseUrl,
-        apiKeyEnv: apiKey.isEmpty ? null : deriveProviderKeyRef(route),
+        apiKeyEnv: effectiveApiKeyEnv,
         models: _selectedModels.values.toList(growable: false),
+        headers: existing?.headers ?? const {},
+        modelOverrides: existing?.modelOverrides ?? const {},
+        defaultContextWindow: existing?.defaultContextWindow,
+        defaultMaxTokens: existing?.defaultMaxTokens,
+        defaultInput: existing?.defaultInput,
       );
       await ref.read(settingsProvider.notifier).saveCustomProvider(
         profile: profile,
         apiKey: apiKey.isEmpty ? null : apiKey,
       );
       if (!mounted) return;
-      Navigator.of(context).pop();
+      final nav = Navigator.of(context);
+      if (nav.canPop()) nav.pop();
     } catch (e) {
       if (mounted) setState(() => _error = 'Could not save provider: $e');
     } finally {
@@ -136,13 +190,32 @@ class _CustomProviderSheetState extends ConsumerState<CustomProviderSheet> {
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
+    final screenHeight = MediaQuery.sizeOf(context).height;
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
 
-    return Padding(
-      padding: EdgeInsets.only(bottom: bottomInset),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.88),
-        child: Column(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final ancestorConsumedInset =
+            constraints.hasBoundedHeight && constraints.maxHeight <= screenHeight - bottomInset + 1.0;
+        final effectiveBottomInset = ancestorConsumedInset
+            ? 0.0
+            : (constraints.hasBoundedHeight
+                ? math.min(bottomInset, math.max(0.0, constraints.maxHeight))
+                : bottomInset);
+        final usableHeight = constraints.hasBoundedHeight
+            ? math.max(0.0, constraints.maxHeight - effectiveBottomInset)
+            : math.max(0.0, screenHeight - bottomInset);
+        final preferredMax = math.min(usableHeight * 0.92, screenHeight * 0.88);
+        final sheetMaxHeight = math.min(
+          usableHeight,
+          math.max(math.min(180.0, usableHeight), preferredMax),
+        );
+
+        return Padding(
+          padding: EdgeInsets.only(bottom: effectiveBottomInset),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: sheetMaxHeight),
+            child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -150,8 +223,14 @@ class _CustomProviderSheetState extends ConsumerState<CustomProviderSheet> {
               padding: const EdgeInsets.fromLTRB(16, 14, 10, 12),
               child: Row(
                 children: [
-                  Text('Add Custom Provider', style: Theme.of(context).textTheme.titleMedium),
-                  const Spacer(),
+                  Expanded(
+                    child: Text(
+                      _isEditing ? 'Edit Custom Provider' : 'Add Custom Provider',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                  ),
                   IconButton(
                     tooltip: 'Close',
                     onPressed: () => Navigator.of(context).pop(),
@@ -172,6 +251,7 @@ class _CustomProviderSheetState extends ConsumerState<CustomProviderSheet> {
                         Expanded(
                           child: TextField(
                             controller: _routeController,
+                            enabled: !_isEditing,
                             autocorrect: false,
                             decoration: const InputDecoration(
                               labelText: 'Route ID',
@@ -194,19 +274,20 @@ class _CustomProviderSheetState extends ConsumerState<CustomProviderSheet> {
                     const SizedBox(height: 12),
                     DropdownButtonFormField<ProviderApi>(
                       initialValue: _api,
+                      isExpanded: true,
                       decoration: const InputDecoration(labelText: 'Protocol'),
                       items: const [
                         DropdownMenuItem(
                           value: ProviderApi.openaiCompletions,
-                          child: Text('openai-completions'),
+                          child: Text('openai-completions', overflow: TextOverflow.ellipsis),
                         ),
                         DropdownMenuItem(
                           value: ProviderApi.openaiResponses,
-                          child: Text('openai-responses'),
+                          child: Text('openai-responses', overflow: TextOverflow.ellipsis),
                         ),
                         DropdownMenuItem(
                           value: ProviderApi.anthropicMessages,
-                          child: Text('anthropic-messages'),
+                          child: Text('anthropic-messages', overflow: TextOverflow.ellipsis),
                         ),
                       ],
                       onChanged: (value) {
@@ -226,17 +307,29 @@ class _CustomProviderSheetState extends ConsumerState<CustomProviderSheet> {
                     const SizedBox(height: 12),
                     TextField(
                       controller: _apiKeyController,
-                      obscureText: true,
+                      obscureText: _obscureApiKey,
                       autocorrect: false,
                       enableSuggestions: false,
                       enableIMEPersonalizedLearning: false,
-                      decoration: const InputDecoration(
-                        labelText: 'API Key (optional)',
-                        hintText: 'sk-...',
+                      decoration: InputDecoration(
+                        labelText: _isEditing ? 'API Key (leave blank to keep existing)' : 'API Key (optional)',
+                        hintText: _isEditing ? 'Stored key preserved if left blank' : 'Optional provider API key',
+                        suffixIcon: IconButton(
+                          tooltip: _obscureApiKey ? 'Show API key' : 'Hide API key',
+                          onPressed: () => setState(() => _obscureApiKey = !_obscureApiKey),
+                          icon: Icon(
+                            _obscureApiKey ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+                            size: 18,
+                          ),
+                        ),
                       ),
                     ),
                     const SizedBox(height: 12),
-                    Row(
+                    Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 10,
+                      runSpacing: 6,
                       children: [
                         OutlinedButton.icon(
                           onPressed: _discovering ? null : _fetchModels,
@@ -248,13 +341,9 @@ class _CustomProviderSheetState extends ConsumerState<CustomProviderSheet> {
                               : const Icon(Icons.cloud_download_outlined, size: 16),
                           label: const Text('Fetch Models'),
                         ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            '${_selectedModels.length} selected',
-                            textAlign: TextAlign.end,
-                            style: TextStyle(fontSize: 12.5, color: c.inkSecondary),
-                          ),
+                        Text(
+                          '${_selectedModels.length} selected',
+                          style: TextStyle(fontSize: 12.5, color: c.inkSecondary),
                         ),
                       ],
                     ),
@@ -346,11 +435,29 @@ class _CustomProviderSheetState extends ConsumerState<CustomProviderSheet> {
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  Text(id, style: FeatherStyle.mono(fontSize: 11.5, color: c.ink)),
+                                  Flexible(
+                                    child: Text(
+                                      id,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: FeatherStyle.mono(fontSize: 11.5, color: c.ink),
+                                    ),
+                                  ),
                                   const SizedBox(width: 4),
-                                  InkWell(
-                                    onTap: () => setState(() => _selectedModels.remove(id)),
-                                    child: Icon(Icons.close_rounded, size: 14, color: c.inkMuted),
+                                  Tooltip(
+                                    message: 'Remove $id',
+                                    child: Semantics(
+                                      button: true,
+                                      label: 'Remove $id',
+                                      child: InkWell(
+                                        onTap: () => setState(() => _selectedModels.remove(id)),
+                                        borderRadius: BorderRadius.circular(10),
+                                        child: Padding(
+                                          padding: const EdgeInsets.all(2),
+                                          child: Icon(Icons.close_rounded, size: 14, color: c.inkMuted),
+                                        ),
+                                      ),
+                                    ),
                                   ),
                                 ],
                               ),
@@ -373,7 +480,7 @@ class _CustomProviderSheetState extends ConsumerState<CustomProviderSheet> {
                                 color: Theme.of(context).colorScheme.onPrimary,
                               ),
                             )
-                          : const Text('Save Provider'),
+                          : Text(_isEditing ? 'Save Changes' : 'Save Provider'),
                     ),
                   ],
                 ),
@@ -381,7 +488,9 @@ class _CustomProviderSheetState extends ConsumerState<CustomProviderSheet> {
             ),
           ],
         ),
-      ),
+          ),
+        );
+      },
     );
   }
 }

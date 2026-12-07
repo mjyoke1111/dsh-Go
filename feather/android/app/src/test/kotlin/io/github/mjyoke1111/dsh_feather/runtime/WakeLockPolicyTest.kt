@@ -113,4 +113,51 @@ class WakeLockPolicyTest {
         assertFalse(policy.turnRunning)
         assertEquals(1, releases)
     }
+
+    @Test
+    fun renewsWakeLockWhenNearingExpirationDuringLongTurns() {
+        var nowMs = 1_000L
+        var acquires = 0
+        var renews = 0
+        var releases = 0
+        val policy = WakeLockPolicy(
+            onAcquire = { acquires++ },
+            onRelease = { releases++ },
+            onRenew = { renews++ },
+            renewThresholdMs = WakeLockPolicy.DEFAULT_RENEW_THRESHOLD_MS,
+            clockMs = { nowMs },
+        )
+
+        assertFalse(policy.renewIfNeeded())
+        policy.setEngineRunning(true)
+        policy.setTurnRunning(true)
+        assertEquals(1, acquires)
+        assertEquals(0, renews)
+
+        // Before threshold (19 min): neither setTurnRunning(true) nor renewIfNeeded() renews.
+        nowMs += 19L * 60L * 1000L
+        assertTrue(policy.setTurnRunning(true))
+        assertFalse(policy.renewIfNeeded())
+        assertEquals(1, acquires)
+        assertEquals(0, renews)
+
+        // At threshold (20 min): renewIfNeeded() renews once and resets window.
+        nowMs += 1L * 60L * 1000L
+        assertTrue(policy.renewIfNeeded())
+        assertEquals(1, renews)
+        assertFalse(policy.renewIfNeeded())
+        assertEquals(1, renews)
+
+        // Another 25 min later (45 min total turn): setTurnRunning(true) also renews cleanly.
+        nowMs += 25L * 60L * 1000L
+        assertTrue(policy.setTurnRunning(true))
+        assertEquals(2, renews)
+
+        // After turn stops, renewIfNeeded() does nothing.
+        policy.setTurnRunning(false)
+        assertEquals(1, releases)
+        nowMs += 30L * 60L * 1000L
+        assertFalse(policy.renewIfNeeded())
+        assertEquals(2, renews)
+    }
 }

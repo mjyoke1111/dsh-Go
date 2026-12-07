@@ -218,7 +218,11 @@ class FeatherSshTunnel {
       }
     }
 
-    final nonEmptyPassword = password != null && password.isNotEmpty ? password : null;
+    final hasPrivateKey = trimmedKey != null && trimmedKey.isNotEmpty;
+    // When authenticating with a private key, `password` is strictly the local
+    // PEM passphrase and must NEVER be sent to the remote server as a login
+    // password or keyboard-interactive response.
+    final loginPassword = !hasPrivateKey && password != null && password.isNotEmpty ? password : null;
     StateError? hostKeyMismatchError;
 
     try {
@@ -234,9 +238,9 @@ class FeatherSshTunnel {
         sshSocket,
         username: trimmedUser,
         identities: identities,
-        onPasswordRequest: nonEmptyPassword != null ? () => nonEmptyPassword : null,
-        onUserInfoRequest: nonEmptyPassword != null
-            ? (request) => List<String>.filled(request.prompts.length, nonEmptyPassword)
+        onPasswordRequest: loginPassword != null ? () => loginPassword : null,
+        onUserInfoRequest: loginPassword != null
+            ? (request) => List<String>.filled(request.prompts.length, loginPassword)
             : null,
         onVerifyHostKey: prefs == null
             ? null
@@ -307,6 +311,7 @@ class FeatherSshTunnel {
     var pairClosed = false;
     var localEnded = false;
     var remoteEnded = false;
+    var localWriteClosed = false;
 
     void closePair() {
       if (pairClosed) return;
@@ -324,6 +329,14 @@ class FeatherSshTunnel {
       } on Object {
         // Channel already closed.
       }
+    }
+
+    void finishGracefullyIfDone() {
+      if (pairClosed || !localEnded || !remoteEnded || !localWriteClosed) return;
+      pairClosed = true;
+      _activeClosers.remove(closePair);
+      unawaited(_ignoreError(localToRemote?.cancel()));
+      unawaited(_ignoreError(remoteToLocal?.cancel()));
     }
 
     _activeClosers.add(closePair);
@@ -398,8 +411,19 @@ class FeatherSshTunnel {
         onError: (Object _) => closePair(),
         onDone: () {
           localEnded = true;
-          unawaited(_ignoreError(activeChannel.sink.close()));
-          if (remoteEnded) closePair();
+          Future<void> closeRemote() async {
+            try {
+              await activeChannel.flush();
+              if (pairClosed) return;
+              await activeChannel.sink.close();
+              if (pairClosed) return;
+              finishGracefullyIfDone();
+            } on Object {
+              closePair();
+            }
+          }
+
+          unawaited(closeRemote());
         },
         cancelOnError: true,
       );
@@ -436,16 +460,45 @@ class FeatherSshTunnel {
         onError: (Object _) => closePair(),
         onDone: () {
           remoteEnded = true;
-          unawaited(
-            _ignoreError(localSocket.close()).whenComplete(() {
-              if (localEnded) closePair();
-            }),
-          );
+          Future<void> closeLocal() async {
+            try {
+              await localSocket.flush();
+              if (pairClosed) return;
+              await localSocket.close();
+              if (pairClosed) return;
+              localWriteClosed = true;
+              finishGracefullyIfDone();
+            } on Object {
+              closePair();
+            }
+          }
+
+          unawaited(closeLocal());
         },
         cancelOnError: true,
       );
 
-      unawaited(activeChannel.done.whenComplete(closePair));
+      // Avoid immediate TCP RST (`localSocket.destroy()`) on normal SSH channel
+      // EOF while `remoteToLocal` is still draining/flushing buffered bytes.
+      unawaited(
+        activeChannel.done.then(
+          (_) {
+            if (pairClosed) return;
+            if (remoteEnded && localEnded && localWriteClosed) {
+              finishGracefullyIfDone();
+            } else if (remoteEnded && localWriteClosed) {
+              unawaited(_ignoreError(activeChannel.sink.close()));
+            }
+          },
+          onError: (Object _) => closePair(),
+        ),
+      );
+      unawaited(
+        localSocket.done.then(
+          (_) => finishGracefullyIfDone(),
+          onError: (Object _) => closePair(),
+        ),
+      );
     } on Object {
       closePair();
     }

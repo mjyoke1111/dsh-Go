@@ -24,7 +24,9 @@ import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermission
 import java.security.MessageDigest
+import java.util.EnumSet
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -60,7 +62,10 @@ class FeatherRuntimeDownloader(
     private val segmentedThresholdBytes: Long = DEFAULT_SEGMENTED_THRESHOLD_BYTES,
     private val segmentSizeBytes: Long = DEFAULT_SEGMENT_SIZE_BYTES,
     private val maxSegmentWorkers: Int = DEFAULT_MAX_SEGMENT_WORKERS,
+    private val maxRetries: Int = DEFAULT_MAX_RETRIES,
+    private val retryBaseDelayMs: Long = DEFAULT_RETRY_BASE_DELAY_MS,
 ) {
+    private class HttpStatusException(val statusCode: Int, message: String) : IOException(message)
     /**
      * Full on-demand install pipeline:
      * 1. Download & verify `manifest.json`
@@ -80,10 +85,12 @@ class FeatherRuntimeDownloader(
     ): FeatherManifest {
         val baseDir = runtimeDir(context).apply { mkdirs() }
         val staging = File(baseDir, "staging")
+        val retired = File(baseDir, "rootfs.old")
         val manifestTemp = File(baseDir, "manifest.json.download")
         var archiveFile: File? = null
 
         deleteRecursivelySafely(staging)
+        deleteRecursivelySafely(retired)
         manifestTemp.delete()
 
         try {
@@ -420,34 +427,93 @@ class FeatherRuntimeDownloader(
         isCancelled: () -> Boolean,
         activeConnections: MutableSet<HttpURLConnection>,
     ): ProbeResult? {
-        if (isCancelled()) throw IOException("Installation cancelled")
-        // 1. Try lightweight HEAD request first.
-        val headResult = runCatching {
+        val attempts = maxRetries.coerceAtLeast(1)
+        var lastError: Throwable? = null
+        for (attempt in 0 until attempts) {
+            if (isCancelled()) throw IOException("Installation cancelled")
+            // 1. Try lightweight HEAD request first.
+            val headResult = runCatching {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = openWithRedirects(
+                        initialUrl = urlString,
+                        method = "HEAD",
+                        allowStatusCodes = setOf(405, 501),
+                        isCancelled = isCancelled,
+                        activeConnections = activeConnections,
+                    )
+                    val code = conn.responseCode
+                    if (code in 200..299) {
+                        val total = conn.contentLengthLong
+                        val acceptRanges = conn.getHeaderField("Accept-Ranges")
+                        val etag = conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() }
+                        val finalUrl = conn.url.toString()
+                        if (total > 0L && acceptRanges?.equals("bytes", ignoreCase = true) == true) {
+                            return@runCatching ProbeResult(
+                                resolvedUrl = finalUrl,
+                                totalBytes = total,
+                                etag = etag,
+                                supportsRanges = true,
+                            )
+                        }
+                    }
+                    null
+                } finally {
+                    if (conn != null) {
+                        activeConnections.remove(conn)
+                        conn.disconnect()
+                    }
+                }
+            }
+            val headErr = headResult.exceptionOrNull()
+            if (headErr != null && isFatalSecurityOrCancelError(headErr, isCancelled)) {
+                throw headErr
+            }
+            headResult.getOrNull()?.let { return it }
+
+            if (isCancelled()) throw IOException("Installation cancelled")
+            // 2. Fallback to GET Range: bytes=0-0 for servers that reject HEAD or omit Accept-Ranges on HEAD.
             var conn: HttpURLConnection? = null
             try {
                 conn = openWithRedirects(
                     initialUrl = urlString,
-                    method = "HEAD",
-                    allowStatusCodes = setOf(405, 501),
+                    method = "GET",
+                    rangeHeader = "bytes=0-0",
                     isCancelled = isCancelled,
                     activeConnections = activeConnections,
                 )
                 val code = conn.responseCode
-                if (code in 200..299) {
-                    val total = conn.contentLengthLong
-                    val acceptRanges = conn.getHeaderField("Accept-Ranges")
-                    val etag = conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() }
-                    val finalUrl = conn.url.toString()
-                    if (total > 0L && acceptRanges?.equals("bytes", ignoreCase = true) == true) {
-                        return@runCatching ProbeResult(
+                val etag = conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() }
+                val finalUrl = conn.url.toString()
+                if (code == HttpURLConnection.HTTP_PARTIAL) {
+                    val parsed = parseContentRange(conn.getHeaderField("Content-Range"))
+                    runCatching { conn.inputStream.use { it.read() } }
+                    if (parsed != null && parsed.start == 0L && parsed.end == 0L &&
+                        parsed.totalLength != null && parsed.totalLength > 0L
+                    ) {
+                        return ProbeResult(
                             resolvedUrl = finalUrl,
-                            totalBytes = total,
+                            totalBytes = parsed.totalLength,
                             etag = etag,
                             supportsRanges = true,
                         )
                     }
+                    return null
                 }
-                null
+                return ProbeResult(
+                    resolvedUrl = finalUrl,
+                    totalBytes = conn.contentLengthLong.coerceAtLeast(0L),
+                    etag = etag,
+                    supportsRanges = false,
+                )
+            } catch (e: Throwable) {
+                lastError = e
+                if (isNonRetryableDownloadError(e, isCancelled)) {
+                    throw e
+                }
+                if (attempt + 1 < attempts) {
+                    sleepBackoff(attempt, isCancelled)
+                }
             } finally {
                 if (conn != null) {
                     activeConnections.remove(conn)
@@ -455,53 +521,7 @@ class FeatherRuntimeDownloader(
                 }
             }
         }
-        val headErr = headResult.exceptionOrNull()
-        if (headErr != null && isFatalSecurityOrCancelError(headErr, isCancelled)) {
-            throw headErr
-        }
-        headResult.getOrNull()?.let { return it }
-
-        if (isCancelled()) throw IOException("Installation cancelled")
-        // 2. Fallback to GET Range: bytes=0-0 for servers that reject HEAD or omit Accept-Ranges on HEAD.
-        var conn: HttpURLConnection? = null
-        try {
-            conn = openWithRedirects(
-                initialUrl = urlString,
-                method = "GET",
-                rangeHeader = "bytes=0-0",
-                isCancelled = isCancelled,
-                activeConnections = activeConnections,
-            )
-            val code = conn.responseCode
-            val etag = conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() }
-            val finalUrl = conn.url.toString()
-            if (code == HttpURLConnection.HTTP_PARTIAL) {
-                val parsed = parseContentRange(conn.getHeaderField("Content-Range"))
-                runCatching { conn.inputStream.use { it.read() } }
-                if (parsed != null && parsed.start == 0L && parsed.end == 0L &&
-                    parsed.totalLength != null && parsed.totalLength > 0L
-                ) {
-                    return ProbeResult(
-                        resolvedUrl = finalUrl,
-                        totalBytes = parsed.totalLength,
-                        etag = etag,
-                        supportsRanges = true,
-                    )
-                }
-                return null
-            }
-            return ProbeResult(
-                resolvedUrl = finalUrl,
-                totalBytes = conn.contentLengthLong.coerceAtLeast(0L),
-                etag = etag,
-                supportsRanges = false,
-            )
-        } finally {
-            if (conn != null) {
-                activeConnections.remove(conn)
-                conn.disconnect()
-            }
-        }
+        throw lastError ?: IOException("Failed probing segmented download target: $urlString")
     }
 
     private fun isFatalSecurityOrCancelError(e: Throwable, isCancelled: () -> Boolean): Boolean {
@@ -510,6 +530,18 @@ class FeatherRuntimeDownloader(
         return msg.contains("HTTPS to HTTP", ignoreCase = true) ||
             msg.contains("unsupported scheme", ignoreCase = true) ||
             msg.contains("Installation cancelled", ignoreCase = true)
+    }
+
+    private fun isNonRetryableDownloadError(e: Throwable, isCancelled: () -> Boolean): Boolean {
+        if (isFatalSecurityOrCancelError(e, isCancelled)) return true
+        if (e is HttpStatusException && e.statusCode in 400..499 && e.statusCode != 408 && e.statusCode != 429) {
+            return true
+        }
+        val msg = e.message.orEmpty()
+        return msg.contains("Checksum mismatch", ignoreCase = true) ||
+            msg.contains("Content-Range", ignoreCase = true) ||
+            msg.contains("Too many redirects", ignoreCase = true) ||
+            msg.contains("redirect missing Location", ignoreCase = true)
     }
 
     private fun downloadSegmented(
@@ -810,9 +842,10 @@ class FeatherRuntimeDownloader(
         val start = chunkIdx.toLong() * chunkSize
         val end = minOf(start + chunkSize - 1L, totalBytes - 1L)
         val expectedLen = end - start + 1L
+        val attempts = maxRetries.coerceAtLeast(1)
         var lastError: Throwable? = null
 
-        for (attempt in 0 until MAX_CHUNK_RETRIES) {
+        for (attempt in 0 until attempts) {
             if (aborted.get() || isCancelled()) throw IOException("Installation cancelled")
             val urlUsed = currentUrl.get()
             var countedBytes = 0L
@@ -837,15 +870,19 @@ class FeatherRuntimeDownloader(
                     // Re-resolve initialUrl once under lock (e.g. GitHub Release -> Azure Blob SAS expiry).
                     synchronized(resolveLock) {
                         if (currentUrl.get() == urlUsed && !aborted.get() && !isCancelled()) {
-                            val refreshed = probeSegmentedTarget(initialUrl, isCancelled, activeConnections)
+                            val refreshed = probeSegmentedTarget(
+                                initialUrl,
+                                { aborted.get() || isCancelled() },
+                                activeConnections,
+                            )
                             if (refreshed != null && refreshed.supportsRanges && refreshed.totalBytes == totalBytes) {
                                 currentUrl.set(refreshed.resolvedUrl)
                             }
                         }
                     }
                     lastError = IOException("HTTP $code downloading chunk $chunkIdx from $urlUsed")
-                    if (attempt + 1 < MAX_CHUNK_RETRIES) {
-                        sleepBackoff(attempt)
+                    if (attempt + 1 < attempts) {
+                        sleepBackoff(attempt) { aborted.get() || isCancelled() }
                         continue
                     }
                     throw lastError
@@ -902,11 +939,11 @@ class FeatherRuntimeDownloader(
                     totalDownloaded.addAndGet(-countedBytes)
                 }
                 lastError = e
-                if (aborted.get() || isCancelled() || isFatalSecurityOrCancelError(e, isCancelled)) {
+                if (aborted.get() || isNonRetryableDownloadError(e, isCancelled)) {
                     throw e
                 }
-                if (attempt + 1 < MAX_CHUNK_RETRIES) {
-                    sleepBackoff(attempt)
+                if (attempt + 1 < attempts) {
+                    sleepBackoff(attempt) { aborted.get() || isCancelled() }
                 }
             } finally {
                 if (conn != null) {
@@ -918,14 +955,26 @@ class FeatherRuntimeDownloader(
         throw lastError ?: IOException("Failed downloading chunk $chunkIdx")
     }
 
-    private fun sleepBackoff(attempt: Int) {
-        val delayMs = RETRY_BASE_DELAY_MS * (1L shl attempt)
-        try {
-            Thread.sleep(delayMs)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw IOException("Installation cancelled")
+    private fun sleepBackoff(attempt: Int, isCancelled: () -> Boolean) {
+        val base = retryBaseDelayMs.coerceAtLeast(0L)
+        if (base == 0L) {
+            if (isCancelled()) throw IOException("Installation cancelled")
+            return
         }
+        val shift = attempt.coerceIn(0, 10)
+        var remaining = minOf(base * (1L shl shift), MAX_RETRY_DELAY_MS)
+        while (remaining > 0L) {
+            if (isCancelled()) throw IOException("Installation cancelled")
+            val step = minOf(remaining, CANCEL_POLL_MS)
+            try {
+                Thread.sleep(step)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw IOException("Installation cancelled")
+            }
+            remaining -= step
+        }
+        if (isCancelled()) throw IOException("Installation cancelled")
     }
 
     private fun downloadSingleStream(
@@ -939,6 +988,8 @@ class FeatherRuntimeDownloader(
         resumable: Boolean,
         activeConnections: MutableSet<HttpURLConnection>,
     ) {
+        val attempts = maxRetries.coerceAtLeast(1)
+        var retryAttempt = 0
         var allowResume = resumable
         while (true) {
             if (isCancelled()) throw IOException("Installation cancelled")
@@ -1059,8 +1110,14 @@ class FeatherRuntimeDownloader(
                 moveAtomically(partFile, targetFile)
                 return
             } catch (e: Throwable) {
+                val canRetry = !isNonRetryableDownloadError(e, isCancelled) && retryAttempt + 1 < attempts
                 if (deletePartOnError) {
                     partFile.delete()
+                }
+                if (canRetry) {
+                    sleepBackoff(retryAttempt, isCancelled)
+                    retryAttempt++
+                    continue
                 }
                 throw e
             } finally {
@@ -1124,7 +1181,7 @@ class FeatherRuntimeDownloader(
                         val message = runCatching { conn.responseMessage }.getOrNull().orEmpty()
                         activeConnections?.remove(conn)
                         conn.disconnect()
-                        throw IOException("HTTP $code $message downloading $current".trim())
+                        throw HttpStatusException(code, "HTTP $code $message downloading $current".trim())
                     }
                 }
             } catch (e: Throwable) {
@@ -1444,7 +1501,7 @@ class FeatherRuntimeDownloader(
 
         runCatching { manifestBackup.delete() }
         FeatherLaunch.clearPreparedDirectCache()
-        if (movedRootfsToRetired) {
+        if (Files.exists(retired.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             deleteRecursivelySafely(retired)
         }
     }
@@ -1479,8 +1536,9 @@ class FeatherRuntimeDownloader(
         private const val EXTRACT_PROGRESS_INTERVAL_BYTES = 512L * 1024L
         private const val DEFAULT_UNCOMPRESSED_BYTES = 780L * 1024L * 1024L
         private const val MAX_REDIRECTS = 10
-        private const val MAX_CHUNK_RETRIES = 3
-        private const val RETRY_BASE_DELAY_MS = 250L
+        const val DEFAULT_MAX_RETRIES = 5
+        const val DEFAULT_RETRY_BASE_DELAY_MS = 650L
+        private const val MAX_RETRY_DELAY_MS = 5_200L
         private const val CANCEL_POLL_MS = 100L
         private const val CONNECT_TIMEOUT_MS = 30_000
         private const val READ_TIMEOUT_MS = 60_000
@@ -1726,7 +1784,7 @@ class FeatherRuntimeDownloader(
             }
         }
 
-        /** Recursive deletion that never follows symlinks and copes with read-only directories. */
+        /** Recursive deletion that never follows symlinks and copes with unreadable/read-only directories. */
         fun deleteRecursivelySafely(file: File) {
             val isSymlink = try {
                 OsConstants.S_ISLNK(Os.lstat(file.path).st_mode)
@@ -1737,10 +1795,27 @@ class FeatherRuntimeDownloader(
                 file.delete()
                 return
             }
-            if (file.isDirectory) {
-                if (!file.canWrite()) {
-                    runCatching { Os.chmod(file.path, 0x1C0) } // 0700
-                    file.setWritable(true)
+            if (Files.isDirectory(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                if (!file.canRead() || !file.canWrite() || !file.canExecute()) {
+                    val osChmodOk = runCatching {
+                        Os.chmod(file.path, 0x1C0) // 0700
+                        true
+                    }.getOrDefault(false)
+                    if (!osChmodOk) {
+                        runCatching {
+                            Files.setPosixFilePermissions(
+                                file.toPath(),
+                                EnumSet.of(
+                                    PosixFilePermission.OWNER_READ,
+                                    PosixFilePermission.OWNER_WRITE,
+                                    PosixFilePermission.OWNER_EXECUTE,
+                                ),
+                            )
+                        }
+                        file.setReadable(true, true)
+                        file.setWritable(true, true)
+                        file.setExecutable(true, true)
+                    }
                 }
                 file.listFiles()?.forEach { deleteRecursivelySafely(it) }
             }

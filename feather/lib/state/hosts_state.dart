@@ -279,6 +279,10 @@ class _PreservedEncryptedSecrets {
 class HostsController extends Notifier<HostsState> {
   static const _hostsPrefsKey = 'feather.hosts.v1';
   static const _activeHostPrefsKey = 'feather.active_host_id.v1';
+  static const _fieldToken = 'token';
+  static const _fieldRemoteToken = 'remoteToken';
+  static const _fieldSshPassword = 'sshPassword';
+  static const _fieldSshPrivateKey = 'sshPrivateKey';
 
   int _generation = 0;
   int _persistGen = 0;
@@ -288,17 +292,30 @@ class HostsController extends Notifier<HostsState> {
   /// clobbers or wipes their persisted encrypted credentials.
   final Map<String, _PreservedEncryptedSecrets> _preservedEncryptedSecrets = {};
 
+  /// Secret field names still holding raw disk ciphertexts awaiting cold-start
+  /// hydration, keyed by host ID. Distinguishes unhydrated disk ciphertexts
+  /// from hydrated or newly entered user plaintexts that happen to start with
+  /// [FeatherSecureStorage.encryptedPrefix].
+  final Map<String, Set<String>> _unhydratedSecretFields = {};
+
   @override
   HostsState build() {
     final prefs = ref.watch(sharedPreferencesProvider);
     final gen = ++_generation;
     _preservedEncryptedSecrets.clear();
+    _unhydratedSecretFields.clear();
     final remotes = _decodeHosts(prefs.getString(_hostsPrefsKey));
+    for (final host in remotes) {
+      final encryptedFields = _encryptedFieldNames(host);
+      if (encryptedFields.isNotEmpty) {
+        _unhydratedSecretFields[host.id] = encryptedFields;
+      }
+    }
     final hosts = List<HostProfile>.unmodifiable([HostProfile.local, ...remotes]);
     final savedActiveId = prefs.getString(_activeHostPrefsKey) ?? HostProfile.localId;
     final activeId = hosts.any((h) => h.id == savedActiveId) ? savedActiveId : HostProfile.localId;
 
-    final hasEncrypted = remotes.any((h) => h.hasEncryptedSecrets);
+    final hasEncrypted = _unhydratedSecretFields.isNotEmpty;
     final hasPlaintext = remotes.any((h) => h.hasPlaintextSecrets);
 
     ref.onDispose(() {
@@ -334,70 +351,189 @@ class HostsController extends Notifier<HostsState> {
     if (profile.isLocal || profile.id == HostProfile.localId || profile.id.trim().isEmpty) {
       return;
     }
-    _generation++;
-    final existingPreserved = _preservedEncryptedSecrets[profile.id];
-    if (existingPreserved != null) {
-      final reconciled = _reconcilePreservedOnSave(profile, existingPreserved);
-      if (reconciled.isEmpty) {
-        _preservedEncryptedSecrets.remove(profile.id);
+    final sanitized = _scrubTokenFromProfile(profile);
+    final storage = ref.read(secureStorageProvider);
+
+    late List<HostProfile> remotes;
+    late List<HostProfile> encryptedRemotes;
+    late Map<String, _PreservedEncryptedSecrets> nextPreservedById;
+    late Map<String, Set<String>> nextUnhydratedById;
+
+    while (true) {
+      final startGen = _generation;
+      final startHosts = state.hosts;
+
+      remotes = [
+        for (final existing in startHosts)
+          if (!existing.isLocal && existing.id != HostProfile.localId) existing,
+      ];
+      final index = remotes.indexWhere((h) => h.id == sanitized.id);
+      final existingHost = index >= 0 ? remotes[index] : null;
+      if (index >= 0) {
+        remotes[index] = sanitized;
       } else {
-        _preservedEncryptedSecrets[profile.id] = reconciled;
+        remotes.add(sanitized);
+      }
+
+      nextPreservedById = Map<String, _PreservedEncryptedSecrets>.of(_preservedEncryptedSecrets);
+      final existingPreserved = nextPreservedById[sanitized.id];
+      if (existingPreserved != null) {
+        final reconciled = _reconcilePreservedOnSave(sanitized, existingPreserved);
+        if (reconciled.isEmpty) {
+          nextPreservedById.remove(sanitized.id);
+        } else {
+          nextPreservedById[sanitized.id] = reconciled;
+        }
+      }
+
+      nextUnhydratedById = <String, Set<String>>{
+        for (final entry in _unhydratedSecretFields.entries)
+          entry.key: Set<String>.of(entry.value),
+      };
+      final existingUnhydrated = nextUnhydratedById[sanitized.id];
+      if (existingUnhydrated != null) {
+        final reconciledUnhydrated = _reconcileUnhydratedOnSave(
+          sanitized,
+          existingHost,
+          existingUnhydrated,
+        );
+        if (reconciledUnhydrated.isEmpty) {
+          nextUnhydratedById.remove(sanitized.id);
+        } else {
+          nextUnhydratedById[sanitized.id] = reconciledUnhydrated;
+        }
+      }
+
+      // Pre-encrypt ALL remote hosts BEFORE mutating state or SharedPreferences
+      // so a Keystore PlatformException for any host fails closed without
+      // clobbering state or persisting plaintext credentials.
+      encryptedRemotes = await _encryptRemotes(
+        remotes,
+        storage,
+        preservedById: nextPreservedById,
+        unhydratedById: nextUnhydratedById,
+      );
+      if (!ref.mounted) return;
+      if (startGen == _generation && identical(state.hosts, startHosts)) {
+        break;
       }
     }
-    final remotes = [
-      for (final existing in state.hosts)
-        if (!existing.isLocal && existing.id != HostProfile.localId) existing,
-    ];
-    final index = remotes.indexWhere((h) => h.id == profile.id);
-    if (index >= 0) {
-      remotes[index] = profile;
-    } else {
-      remotes.add(profile);
-    }
+
+    final encoded = jsonEncode([for (final host in encryptedRemotes) host.toJson()]);
+    final gen = ++_generation;
+    ++_persistGen;
+    _preservedEncryptedSecrets
+      ..clear()
+      ..addAll(nextPreservedById);
+    _unhydratedSecretFields
+      ..clear()
+      ..addAll(nextUnhydratedById);
+    final stillNeedsHydration = _unhydratedSecretFields.isNotEmpty;
     state = HostsState(
       hosts: List<HostProfile>.unmodifiable([HostProfile.local, ...remotes]),
       activeHostId: state.activeHostId,
-      secretsHydrated: true,
+      secretsHydrated: !stillNeedsHydration,
       failedDecryptHostIds: Set<String>.unmodifiable(_preservedEncryptedSecrets.keys),
     );
-    await _persistRemotes(remotes, ++_persistGen);
+    await ref.read(sharedPreferencesProvider).setString(_hostsPrefsKey, encoded);
+    if (stillNeedsHydration && ref.mounted && gen == _generation) {
+      unawaited(_hydrateAndMigrateSecrets(remotes, gen));
+    }
   }
 
   Future<void> removeHost(String id) async {
     if (id == HostProfile.localId) return;
-    _generation++;
-    _preservedEncryptedSecrets.remove(id);
-    final remotes = [
-      for (final existing in state.hosts)
-        if (!existing.isLocal && existing.id != HostProfile.localId && existing.id != id) existing,
-    ];
+    final storage = ref.read(secureStorageProvider);
+
+    late List<HostProfile> remotes;
+    late List<HostProfile> encryptedRemotes;
+    late Map<String, _PreservedEncryptedSecrets> nextPreservedById;
+    late Map<String, Set<String>> nextUnhydratedById;
+
+    while (true) {
+      final startGen = _generation;
+      final startHosts = state.hosts;
+
+      remotes = [
+        for (final existing in startHosts)
+          if (!existing.isLocal && existing.id != HostProfile.localId && existing.id != id) existing,
+      ];
+      nextPreservedById = Map<String, _PreservedEncryptedSecrets>.of(_preservedEncryptedSecrets)
+        ..remove(id);
+      nextUnhydratedById = <String, Set<String>>{
+        for (final entry in _unhydratedSecretFields.entries)
+          if (entry.key != id) entry.key: Set<String>.of(entry.value),
+      };
+
+      // Pre-encrypt ALL remaining remote hosts BEFORE mutating state or
+      // SharedPreferences so a Keystore PlatformException for any sibling host
+      // leaves state and disk consistent and unchanged.
+      encryptedRemotes = await _encryptRemotes(
+        remotes,
+        storage,
+        preservedById: nextPreservedById,
+        unhydratedById: nextUnhydratedById,
+      );
+      if (!ref.mounted) return;
+      if (startGen == _generation && identical(state.hosts, startHosts)) {
+        break;
+      }
+    }
+
+    final encoded = jsonEncode([for (final host in encryptedRemotes) host.toJson()]);
+    final gen = ++_generation;
+    ++_persistGen;
+    _preservedEncryptedSecrets
+      ..clear()
+      ..addAll(nextPreservedById);
+    _unhydratedSecretFields
+      ..clear()
+      ..addAll(nextUnhydratedById);
     final previousActive = state.activeHostId;
     final nextActive = previousActive == id ? HostProfile.localId : previousActive;
+    final stillNeedsHydration = _unhydratedSecretFields.isNotEmpty;
     state = HostsState(
       hosts: List<HostProfile>.unmodifiable([HostProfile.local, ...remotes]),
       activeHostId: nextActive,
-      secretsHydrated: true,
+      secretsHydrated: !stillNeedsHydration,
       failedDecryptHostIds: Set<String>.unmodifiable(_preservedEncryptedSecrets.keys),
     );
     final prefs = ref.read(sharedPreferencesProvider);
-    await _persistRemotes(remotes, ++_persistGen);
+    await prefs.setString(_hostsPrefsKey, encoded);
     if (previousActive == id) {
       await prefs.setString(_activeHostPrefsKey, nextActive);
+    }
+    if (stillNeedsHydration && ref.mounted && gen == _generation) {
+      unawaited(_hydrateAndMigrateSecrets(remotes, gen));
     }
   }
 
   Future<void> _hydrateAndMigrateSecrets(List<HostProfile> storedRemotes, int gen) async {
     final storage = ref.read(secureStorageProvider);
+    final unhydratedSnapshot = <String, Set<String>>{
+      for (final entry in _unhydratedSecretFields.entries)
+        entry.key: Set<String>.of(entry.value),
+    };
     var needsMigration = false;
     final decryptedRemotes = <HostProfile>[];
     final preservedByHost = <String, _PreservedEncryptedSecrets>{};
 
     try {
       for (final host in storedRemotes) {
-        if (host.hasPlaintextSecrets) {
+        final unhydrated = unhydratedSnapshot[host.id] ?? const <String>{};
+        bool isPlaintextField(String field, String? value) =>
+            value != null && value.isNotEmpty && !unhydrated.contains(field);
+        if (isPlaintextField(_fieldToken, host.token) ||
+            isPlaintextField(_fieldRemoteToken, host.remoteToken) ||
+            isPlaintextField(_fieldSshPassword, host.sshPassword) ||
+            isPlaintextField(_fieldSshPrivateKey, host.sshPrivateKey)) {
           needsMigration = true;
         }
-        if (!host.hasEncryptedSecrets) {
+        if (unhydrated.isEmpty) {
+          final existingPreserved = _preservedEncryptedSecrets[host.id];
+          if (existingPreserved != null && !existingPreserved.isEmpty) {
+            preservedByHost[host.id] = existingPreserved;
+          }
           decryptedRemotes.add(host);
           continue;
         }
@@ -406,27 +542,38 @@ class HostsController extends Notifier<HostsState> {
         final storedSshPassword = host.sshPassword;
         final storedSshPrivateKey = host.sshPrivateKey;
 
-        final (decToken, decRemoteToken, decSshPassword, decSshPrivateKey) = await (
-          storage.decryptNullable(storedToken),
-          storage.decryptNullable(storedRemoteToken),
-          storage.decryptNullable(storedSshPassword),
-          storage.decryptNullable(storedSshPrivateKey),
-        ).wait;
+        final encToken = unhydrated.contains(_fieldToken) && FeatherSecureStorage.isEncrypted(storedToken);
+        final encSshPassword =
+            unhydrated.contains(_fieldSshPassword) && FeatherSecureStorage.isEncrypted(storedSshPassword);
+        final encSshPrivateKey =
+            unhydrated.contains(_fieldSshPrivateKey) && FeatherSecureStorage.isEncrypted(storedSshPrivateKey);
+        final encRemoteToken =
+            unhydrated.contains(_fieldRemoteToken) && FeatherSecureStorage.isEncrypted(storedRemoteToken);
+
+        final results = await Future.wait<String?>(<Future<String?>>[
+          encToken ? storage.decryptNullable(storedToken) : Future<String?>.value(storedToken),
+          encSshPassword ? storage.decryptNullable(storedSshPassword) : Future<String?>.value(storedSshPassword),
+          encSshPrivateKey ? storage.decryptNullable(storedSshPrivateKey) : Future<String?>.value(storedSshPrivateKey),
+          encRemoteToken ? storage.decryptNullable(storedRemoteToken) : Future<String?>.value(storedRemoteToken),
+        ]);
         if (!ref.mounted || gen != _generation) return;
 
-        final failedToken = FeatherSecureStorage.isEncrypted(storedToken) && decToken == null;
-        final failedRemoteToken =
-            FeatherSecureStorage.isEncrypted(storedRemoteToken) && decRemoteToken == null;
-        final failedSshPassword =
-            FeatherSecureStorage.isEncrypted(storedSshPassword) && decSshPassword == null;
-        final failedSshPrivateKey =
-            FeatherSecureStorage.isEncrypted(storedSshPrivateKey) && decSshPrivateKey == null;
+        final decToken = results[0];
+        final decSshPassword = results[1];
+        final decSshPrivateKey = results[2];
+        final decRemoteToken = results[3];
 
+        final failedToken = encToken && decToken == null;
+        final failedSshPassword = encSshPassword && decSshPassword == null;
+        final failedSshPrivateKey = encSshPrivateKey && decSshPrivateKey == null;
+        final failedRemoteToken = encRemoteToken && decRemoteToken == null;
+
+        final existingPreserved = _preservedEncryptedSecrets[host.id];
         final preserved = _PreservedEncryptedSecrets(
-          token: failedToken ? storedToken : null,
-          remoteToken: failedRemoteToken ? storedRemoteToken : null,
-          sshPassword: failedSshPassword ? storedSshPassword : null,
-          sshPrivateKey: failedSshPrivateKey ? storedSshPrivateKey : null,
+          token: failedToken ? storedToken : existingPreserved?.token,
+          remoteToken: failedRemoteToken ? storedRemoteToken : existingPreserved?.remoteToken,
+          sshPassword: failedSshPassword ? storedSshPassword : existingPreserved?.sshPassword,
+          sshPrivateKey: failedSshPrivateKey ? storedSshPrivateKey : existingPreserved?.sshPrivateKey,
         );
         if (!preserved.isEmpty) {
           preservedByHost[host.id] = preserved;
@@ -454,6 +601,7 @@ class HostsController extends Notifier<HostsState> {
       }
 
       if (!ref.mounted || gen != _generation) return;
+      _unhydratedSecretFields.clear();
       _preservedEncryptedSecrets
         ..clear()
         ..addAll(preservedByHost);
@@ -465,27 +613,51 @@ class HostsController extends Notifier<HostsState> {
       );
 
       if (needsMigration) {
-        await _persistRemotes(decryptedRemotes, ++_persistGen);
+        final persistGen = ++_persistGen;
+        try {
+          final encryptedRemotes = await _encryptRemotes(
+            decryptedRemotes,
+            storage,
+            preservedById: _preservedEncryptedSecrets,
+            unhydratedById: _unhydratedSecretFields,
+          );
+          if (!ref.mounted || persistGen != _persistGen) return;
+          final encoded = jsonEncode([for (final host in encryptedRemotes) host.toJson()]);
+          await ref.read(sharedPreferencesProvider).setString(_hostsPrefsKey, encoded);
+        } on Object {
+          // Migration persistence is best-effort; hydrated state stays valid.
+        }
       }
     } on Object {
       if (ref.mounted && gen == _generation && !state.secretsHydrated) {
         final fallbackRemotes = <HostProfile>[];
         final fallbackPreserved = <String, _PreservedEncryptedSecrets>{};
         for (final host in storedRemotes) {
-          if (!host.hasEncryptedSecrets) {
+          final unhydrated = unhydratedSnapshot[host.id] ?? const <String>{};
+          final existingPreserved = _preservedEncryptedSecrets[host.id];
+          if (unhydrated.isEmpty) {
+            if (existingPreserved != null && !existingPreserved.isEmpty) {
+              fallbackPreserved[host.id] = existingPreserved;
+            }
             fallbackRemotes.add(host);
             continue;
           }
-          final encToken = FeatherSecureStorage.isEncrypted(host.token);
-          final encRemoteToken = FeatherSecureStorage.isEncrypted(host.remoteToken);
-          final encSshPassword = FeatherSecureStorage.isEncrypted(host.sshPassword);
-          final encSshPrivateKey = FeatherSecureStorage.isEncrypted(host.sshPrivateKey);
-          fallbackPreserved[host.id] = _PreservedEncryptedSecrets(
-            token: encToken ? host.token : null,
-            remoteToken: encRemoteToken ? host.remoteToken : null,
-            sshPassword: encSshPassword ? host.sshPassword : null,
-            sshPrivateKey: encSshPrivateKey ? host.sshPrivateKey : null,
+          final encToken = unhydrated.contains(_fieldToken) && FeatherSecureStorage.isEncrypted(host.token);
+          final encRemoteToken =
+              unhydrated.contains(_fieldRemoteToken) && FeatherSecureStorage.isEncrypted(host.remoteToken);
+          final encSshPassword =
+              unhydrated.contains(_fieldSshPassword) && FeatherSecureStorage.isEncrypted(host.sshPassword);
+          final encSshPrivateKey =
+              unhydrated.contains(_fieldSshPrivateKey) && FeatherSecureStorage.isEncrypted(host.sshPrivateKey);
+          final preserved = _PreservedEncryptedSecrets(
+            token: encToken ? host.token : existingPreserved?.token,
+            remoteToken: encRemoteToken ? host.remoteToken : existingPreserved?.remoteToken,
+            sshPassword: encSshPassword ? host.sshPassword : existingPreserved?.sshPassword,
+            sshPrivateKey: encSshPrivateKey ? host.sshPrivateKey : existingPreserved?.sshPrivateKey,
           );
+          if (!preserved.isEmpty) {
+            fallbackPreserved[host.id] = preserved;
+          }
           fallbackRemotes.add(
             HostProfile(
               id: host.id,
@@ -503,6 +675,7 @@ class HostsController extends Notifier<HostsState> {
             ),
           );
         }
+        _unhydratedSecretFields.clear();
         _preservedEncryptedSecrets
           ..clear()
           ..addAll(fallbackPreserved);
@@ -543,39 +716,63 @@ class HostsController extends Notifier<HostsState> {
     }
   }
 
-  Future<void> _persistRemotes(List<HostProfile> remotes, int persistGen) async {
-    final storage = ref.read(secureStorageProvider);
+  static Future<List<HostProfile>> _encryptRemotes(
+    List<HostProfile> remotes,
+    FeatherSecureStorage storage, {
+    required Map<String, _PreservedEncryptedSecrets> preservedById,
+    required Map<String, Set<String>> unhydratedById,
+  }) async {
     final encryptedRemotes = <HostProfile>[];
     for (final host in remotes) {
-      final preserved = _preservedEncryptedSecrets[host.id];
-      final hostToPersist = preserved == null ? host : _restorePreservedSecrets(host, preserved);
-      encryptedRemotes.add(await _encryptHostProfile(hostToPersist, storage));
-      if (!ref.mounted || persistGen != _persistGen) return;
+      encryptedRemotes.add(
+        await _encryptHostProfile(
+          host,
+          storage,
+          preserved: preservedById[host.id],
+          unhydratedFields: unhydratedById[host.id] ?? const <String>{},
+        ),
+      );
     }
-    final encoded = jsonEncode([for (final host in encryptedRemotes) host.toJson()]);
-    await ref.read(sharedPreferencesProvider).setString(_hostsPrefsKey, encoded);
+    return encryptedRemotes;
   }
 
-  static HostProfile _restorePreservedSecrets(
-    HostProfile host,
-    _PreservedEncryptedSecrets preserved,
+  static Set<String> _encryptedFieldNames(HostProfile host) {
+    final fields = <String>{};
+    if (FeatherSecureStorage.isEncrypted(host.token)) fields.add(_fieldToken);
+    if (FeatherSecureStorage.isEncrypted(host.remoteToken)) fields.add(_fieldRemoteToken);
+    if (FeatherSecureStorage.isEncrypted(host.sshPassword)) fields.add(_fieldSshPassword);
+    if (FeatherSecureStorage.isEncrypted(host.sshPrivateKey)) fields.add(_fieldSshPrivateKey);
+    return fields;
+  }
+
+  static Set<String> _reconcileUnhydratedOnSave(
+    HostProfile next,
+    HostProfile? previous,
+    Set<String> existingUnhydrated,
   ) {
-    String? pick(String? current, String? fallback) =>
-        (current == null || current.isEmpty) ? fallback : current;
-    return HostProfile(
-      id: host.id,
-      name: host.name,
-      kind: host.kind,
-      url: host.url,
-      token: pick(host.token, preserved.token),
-      sshHost: host.sshHost,
-      sshPort: host.sshPort,
-      sshUsername: host.sshUsername,
-      sshPassword: pick(host.sshPassword, preserved.sshPassword),
-      sshPrivateKey: pick(host.sshPrivateKey, preserved.sshPrivateKey),
-      remotePort: host.remotePort,
-      remoteToken: pick(host.remoteToken, preserved.remoteToken),
-    );
+    if (previous == null || existingUnhydrated.isEmpty) return const <String>{};
+    final kept = <String>{};
+    if (existingUnhydrated.contains(_fieldToken) &&
+        next.token == previous.token &&
+        FeatherSecureStorage.isEncrypted(next.token)) {
+      kept.add(_fieldToken);
+    }
+    if (existingUnhydrated.contains(_fieldRemoteToken) &&
+        next.remoteToken == previous.remoteToken &&
+        FeatherSecureStorage.isEncrypted(next.remoteToken)) {
+      kept.add(_fieldRemoteToken);
+    }
+    if (existingUnhydrated.contains(_fieldSshPassword) &&
+        next.sshPassword == previous.sshPassword &&
+        FeatherSecureStorage.isEncrypted(next.sshPassword)) {
+      kept.add(_fieldSshPassword);
+    }
+    if (existingUnhydrated.contains(_fieldSshPrivateKey) &&
+        next.sshPrivateKey == previous.sshPrivateKey &&
+        FeatherSecureStorage.isEncrypted(next.sshPrivateKey)) {
+      kept.add(_fieldSshPrivateKey);
+    }
+    return kept;
   }
 
   static _PreservedEncryptedSecrets _reconcilePreservedOnSave(
@@ -592,31 +789,115 @@ class HostsController extends Notifier<HostsState> {
       final hasNewRemoteToken = profile.remoteToken != null && profile.remoteToken!.isNotEmpty;
       final hasNewPassword = profile.sshPassword != null && profile.sshPassword!.isNotEmpty;
       final hasNewKey = profile.sshPrivateKey != null && profile.sshPrivateKey!.isNotEmpty;
-      final replacedSshAuth = hasNewPassword || hasNewKey;
       return _PreservedEncryptedSecrets(
         remoteToken: hasNewRemoteToken ? null : existing.remoteToken,
-        sshPassword: replacedSshAuth ? null : existing.sshPassword,
-        sshPrivateKey: replacedSshAuth ? null : existing.sshPrivateKey,
+        sshPassword: hasNewPassword ? null : existing.sshPassword,
+        sshPrivateKey: hasNewKey ? null : existing.sshPrivateKey,
       );
     }
     return const _PreservedEncryptedSecrets();
   }
 
+  /// Strips any `?token=...` query parameter from `directHttp` URLs on save so
+  /// launch tokens are never persisted in plaintext inside `host.url`. If
+  /// [profile.token] is empty, the extracted query token is promoted into
+  /// [profile.token] so it is encrypted via [FeatherSecureStorage].
+  static HostProfile _scrubTokenFromProfile(HostProfile profile) {
+    if (profile.kind != HostKind.directHttp) return profile;
+    final rawUrl = profile.url?.trim();
+    if (rawUrl == null || rawUrl.isEmpty) return profile;
+
+    final urlMatch = RegExp(r'https?://\S+').firstMatch(rawUrl);
+    final extractedUrl = urlMatch?.group(0) ?? rawUrl;
+    final addedScheme = !extractedUrl.contains('://');
+    final uri = Uri.tryParse(addedScheme ? 'http://$extractedUrl' : extractedUrl);
+    if (uri == null || uri.host.isEmpty || uri.queryParametersAll.isEmpty) {
+      return profile;
+    }
+
+    String? queryToken;
+    var hadTokenParam = false;
+    final remainingParams = <String, List<String>>{};
+    for (final entry in uri.queryParametersAll.entries) {
+      if (entry.key.toLowerCase() == 'token') {
+        hadTokenParam = true;
+        if (queryToken == null) {
+          for (final value in entry.value) {
+            final trimmedValue = value.trim();
+            if (trimmedValue.isNotEmpty) {
+              queryToken = trimmedValue;
+              break;
+            }
+          }
+        }
+      } else {
+        remainingParams[entry.key] = entry.value;
+      }
+    }
+    if (!hadTokenParam) return profile;
+
+    final cleanedUri = remainingParams.isEmpty
+        ? Uri(
+            scheme: uri.scheme,
+            userInfo: uri.userInfo,
+            host: uri.host,
+            port: uri.hasPort ? uri.port : null,
+            path: uri.path,
+            fragment: uri.hasFragment ? uri.fragment : null,
+          )
+        : uri.replace(queryParameters: remainingParams);
+
+    var cleanedUrl = cleanedUri.toString();
+    if (addedScheme && cleanedUrl.startsWith('http://')) {
+      cleanedUrl = cleanedUrl.substring('http://'.length);
+    }
+
+    final existingToken = profile.token?.trim();
+    final promotedToken = (existingToken != null && existingToken.isNotEmpty)
+        ? profile.token
+        : queryToken;
+
+    return profile.copyWith(
+      url: cleanedUrl,
+      token: promotedToken,
+    );
+  }
+
   static Future<HostProfile> _encryptHostProfile(
     HostProfile host,
-    FeatherSecureStorage storage,
-  ) async {
-    final (token, remoteToken, sshPassword, sshPrivateKey) = await (
-      storage.encryptNullable(host.token),
-      storage.encryptNullable(host.remoteToken),
-      storage.encryptNullable(host.sshPassword),
-      storage.encryptNullable(host.sshPrivateKey),
-    ).wait;
-    return host.copyWith(
-      token: token,
-      remoteToken: remoteToken,
-      sshPassword: sshPassword,
-      sshPrivateKey: sshPrivateKey,
+    FeatherSecureStorage storage, {
+    _PreservedEncryptedSecrets? preserved,
+    Set<String> unhydratedFields = const <String>{},
+  }) async {
+    Future<String?> encryptField(String field, String? value, String? preservedValue) {
+      if (unhydratedFields.contains(field) && FeatherSecureStorage.isEncrypted(value)) {
+        return Future<String?>.value(value);
+      }
+      if (value == null || value.isEmpty) {
+        return Future<String?>.value(preservedValue ?? value);
+      }
+      return storage.encryptSecret(value);
+    }
+
+    final results = await Future.wait<String?>(<Future<String?>>[
+      encryptField(_fieldToken, host.token, preserved?.token),
+      encryptField(_fieldSshPassword, host.sshPassword, preserved?.sshPassword),
+      encryptField(_fieldSshPrivateKey, host.sshPrivateKey, preserved?.sshPrivateKey),
+      encryptField(_fieldRemoteToken, host.remoteToken, preserved?.remoteToken),
+    ]);
+    return HostProfile(
+      id: host.id,
+      name: host.name,
+      kind: host.kind,
+      url: host.url,
+      token: results[0],
+      sshHost: host.sshHost,
+      sshPort: host.sshPort,
+      sshUsername: host.sshUsername,
+      sshPassword: results[1],
+      sshPrivateKey: results[2],
+      remotePort: host.remotePort,
+      remoteToken: results[3],
     );
   }
 
