@@ -1,15 +1,15 @@
 import 'dart:typed_data';
 
+import 'package:meta/meta.dart';
 import 'package:pointycastle/export.dart';
 
-/// Pure-Dart NIST SP 800-38D AES-GCM (AES-128 / AES-192 / AES-256) AEAD engine.
+import 'native_crypto.dart';
+
+/// NIST SP 800-38D AES-GCM (AES-128 / AES-192 / AES-256) AEAD engine.
 ///
-/// Key schedule expansion (`AESEngine`) and the 4 KiB 8-bit Shoup GHASH lookup
-/// table (`M[0..255] = P_b(x) * H mod (x^128 + x^7 + x^2 + x + 1)`) are
-/// computed ONCE in the constructor rather than re-initialized per packet.
-///
-/// All hot-path arithmetic uses unsigned 32-bit integers (`0..0xffffffff`), so
-/// the implementation runs identically on both the 64-bit Dart VM and dart2js
+/// Uses a pooled single-slab native C11 hardware-accelerated backend (ARMv8
+/// AES+PMULL / x86_64 AES-NI+PCLMULQDQ) when available via [NativeSshCrypto],
+/// falling back automatically to a pure-Dart 8-bit Shoup GHASH implementation
 /// with zero per-block heap allocations.
 class FastAesGcmCipher {
   static const int blockSize = 16;
@@ -20,7 +20,10 @@ class FastAesGcmCipher {
   /// Each entry is pre-shifted `<< 16` for direct XOR into the high 32-bit word.
   static final Uint32List _reductionTable = _buildReductionTable();
 
-  FastAesGcmCipher(Uint8List key) {
+  FastAesGcmCipher(
+    Uint8List key, {
+    @visibleForTesting bool forcePureDart = false,
+  }) {
     if (key.length != 16 && key.length != 24 && key.length != 32) {
       throw ArgumentError.value(
         key.length,
@@ -29,16 +32,36 @@ class FastAesGcmCipher {
       );
     }
 
-    // GCM only ever uses forward AES encryption (for H, J0, and CTR keystream).
-    _aes = AESEngine()..init(true, KeyParameter(Uint8List.fromList(key)));
+    if (!forcePureDart) {
+      _native = NativeSshCrypto.createAesGcm(key);
+    } else {
+      _native = null;
+    }
 
-    final hBlock = Uint8List(blockSize);
-    _aes.processBlock(hBlock, 0, hBlock, 0);
-    _table = _buildShoupTable(hBlock);
+    if (_native == null) {
+      // GCM only ever uses forward AES encryption (for H, J0, and CTR keystream).
+      final aes = AESEngine()..init(true, KeyParameter(Uint8List.fromList(key)));
+      final hBlock = Uint8List(blockSize);
+      aes.processBlock(hBlock, 0, hBlock, 0);
+      _aes = aes;
+      _table = _buildShoupTable(hBlock);
+    } else {
+      _aes = null;
+      _table = null;
+    }
   }
 
-  late final AESEngine _aes;
-  late final Uint32List _table;
+  late final NativeAesGcmHandle? _native;
+  late final AESEngine? _aes;
+  late final Uint32List? _table;
+
+  /// Whether this cipher instance is backed by native hardware-accelerated FFI.
+  bool get isNative => _native != null;
+
+  /// Securely wipes and releases any native key schedule slab. Idempotent.
+  void dispose() {
+    _native?.dispose();
+  }
 
   // Reusable 16-byte scratch buffers (zero per-packet / per-block allocations).
   final Uint8List _counterBuf = Uint8List(blockSize);
@@ -93,7 +116,30 @@ class FastAesGcmCipher {
       _validateSlice(aad, aadOffset, aadLen, 'aad');
     }
     _validateSlice(output, outputOffset, inLen + tagSize, 'output');
+    if (nonce.isEmpty) {
+      throw ArgumentError.value(
+        nonce.length,
+        'nonce.length',
+        'AES-GCM nonce must not be empty',
+      );
+    }
 
+    final native = _native;
+    if (native != null) {
+      return native.encryptInto(
+        nonce: nonce,
+        input: input,
+        output: output,
+        inputOffset: inputOffset,
+        inputLength: inLen,
+        outputOffset: outputOffset,
+        aad: aad,
+        aadOffset: aadOffset,
+        aadLength: aadLen,
+      );
+    }
+
+    final aes = _aes!;
     _prepareJ0AndS0(nonce);
     var counter = (_readUint32BE(_counterBuf, 12) + 1) & 0xffffffff;
 
@@ -112,7 +158,7 @@ class FastAesGcmCipher {
     while (inOff + blockSize <= inEnd) {
       _writeUint32BE(_counterBuf, 12, counter);
       counter = (counter + 1) & 0xffffffff;
-      _aes.processBlock(_counterBuf, 0, _keystreamBuf, 0);
+      aes.processBlock(_counterBuf, 0, _keystreamBuf, 0);
 
       final c0 = _readUint32BE(input, inOff) ^ _readUint32BE(_keystreamBuf, 0);
       final c1 =
@@ -136,7 +182,7 @@ class FastAesGcmCipher {
     if (inOff < inEnd) {
       final rem = inEnd - inOff;
       _writeUint32BE(_counterBuf, 12, counter);
-      _aes.processBlock(_counterBuf, 0, _keystreamBuf, 0);
+      aes.processBlock(_counterBuf, 0, _keystreamBuf, 0);
       _scratchBlock.fillRange(0, blockSize, 0);
       for (var i = 0; i < rem; i++) {
         final c = input[inOff + i] ^ _keystreamBuf[i];
@@ -214,7 +260,30 @@ class FastAesGcmCipher {
     }
     final cipherLen = inLen - tagSize;
     _validateSlice(output, outputOffset, cipherLen, 'output');
+    if (nonce.isEmpty) {
+      throw ArgumentError.value(
+        nonce.length,
+        'nonce.length',
+        'AES-GCM nonce must not be empty',
+      );
+    }
 
+    final native = _native;
+    if (native != null) {
+      return native.decryptInto(
+        nonce: nonce,
+        input: input,
+        output: output,
+        inputOffset: inputOffset,
+        inputLength: inLen,
+        outputOffset: outputOffset,
+        aad: aad,
+        aadOffset: aadOffset,
+        aadLength: aadLen,
+      );
+    }
+
+    final aes = _aes!;
     _prepareJ0AndS0(nonce);
 
     _y0 = 0;
@@ -251,7 +320,7 @@ class FastAesGcmCipher {
     while (inOff + blockSize <= inEnd) {
       _writeUint32BE(_counterBuf, 12, counter);
       counter = (counter + 1) & 0xffffffff;
-      _aes.processBlock(_counterBuf, 0, _keystreamBuf, 0);
+      aes.processBlock(_counterBuf, 0, _keystreamBuf, 0);
 
       final p0 = _readUint32BE(input, inOff) ^ _readUint32BE(_keystreamBuf, 0);
       final p1 =
@@ -273,7 +342,7 @@ class FastAesGcmCipher {
     if (inOff < inEnd) {
       final rem = inEnd - inOff;
       _writeUint32BE(_counterBuf, 12, counter);
-      _aes.processBlock(_counterBuf, 0, _keystreamBuf, 0);
+      aes.processBlock(_counterBuf, 0, _keystreamBuf, 0);
       for (var i = 0; i < rem; i++) {
         output[outOff + i] = input[inOff + i] ^ _keystreamBuf[i];
       }
@@ -310,7 +379,7 @@ class FastAesGcmCipher {
       _writeUint32BE(_counterBuf, 8, _y2);
       _writeUint32BE(_counterBuf, 12, _y3);
     }
-    _aes.processBlock(_counterBuf, 0, _s0Buf, 0);
+    _aes!.processBlock(_counterBuf, 0, _s0Buf, 0);
   }
 
   void _ghashLengthBlock(int aadLen, int cipherLen) {
@@ -363,7 +432,7 @@ class FastAesGcmCipher {
   /// Computes `(y0, y1, y2, y3) * H mod (x^128 + x^7 + x^2 + x + 1)` using
   /// Shoup's 8-bit table (16 lookups + 16 XORs, zero heap allocations).
   void _ghashMul(int y0, int y1, int y2, int y3) {
-    final m = _table;
+    final m = _table!;
     final red = _reductionTable;
 
     // Byte 15 (LSB of y3).

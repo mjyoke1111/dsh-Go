@@ -5,8 +5,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../core/runtime_contract.dart';
 import 'runtime_bridge.dart';
 
-/// Optional pre-fetched initial [RuntimeStatus] overridden in `main()`'s
-/// [ProviderScope] so frame 1 renders without waiting for a post-mount IPC call.
+/// Optional pre-seeded initial [RuntimeStatus] override used in tests or custom
+/// [ProviderScope] configurations so [RuntimeController] starts synchronously.
 final initialRuntimeStatusProvider = Provider<RuntimeStatus?>((ref) => null);
 
 /// Reactive controller managing the on-device local DSH runtime lifecycle.

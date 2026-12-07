@@ -8,6 +8,7 @@ import 'dart:io';
 import 'carrier.dart';
 import 'companion_signals.dart';
 import 'errors.dart';
+import 'json.dart';
 import 'mux.dart';
 import 'session_api.dart';
 
@@ -228,7 +229,7 @@ final class _RunWatch {
         line = <int>[];
         if (text.isEmpty) {
           if (eventName != null || data != null || id != null) {
-            if (eventName == null || data == null || utf8.encode(data!).length > 1024) _protocol();
+            if (eventName == null || data == null || utf8ByteLength(data!) > 1024) _protocol();
             final json = jsonDecode(data!);
             if (!_ready) {
               if (eventName != 'companion/ready' ||

@@ -5,6 +5,7 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/direct_http_endpoint.dart';
 import '../core/runtime_contract.dart';
 import '../runtime/runtime_bridge.dart';
 import '../runtime/runtime_controller.dart';
@@ -484,10 +485,10 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
           );
 
         case HostKind.directHttp:
-          final resolved = _resolveDirectHttp(host);
+          final resolved = resolveDirectHttpEndpoint(host, requireToken: true);
           newClient = await DshClient.connect(
             baseUri: resolved.baseUri,
-            token: resolved.token,
+            token: resolved.token!,
             backgroundSessionLists: true,
             backgroundLists: false,
             muxOptions: _muxOptions,
@@ -497,7 +498,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
         case HostKind.sshTunnel:
           final sshHost = host.sshHost?.trim() ?? '';
           final sshUsername = host.sshUsername?.trim() ?? '';
-          final remoteToken = _extractToken(host.remoteToken);
+          final remoteToken = extractLaunchToken(host.remoteToken);
           if (sshHost.isEmpty) {
             throw const FormatException('SSH host is required.');
           }
@@ -587,7 +588,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
             DshConnectionState.idle || DshConnectionState.closed => ConnectionPhase.disconnected,
           };
           final nextError = muxState == DshConnectionState.unauthorized
-              ? _formatError(activeClient.mux.lastError ?? 'Session expired. Reconnect with a fresh token.')
+              ? formatFeatherError(activeClient.mux.lastError ?? 'Session expired. Reconnect with a fresh token.')
               : (nextPhase == ConnectionPhase.connected ? null : state.errorMessage);
           state = FeatherConnectionState(
             phase: nextPhase,
@@ -608,7 +609,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
             host: _latestHostMetadata(host),
             client: activeClient,
             muxState: activeClient.mux.state,
-            errorMessage: _formatError(error),
+            errorMessage: formatFeatherError(error),
           );
         },
       );
@@ -632,14 +633,16 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
 
       // Eagerly hydrate sessionsProvider so the drawer and live session events
       // are warm before the user ever opens the drawer.
-      Future<void>.microtask(() {
-        if (!ref.mounted || gen != _generation) return;
-        try {
-          ref.read(sessionsProvider);
-        } on Object {
-          // Ignore in isolated tests without sessionsProvider dependencies.
-        }
-      });
+      unawaited(
+        Future<void>.microtask(() {
+          if (!ref.mounted || gen != _generation) return;
+          try {
+            ref.read(sessionsProvider);
+          } on Object {
+            // Ignore in isolated tests without sessionsProvider dependencies.
+          }
+        }),
+      );
     } on Object catch (error) {
       if (gen == _generation) {
         _cancelPendingTunnelOpen = null;
@@ -658,7 +661,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
       state = FeatherConnectionState(
         phase: ConnectionPhase.error,
         host: _latestHostMetadata(host),
-        errorMessage: _formatError(error),
+        errorMessage: formatFeatherError(error),
       );
     }
   }
@@ -675,7 +678,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
     state = FeatherConnectionState(
       phase: ConnectionPhase.error,
       host: _latestHostMetadata(host),
-      errorMessage: error != null ? _formatError(error) : 'SSH tunnel closed unexpectedly.',
+      errorMessage: error != null ? formatFeatherError(error) : 'SSH tunnel closed unexpectedly.',
       muxState: DshConnectionState.closed,
     );
   }
@@ -719,7 +722,7 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
 
     _slowReconnectAttempt++;
     _inSlowReconnectMode = true;
-    final baseReason = error != null ? _formatError(error) : 'SSH tunnel closed unexpectedly.';
+    final baseReason = error != null ? formatFeatherError(error) : 'SSH tunnel closed unexpectedly.';
     state = FeatherConnectionState(
       phase: ConnectionPhase.error,
       host: currentHost,
@@ -832,55 +835,6 @@ class ConnectionController extends Notifier<FeatherConnectionState> {
     } on Object {
       // Ignore close failure during teardown.
     }
-  }
-
-  static ({Uri baseUri, String token}) _resolveDirectHttp(HostProfile host) {
-    final rawUrl = host.url?.trim() ?? '';
-    if (rawUrl.isEmpty) {
-      throw const FormatException('Server URL is required.');
-    }
-
-    final parsedLaunch = DshLaunchUrl.tryParse(rawUrl);
-    if (parsedLaunch != null) {
-      final explicitToken = _extractToken(host.token);
-      return (
-        baseUri: parsedLaunch.baseUri,
-        token: explicitToken != null && explicitToken.isNotEmpty ? explicitToken : parsedLaunch.token,
-      );
-    }
-
-    final candidate = rawUrl.contains('://') ? rawUrl : 'http://$rawUrl';
-    final uri = Uri.tryParse(candidate);
-    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https') || uri.host.isEmpty) {
-      throw const FormatException('Enter a valid http:// or https:// URL.');
-    }
-
-    final token = _extractToken(host.token) ?? uri.queryParameters['token'];
-    if (token == null || token.isEmpty) {
-      throw const FormatException('Launch token is required (copy the full dsh web URL or token).');
-    }
-
-    final cleanUri = Uri(
-      scheme: uri.scheme,
-      host: uri.host,
-      port: uri.hasPort ? uri.port : (uri.scheme == 'https' ? 443 : 80),
-      path: uri.path == '/' ? '' : uri.path,
-    );
-    return (baseUri: cleanUri, token: token);
-  }
-
-  static String? _extractToken(String? raw) {
-    final trimmed = raw?.trim();
-    if (trimmed == null || trimmed.isEmpty) return null;
-    final launch = DshLaunchUrl.tryParse(trimmed);
-    return launch != null ? launch.token : trimmed;
-  }
-
-  static String _formatError(Object error) {
-    if (error is DshException) return error.message;
-    if (error is FormatException) return error.message;
-    if (error is StateError) return error.message;
-    return error.toString();
   }
 }
 

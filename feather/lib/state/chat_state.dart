@@ -8,6 +8,7 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/direct_http_endpoint.dart';
 import '../runtime/engine_hibernate.dart';
 import '../runtime/runtime_controller.dart';
 import 'chat_model_pairing.dart';
@@ -40,6 +41,17 @@ const int _kRecentAttachmentsMaxBytes = 16 * 1024 * 1024;
 const Duration _kPreviewSaveDebounce = Duration(milliseconds: 500);
 
 final RegExp _kWhitespaceRunPattern = RegExp(r'\s+');
+final RegExp _kPreviewSessionIdPattern = RegExp(r'"sessionId"\s*:\s*"([^"\\]+)"');
+
+final Map<String, ({String? rawIndex, String? rawPreview, Map<String, String> snippets})> _previewSnippetsMemo = {};
+final Map<String, ({String? lastRaw, LinkedHashMap<String, String> map})> _snippetWriteCache = {};
+
+bool _previewMayHaveUncachedSnippets(String rawPreview, Map<String, String> existing) {
+  if (rawPreview.contains('"snippets"')) return true;
+  final match = _kPreviewSessionIdPattern.firstMatch(rawPreview);
+  if (match == null) return false;
+  return !existing.containsKey(match.group(1)!);
+}
 
 String _normalizeSnippetText(String raw) => raw.replaceAll(_kWhitespaceRunPattern, ' ').trim();
 
@@ -99,7 +111,7 @@ String _extractSnippetFromRawPreviewItems(List<Object?> rawItems) {
   final primary = <String>[];
   final fallback = <String>[];
   for (final entry in rawItems) {
-    if (entry is! Map) continue;
+    if (entry is! Map<Object?, Object?>) continue;
     final kind = entry['kind'];
     final text = entry['text'];
     if (text is! String || text.trim().isEmpty) continue;
@@ -115,17 +127,25 @@ String _extractSnippetFromRawPreviewItems(List<Object?> rawItems) {
 /// Loads cached searchable preview snippets (`sessionId -> preview excerpt`)
 /// for [hostId] from [SharedPreferences].
 ///
-/// Combines the multi-session snippet index (`feather.cache.chat_snippets.v1.<hostId>`)
-/// with the active cold-start preview payload (`feather.cache.chat_preview.v1.<hostId>`).
+/// Reads the compact snippet index (`feather.cache.chat_snippets.v1.<hostId>`)
+/// and only decodes the cold-start preview payload
+/// (`feather.cache.chat_preview.v1.<hostId>`) when the snippet index is missing,
+/// empty, or lacks the preview's session entry.
 Map<String, String> loadCachedPreviewSnippets(SharedPreferences? prefs, String hostId) {
   if (prefs == null || hostId.isEmpty) return const <String, String>{};
-  final result = <String, String>{};
 
   final rawIndex = prefs.getString('$_kChatPreviewSnippetsKeyPrefix$hostId');
+  final rawPreview = prefs.getString('$_kChatPreviewKeyPrefix$hostId');
+  final memo = _previewSnippetsMemo[hostId];
+  if (memo != null && memo.rawIndex == rawIndex && memo.rawPreview == rawPreview) {
+    return memo.snippets;
+  }
+
+  final result = <String, String>{};
   if (rawIndex != null && rawIndex.isNotEmpty) {
     try {
       final decoded = jsonDecode(rawIndex);
-      if (decoded is Map) {
+      if (decoded is Map<Object?, Object?>) {
         for (final entry in decoded.entries) {
           final key = entry.key;
           final value = entry.value;
@@ -142,13 +162,16 @@ Map<String, String> loadCachedPreviewSnippets(SharedPreferences? prefs, String h
     }
   }
 
-  final rawPreview = prefs.getString('$_kChatPreviewKeyPrefix$hostId');
-  if (rawPreview != null && rawPreview.isNotEmpty) {
+  final shouldDecodePreview =
+      rawPreview != null &&
+      rawPreview.isNotEmpty &&
+      (result.isEmpty || _previewMayHaveUncachedSnippets(rawPreview, result));
+  if (shouldDecodePreview) {
     try {
       final decoded = jsonDecode(rawPreview);
-      if (decoded is Map) {
+      if (decoded is Map<Object?, Object?>) {
         final nestedSnippets = decoded['snippets'];
-        if (nestedSnippets is Map) {
+        if (nestedSnippets is Map<Object?, Object?>) {
           for (final entry in nestedSnippets.entries) {
             final key = entry.key;
             final value = entry.value;
@@ -162,7 +185,7 @@ Map<String, String> loadCachedPreviewSnippets(SharedPreferences? prefs, String h
         }
         final sessionId = decoded['sessionId'];
         final rawItems = decoded['items'];
-        if (sessionId is String && sessionId.isNotEmpty && rawItems is List) {
+        if (sessionId is String && sessionId.isNotEmpty && rawItems is List<Object?>) {
           final snippet = _extractSnippetFromRawPreviewItems(rawItems);
           if (snippet.isNotEmpty) {
             result.remove(sessionId);
@@ -175,8 +198,13 @@ Map<String, String> loadCachedPreviewSnippets(SharedPreferences? prefs, String h
     }
   }
 
-  if (result.isEmpty) return const <String, String>{};
-  return Map<String, String>.unmodifiable(result);
+  final frozen = result.isEmpty ? const <String, String>{} : Map<String, String>.unmodifiable(result);
+  _previewSnippetsMemo[hostId] = (
+    rawIndex: rawIndex,
+    rawPreview: rawPreview,
+    snippets: frozen,
+  );
+  return frozen;
 }
 
 Future<void> _writeCachedPreviewSnippet(
@@ -187,30 +215,42 @@ Future<void> _writeCachedPreviewSnippet(
 ) async {
   if (hostId.isEmpty || sessionId.isEmpty || snippet.isEmpty) return;
   final key = '$_kChatPreviewSnippetsKeyPrefix$hostId';
-  final map = <String, String>{};
-  final raw = prefs.getString(key);
-  if (raw != null && raw.isNotEmpty) {
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is Map) {
-        for (final entry in decoded.entries) {
-          if (entry.key is String && entry.value is String) {
-            map[entry.key as String] = entry.value as String;
+  final currentRaw = prefs.getString(key);
+  final cached = _snippetWriteCache[hostId];
+
+  final LinkedHashMap<String, String> map;
+  if (cached != null && cached.lastRaw == currentRaw) {
+    map = cached.map;
+  } else {
+    map = LinkedHashMap<String, String>();
+    if (currentRaw != null && currentRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(currentRaw);
+        if (decoded is Map<Object?, Object?>) {
+          for (final entry in decoded.entries) {
+            if (entry.key is String && entry.value is String) {
+              map[entry.key as String] = entry.value as String;
+            }
           }
         }
+      } on Object {
+        // Reset corrupted snippet index.
       }
-    } on Object {
-      // Reset corrupted snippet index.
     }
   }
+
   map.remove(sessionId);
   map[sessionId] = snippet;
   while (map.length > _kMaxPreviewSnippetSessions) {
     map.remove(map.keys.first);
   }
+  final encoded = jsonEncode(map);
+  _snippetWriteCache[hostId] = (lastRaw: encoded, map: map);
+  _previewSnippetsMemo.remove(hostId);
   try {
-    await prefs.setString(key, jsonEncode(map));
+    await prefs.setString(key, encoded);
   } on Object {
+    _snippetWriteCache.remove(hostId);
     // Best-effort snippet index persistence.
   }
 }
@@ -237,13 +277,15 @@ Future<void> removeCachedPreviewSnippets(
   Set<String> sessionIds,
 ) async {
   if (prefs == null || hostId.isEmpty || sessionIds.isEmpty) return;
+  _snippetWriteCache.remove(hostId);
+  _previewSnippetsMemo.remove(hostId);
 
   final key = '$_kChatPreviewSnippetsKeyPrefix$hostId';
   final raw = prefs.getString(key);
   if (raw != null && raw.isNotEmpty) {
     try {
       final decoded = jsonDecode(raw);
-      if (decoded is Map) {
+      if (decoded is Map<Object?, Object?>) {
         var removed = false;
         final map = <String, String>{};
         for (final entry in decoded.entries) {
@@ -274,12 +316,12 @@ Future<void> removeCachedPreviewSnippets(
   if (rawPreview != null && rawPreview.isNotEmpty) {
     try {
       final decoded = jsonDecode(rawPreview);
-      if (decoded is Map) {
+      if (decoded is Map<Object?, Object?>) {
         final activePreviewId = decoded['sessionId'];
         if (activePreviewId is String && sessionIds.contains(activePreviewId)) {
           await prefs.remove(previewKey);
-        } else if (decoded['snippets'] is Map) {
-          final rawNested = decoded['snippets'] as Map;
+        } else if (decoded['snippets'] is Map<Object?, Object?>) {
+          final rawNested = decoded['snippets'] as Map<Object?, Object?>;
           var removedNested = false;
           final nested = <String, Object?>{};
           for (final entry in rawNested.entries) {
@@ -1246,7 +1288,7 @@ class ChatController extends Notifier<ChatViewState> {
             _telemetry()?.onTurnEnded();
             state = state.copyWith(
               running: false,
-              error: _formatError(error),
+              error: formatFeatherError(error),
             );
           },
           onDone: () {
@@ -1487,9 +1529,35 @@ class ChatController extends Notifier<ChatViewState> {
   ) {
     if (pending.isEmpty) return pending;
 
+    var oldestPending = pending.first.createdAt;
+    for (var i = 1; i < pending.length; i++) {
+      final created = pending[i].createdAt;
+      if (created.isBefore(oldestPending)) {
+        oldestPending = created;
+      }
+    }
+    final cutoffTime = oldestPending.subtract(const Duration(seconds: 60));
+
     final committedRequestIds = <String>{};
     final recentUnkeyedUsers = <UserChatItem>[];
-    for (final item in items.reversed) {
+    const minTailScan = 20;
+    const hardTailCap = 60;
+    var scanned = 0;
+    var passedCutoff = false;
+    for (var i = items.length - 1; i >= 0; i--) {
+      final item = items[i];
+      final itemTime = switch (item) {
+        UserChatItem(:final time) => time,
+        AssistantChatItem(:final time) => time,
+        _ => null,
+      };
+      if (itemTime != null && itemTime.isBefore(cutoffTime)) {
+        passedCutoff = true;
+      }
+      if (scanned >= hardTailCap || (scanned >= minTailScan && passedCutoff)) {
+        break;
+      }
+      scanned++;
       if (item is! UserChatItem) continue;
       if (item.requestId != null && item.requestId!.isNotEmpty) {
         committedRequestIds.add(item.requestId!);
@@ -2029,7 +2097,7 @@ class ChatController extends Notifier<ChatViewState> {
           state.pendingMessages.any((m) => m.requestId == requestId);
       if (!sameContext && !sameHostPreservedPending) return;
 
-      final formatted = _formatError(error);
+      final formatted = formatFeatherError(error);
       List<PendingUserMessage> updatedPending = state.pendingMessages;
       if (requestId != null) {
         updatedPending = List<PendingUserMessage>.unmodifiable([
@@ -2067,7 +2135,7 @@ class ChatController extends Notifier<ChatViewState> {
       await client.cancel(sid);
     } on Object catch (error) {
       if (ref.mounted && connGen == _connectionGen && watchGen == _watchGen) {
-        state = state.copyWith(error: _formatError(error));
+        state = state.copyWith(error: formatFeatherError(error));
       }
     }
   }
@@ -2082,7 +2150,7 @@ class ChatController extends Notifier<ChatViewState> {
       await client.respondApproval(req, decision);
     } on Object catch (error) {
       if (ref.mounted && connGen == _connectionGen && watchGen == _watchGen) {
-        state = state.copyWith(error: _formatError(error));
+        state = state.copyWith(error: formatFeatherError(error));
       }
     }
   }
@@ -2097,7 +2165,7 @@ class ChatController extends Notifier<ChatViewState> {
       await client.answerQuestion(req, answers);
     } on Object catch (error) {
       if (ref.mounted && connGen == _connectionGen && watchGen == _watchGen) {
-        state = state.copyWith(error: _formatError(error));
+        state = state.copyWith(error: formatFeatherError(error));
       }
     }
   }
@@ -2112,7 +2180,7 @@ class ChatController extends Notifier<ChatViewState> {
       await client.rejectQuestion(req);
     } on Object catch (error) {
       if (ref.mounted && connGen == _connectionGen && watchGen == _watchGen) {
-        state = state.copyWith(error: _formatError(error));
+        state = state.copyWith(error: formatFeatherError(error));
       }
     }
   }
@@ -2256,7 +2324,7 @@ class ChatController extends Notifier<ChatViewState> {
       }
     } on Object catch (error) {
       if (ref.mounted && connGen == _connectionGen && watchGen == _watchGen) {
-        state = state.copyWith(error: _formatError(error));
+        state = state.copyWith(error: formatFeatherError(error));
       }
     } finally {
       _forking = false;
@@ -2316,7 +2384,7 @@ class ChatController extends Notifier<ChatViewState> {
       return outcome.sessionId;
     } on Object catch (error) {
       if (ref.mounted && connGen == _connectionGen && watchGen == _watchGen) {
-        state = state.copyWith(error: _formatError(error));
+        state = state.copyWith(error: formatFeatherError(error));
       }
       return null;
     } finally {
@@ -2407,7 +2475,7 @@ class ChatController extends Notifier<ChatViewState> {
           currentModel: previousModel,
           currentReasoningEffort: previousEffort,
           clearReasoningEffort: previousEffort == null,
-          error: _formatError(error),
+          error: formatFeatherError(error),
         );
       }
       rethrow;
@@ -2432,7 +2500,7 @@ class ChatController extends Notifier<ChatViewState> {
       );
     } on Object catch (error) {
       if (ref.mounted && connGen == _connectionGen) {
-        state = state.copyWith(error: _formatError(error));
+        state = state.copyWith(error: formatFeatherError(error));
       }
       rethrow;
     }
@@ -2549,7 +2617,7 @@ class ChatController extends Notifier<ChatViewState> {
       );
     } on Object catch (error) {
       if (!ref.mounted || connGen != _connectionGen || watchGen != _watchGen) return;
-      state = state.copyWith(loadingHistory: false, error: _formatError(error));
+      state = state.copyWith(loadingHistory: false, error: formatFeatherError(error));
     }
   }
 
@@ -2632,7 +2700,6 @@ class ChatController extends Notifier<ChatViewState> {
     }
   }
 
-  // ---------------------------------------------------------------------------
   // Persistent SWR Cold-Start Chat Preview (feather.cache.chat_preview.v1.<hostId>)
 
   SharedPreferences? _tryReadPrefs() {
@@ -2725,10 +2792,10 @@ class ChatController extends Notifier<ChatViewState> {
     if (raw == null || raw.isEmpty) return null;
     try {
       final decoded = jsonDecode(raw);
-      if (decoded is! Map) return null;
+      if (decoded is! Map<Object?, Object?>) return null;
       if (decoded['sessionId'] != expectedSessionId) return null;
       final rawItems = decoded['items'];
-      if (rawItems is! List || rawItems.isEmpty) return null;
+      if (rawItems is! List<Object?> || rawItems.isEmpty) return null;
 
       final items = <ChatItem>[];
       for (final entry in rawItems) {
@@ -2824,7 +2891,7 @@ class ChatController extends Notifier<ChatViewState> {
   }
 
   static ChatItem? _decodePreviewItem(Object? raw) {
-    if (raw is! Map) return null;
+    if (raw is! Map<Object?, Object?>) return null;
     final kind = raw['kind'];
     switch (kind) {
       case 'user':
@@ -2833,9 +2900,9 @@ class ChatController extends Notifier<ChatViewState> {
         final text = raw['text'] is String ? raw['text'] as String : '';
         final rawImages = raw['images'];
         final images = <ImageAttachment>[
-          if (rawImages is List)
+          if (rawImages is List<Object?>)
             for (final img in rawImages)
-              if (img is Map)
+              if (img is Map<Object?, Object?>)
                 ImageAttachment(
                   attachmentId: img['attachmentId'] is String ? img['attachmentId'] as String : '',
                   mediaType: img['mediaType'] is String ? img['mediaType'] as String : 'image/png',
@@ -2844,9 +2911,9 @@ class ChatController extends Notifier<ChatViewState> {
         ];
         final rawFiles = raw['files'];
         final files = <FileAttachment>[
-          if (rawFiles is List)
+          if (rawFiles is List<Object?>)
             for (final f in rawFiles)
-              if (f is Map)
+              if (f is Map<Object?, Object?>)
                 FileAttachment(
                   attachmentId: f['attachmentId'] is String ? f['attachmentId'] as String : null,
                   name: f['name'] is String ? f['name'] as String : null,
@@ -2969,11 +3036,6 @@ class ChatController extends Notifier<ChatViewState> {
       }
     }
     return null;
-  }
-
-  static String _formatError(Object error) {
-    if (error is DshException) return error.message;
-    return error.toString();
   }
 }
 

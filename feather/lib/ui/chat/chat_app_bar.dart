@@ -2,6 +2,7 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/feather_platform.dart';
 import '../../core/runtime_contract.dart';
 import '../../runtime/engine_hibernate.dart';
 import '../../runtime/runtime_controller.dart';
@@ -12,8 +13,9 @@ import '../../theme/feather_theme.dart';
 
 enum ChatMenuAction { outline, exportStats, compact, copyMarkdown, settings }
 
-/// Top bar for [ChatPage] with drawer toggle, host/engine pill, in-chat search
-/// toggle, new-chat action, and overflow menu.
+/// Top bar for [ChatPage] with drawer/sidebar toggle, host/engine pill,
+/// quick switcher shortcut (wide layout), in-chat search toggle, new-chat
+/// action, and overflow menu.
 class ChatAppBar extends StatelessWidget implements PreferredSizeWidget {
   const ChatAppBar({
     super.key,
@@ -22,6 +24,10 @@ class ChatAppBar extends StatelessWidget implements PreferredSizeWidget {
     required this.onToggleSearch,
     required this.onNewChat,
     required this.onMenuAction,
+    this.isWideLayout = false,
+    this.sidebarVisible = false,
+    this.onToggleSidebar,
+    this.onOpenQuickSwitcher,
   });
 
   final bool searchOpen;
@@ -29,6 +35,10 @@ class ChatAppBar extends StatelessWidget implements PreferredSizeWidget {
   final VoidCallback onToggleSearch;
   final VoidCallback onNewChat;
   final ValueChanged<ChatMenuAction> onMenuAction;
+  final bool isWideLayout;
+  final bool sidebarVisible;
+  final VoidCallback? onToggleSidebar;
+  final VoidCallback? onOpenQuickSwitcher;
 
   @override
   Size get preferredSize => const Size.fromHeight(53);
@@ -40,15 +50,26 @@ class ChatAppBar extends StatelessWidget implements PreferredSizeWidget {
       toolbarHeight: 52,
       leadingWidth: 48,
       titleSpacing: 4,
-      leading: Builder(
-        builder: (ctx) => IconButton(
-          tooltip: 'Chats',
-          onPressed: () => Scaffold.of(ctx).openDrawer(),
-          icon: const Icon(Icons.menu_rounded, size: 22),
-        ),
-      ),
+      leading: isWideLayout
+          ? IconButton(
+              tooltip: sidebarVisible ? 'Hide sidebar' : 'Show sidebar',
+              onPressed: onToggleSidebar,
+              icon: Icon(
+                sidebarVisible ? Icons.menu_open_rounded : Icons.view_sidebar_outlined,
+                size: 21,
+              ),
+            )
+          : Builder(
+              builder: (ctx) => IconButton(
+                tooltip: 'Chats',
+                onPressed: () => Scaffold.of(ctx).openDrawer(),
+                icon: const Icon(Icons.menu_rounded, size: 22),
+              ),
+            ),
       title: _ChatAppBarTitle(onTap: onTapHostPill),
       actions: [
+        if (isWideLayout && onOpenQuickSwitcher != null)
+          _QuickSwitcherAction(onTap: onOpenQuickSwitcher!),
         _ChatSearchAction(searchOpen: searchOpen, onToggle: onToggleSearch),
         IconButton(
           tooltip: 'New Chat',
@@ -61,6 +82,48 @@ class ChatAppBar extends StatelessWidget implements PreferredSizeWidget {
       bottom: PreferredSize(
         preferredSize: const Size.fromHeight(1),
         child: Divider(color: c.border, height: 1),
+      ),
+    );
+  }
+}
+
+class _QuickSwitcherAction extends ConsumerWidget {
+  const _QuickSwitcherAction({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final c = context.featherColors;
+    final useMeta = ref.watch(featherPlatformProvider.select((p) => p.usesMetaShortcut));
+    final label = useMeta ? '⌘K' : 'Ctrl+K';
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 10),
+      child: Tooltip(
+        message: 'Quick Switcher ($label)',
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(8),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            decoration: BoxDecoration(
+              color: c.surface,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: c.border, width: 1),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.bolt_rounded, size: 13.5, color: c.inkSecondary),
+                const SizedBox(width: 4),
+                Text(
+                  label,
+                  style: FeatherStyle.mono(fontSize: 11, height: 1.2, color: c.inkSecondary),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -91,7 +154,8 @@ class _ChatSearchAction extends ConsumerWidget {
   }
 }
 
-String _formatTokenCount(int count) {
+/// Formats a token count into a concise human-readable label (`1.2k`, `2.4M`).
+String formatTokenCount(int count) {
   if (count >= 1000000) return '${(count / 1000000).toStringAsFixed(1)}M';
   if (count >= 1000) return '${(count / 1000).toStringAsFixed(1)}k';
   return '$count';
@@ -108,6 +172,7 @@ class _ChatAppBarTitle extends ConsumerWidget {
 
   ({String label, Color dotColor}) _hostPillInfo(
     FeatherColors c,
+    FeatherPlatform platform,
     HostProfile host,
     RuntimePhase runtimePhase,
     ConnectionPhase connPhase,
@@ -115,6 +180,9 @@ class _ChatAppBarTitle extends ConsumerWidget {
     bool hibernated,
   ) {
     if (host.isLocal) {
+      if (!platform.supportsLocalRuntime) {
+        return (label: 'No Host · Tap to add', dotColor: c.inkMuted);
+      }
       if (isConnected && runtimePhase == RuntimePhase.running) {
         return (label: 'Local · Ready', dotColor: c.success);
       }
@@ -122,7 +190,10 @@ class _ChatAppBarTitle extends ConsumerWidget {
         return (label: 'Local · Hibernated', dotColor: c.warning);
       }
       return switch (runtimePhase) {
-        RuntimePhase.notInstalled => (label: 'Local · Not installed', dotColor: c.inkMuted),
+        RuntimePhase.notInstalled => (
+          label: platform.supportsDesktopLocalEngine ? 'Local · Not started' : 'Local · Not installed',
+          dotColor: c.inkMuted,
+        ),
         RuntimePhase.downloading => (label: 'Local · Downloading...', dotColor: c.accent),
         RuntimePhase.extracting => (label: 'Local · Extracting...', dotColor: c.accent),
         RuntimePhase.starting => (label: 'Local · Starting...', dotColor: c.accent),
@@ -147,6 +218,7 @@ class _ChatAppBarTitle extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.featherColors;
+    final platform = ref.watch(featherPlatformProvider);
     final (title, lastUsage) = ref.watch(
       chatProvider.select((s) => (s.title, s.lastUsage)),
     );
@@ -158,10 +230,10 @@ class _ChatAppBarTitle extends ConsumerWidget {
     );
     final hibernated = ref.watch(engineHibernatedProvider);
 
-    final pill = _hostPillInfo(c, host, runtimePhase, connPhase, isConnected, hibernated);
+    final pill = _hostPillInfo(c, platform, host, runtimePhase, connPhase, isConnected, hibernated);
     final sessionTitle = (title?.trim().isNotEmpty ?? false) ? title!.trim() : 'DSH Feather';
     final totalTokens = lastUsage == null ? 0 : _totalTokenCount(lastUsage);
-    final compactTokens = totalTokens > 0 ? '${_formatTokenCount(totalTokens)} tok' : null;
+    final compactTokens = totalTokens > 0 ? '${formatTokenCount(totalTokens)} tok' : null;
 
     return InkWell(
       onTap: onTap,
@@ -231,7 +303,7 @@ class _ChatAppBarMenu extends ConsumerWidget {
   String _formatUsageSummary(TokenUsage usage) {
     final totalIn = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
     final total = totalIn + usage.outputTokens;
-    return 'Last turn: ${_formatTokenCount(total)} tok (${_formatTokenCount(totalIn)} in · ${_formatTokenCount(usage.outputTokens)} out)';
+    return 'Last turn: ${formatTokenCount(total)} tok (${formatTokenCount(totalIn)} in · ${formatTokenCount(usage.outputTokens)} out)';
   }
 
   @override

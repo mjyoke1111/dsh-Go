@@ -811,16 +811,16 @@
     "ohos-provider-body-timeout.diff": {
       "0.2.2-rc.1": {
         "node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js": {
-          "after": "e4603b156b55da42dc273da0e78421036670178a265e7480d44acae4779702f7",
-          "before": "a3e7c0f5ac845fb776d765c0884f5c49184a77f5d9895acdf1608f41a02ad26f"
+          "after": "d922719f670a4ffaa6ad9f9f7828d5335c0b7000f3dbbc204f7083631406f015",
+          "before": "2459aefc98f686b2f6692842a5b85d2071abcae165f6f6e09d0affc552d329a3"
         }
       }
     },
     "ohos-provider-stream-body-timeout.diff": {
       "0.2.2-rc.1": {
         "node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.js": {
-          "after": "35b5b4ca8a844ff7534ea733a9e105f257548403d3efe26557f2f0da568c4698",
-          "before": "ace2054cd46ed48685302943df1296fe7aa495762d6c4c050cf7ec0311c7ada8"
+          "after": "d6435208468cbe7b9298822ca5a912815ac46971216e78da1795be01ccf827fc",
+          "before": "32ebecf3c409302960d894e89c05fbbcc752c2e7ce87afdd46e35e5e25503b9f"
         },
         "node_modules/@earendil-works/pi-ai/dist/api/openai-responses.js": {
           "after": "d169e03e6f98dbb461d029ec4dd92e18e4e8306a0856e84733559bd61fbf180b",
@@ -1028,6 +1028,14 @@
         }
       }
     },
+    "piai-anthropic-split-crlf.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.js": {
+          "after": "32ebecf3c409302960d894e89c05fbbcc752c2e7ce87afdd46e35e5e25503b9f",
+          "before": "ace2054cd46ed48685302943df1296fe7aa495762d6c4c050cf7ec0311c7ada8"
+        }
+      }
+    },
     "piai-bedrock-usage-evidence.diff": {
       "0.2.2-rc.1": {
         "node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js": {
@@ -1081,6 +1089,26 @@
         "node_modules/@earendil-works/pi-ai/dist/utils/overflow.js": {
           "after": "9607498e3da8815d4f52ae1193d4f1d70cb2708930233903f2b4db3c7088e0e4",
           "before": "bc0b743fdbf33fe3dd2bb69b1838166ac0b6957f74051213fcaf336c11d041a3"
+        }
+      }
+    },
+    "piai-partial-openai-usage.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js": {
+          "after": "2459aefc98f686b2f6692842a5b85d2071abcae165f6f6e09d0affc552d329a3",
+          "before": "a3e7c0f5ac845fb776d765c0884f5c49184a77f5d9895acdf1608f41a02ad26f"
+        },
+        "node_modules/@earendil-works/pi-ai/dist/api/openai-responses-shared.js": {
+          "after": "aa9c0a9060ce517fac28fb40c40d86eb7c9171427b1fdbad91464a2cba273cae",
+          "before": "e331c9b4af384fe790e3637e0d5c9d1cbddb593781d07905925f6477cce8ac11"
+        }
+      }
+    },
+    "piai-responses-final-text.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@earendil-works/pi-ai/dist/api/openai-responses-shared.js": {
+          "after": "e331c9b4af384fe790e3637e0d5c9d1cbddb593781d07905925f6477cce8ac11",
+          "before": "00796997da00cd4cb77ae8c1c4bb92a3d4a4a4dd5bea18524de7173e4f877e4c"
         }
       }
     },
@@ -3152,6 +3180,7 @@
       "piai-anthropic-opus55-thinking.diff",
       "piai-google-openai-store.diff",
       "piai-mistral-openai-store.diff",
+      "piai-responses-final-text.diff",
       "plugin-manager-active-run-guard.diff",
       "plugin-manager-cancel-tree-confirmation.diff",
       "preset-legacy-delegation.diff",
@@ -3377,9 +3406,11 @@
       "phone-task-call-run-id.diff",
       "phone-model-minimum-reasoning.diff",
       "companion-screen-empty-piai.diff",
+      "piai-anthropic-split-crlf.diff",
       "phone-task-dispatch-seq.diff",
       "companion-screen-detail.diff",
-      "companion-screen-line-checkpoint.diff"
+      "companion-screen-line-checkpoint.diff",
+      "piai-partial-openai-usage.diff"
     ],
     "ohos": [
       "cordis-effect-dispose-completion.diff",
@@ -3392,6 +3423,7 @@
       "piai-anthropic-opus55-thinking.diff",
       "piai-google-openai-store.diff",
       "piai-mistral-openai-store.diff",
+      "piai-responses-final-text.diff",
       "plugin-manager-active-run-guard.diff",
       "plugin-manager-cancel-tree-confirmation.diff",
       "preset-legacy-delegation.diff",
@@ -3617,9 +3649,11 @@
       "phone-task-call-run-id.diff",
       "phone-model-minimum-reasoning.diff",
       "companion-screen-empty-piai.diff",
+      "piai-anthropic-split-crlf.diff",
       "phone-task-dispatch-seq.diff",
       "companion-screen-detail.diff",
       "companion-screen-line-checkpoint.diff",
+      "piai-partial-openai-usage.diff",
       "ohos-attachment-publication.diff",
       "ohos-attachment-diagnostic.diff",
       "ohos-hap-native-libraries.diff",

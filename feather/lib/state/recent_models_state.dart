@@ -24,7 +24,7 @@ class RecentModelEntry {
   };
 
   static RecentModelEntry? fromJson(Object? raw) {
-    if (raw is! Map) return null;
+    if (raw is! Map<Object?, Object?>) return null;
     final rawProvider = raw['provider'];
     final rawModel = raw['model'];
     if (rawProvider is! String || rawModel is! String) return null;
@@ -175,7 +175,7 @@ class RecentModelsController extends Notifier<Map<String, List<RecentModelEntry>
     if (raw == null || raw.isEmpty) return const <RecentModelEntry>[];
     try {
       final decoded = jsonDecode(raw);
-      if (decoded is! List) return const <RecentModelEntry>[];
+      if (decoded is! List<Object?>) return const <RecentModelEntry>[];
       final entries = <RecentModelEntry>[];
       final seen = <String>{};
       for (final item in decoded) {

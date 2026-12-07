@@ -61,6 +61,64 @@ Object? tryDecodeJson(String text) {
   }
 }
 
+/// Fused strict UTF-8 + JSON decoder (throws [FormatException] on malformed
+/// UTF-8 or JSON, matching `jsonDecode(utf8.decode(bytes))` without an
+/// intermediate [String] allocation).
+final Converter<List<int>, Object?> strictUtf8JsonDecoder = const Utf8Decoder().fuse(json.decoder);
+
+final Converter<List<int>, Object?> _lenientUtf8JsonDecoder =
+    const Utf8Decoder(allowMalformed: true).fuse(json.decoder);
+
+/// Decodes UTF-8 JSON bytes directly without an intermediate [String]; returns
+/// `null` on malformed JSON.
+Object? tryDecodeUtf8Json(List<int> bytes) {
+  try {
+    return _lenientUtf8JsonDecoder.convert(bytes);
+  } on FormatException {
+    return null;
+  }
+}
+
+/// Returns `true` when `bytes[start .. end)` contains only ASCII whitespace.
+bool isAsciiBlankBytes(List<int> bytes, [int start = 0, int? end]) {
+  final limit = end ?? bytes.length;
+  for (var i = start; i < limit; i++) {
+    final b = bytes[i];
+    if (b != 0x20 && b != 0x09 && b != 0x0d && b != 0x0a && b != 0x0b && b != 0x0c) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Returns the exact UTF-8 encoded byte length of [value] without allocating.
+///
+/// Matches `utf8.encode(value).length` including surrogate pairs (4 bytes) and
+/// unpaired surrogates (3 bytes as U+FFFD).
+int utf8ByteLength(String value) {
+  final len = value.length;
+  var bytes = 0;
+  for (var i = 0; i < len; i++) {
+    final unit = value.codeUnitAt(i);
+    if (unit < 0x80) {
+      bytes += 1;
+    } else if (unit < 0x800) {
+      bytes += 2;
+    } else if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < len) {
+      final next = value.codeUnitAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
 final Random _random = Random.secure();
 
 const _hexDigits = <int>[

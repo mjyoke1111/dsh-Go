@@ -24,7 +24,7 @@ const String kFeatherMethodClearCompileCache = 'clearCompileCache';
 const String kFeatherEventTypeNetworkChanged = 'networkChanged';
 
 /// Pinned standalone arm64-v8a local runtime release hosted on GitHub Releases.
-/// Downloading this on demand keeps the APK ~15 MB instead of ~200 MB.
+/// Downloading this on demand keeps the Android APK lightweight.
 class FeatherRuntimeRelease {
   const FeatherRuntimeRelease._();
 
@@ -47,6 +47,10 @@ class FeatherRuntimeRelease {
       'https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r17/engine-arm64-v8a.tar.zst';
   static const String engineSha256 = '4d737e3001c3b846dd4c7ca85cd6fb4fb3070cf79c14ff89c6ce2e76e417082c';
   static const int engineSizeBytes = 76823823;
+
+  static String formatApproxMb(int bytes) => '~${(bytes / (1024 * 1024)).round()} MB';
+  static String get approxInstallLabel => formatApproxMb(rootfsSizeBytes);
+  static String get approxEngineDeltaLabel => formatApproxMb(engineSizeBytes);
 }
 
 /// Lifecycle phase of the on-device local DSH runtime.
@@ -127,7 +131,7 @@ class RuntimeStatus {
   final int downloadedBytes;
   final int totalBytes;
 
-  /// Human-readable short progress label (e.g. `"Downloading 42 / 148 MB"`).
+  /// Human-readable short progress label (e.g. `"Downloading 64 / 163 MB"`).
   final String? detail;
 
   /// `http://127.0.0.1:<port>` when `phase == running`.
@@ -151,7 +155,7 @@ class RuntimeStatus {
   /// Error explanation when `phase == error`.
   final String? errorMessage;
 
-  /// Active launch backend (`direct` / `proot` / `tawcroot`).
+  /// Active launch backend (`direct`, `proot`, `tawcroot`, or `desktop-process`).
   final String? launchMethod;
 
   bool get isRunning => phase == RuntimePhase.running && baseUrl != null && token != null;

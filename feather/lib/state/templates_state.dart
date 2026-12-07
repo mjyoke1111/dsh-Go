@@ -29,7 +29,7 @@ class PromptTemplate {
   };
 
   static PromptTemplate? fromJson(Object? raw) {
-    if (raw is! Map) return null;
+    if (raw is! Map<Object?, Object?>) return null;
     final id = raw['id'];
     final title = raw['title'];
     final prompt = raw['prompt'];
@@ -213,7 +213,7 @@ class TemplatesController extends Notifier<List<PromptTemplate>> {
     if (raw == null || raw.isEmpty) return const [];
     try {
       final decoded = jsonDecode(raw);
-      if (decoded is! List) return const [];
+      if (decoded is! List<Object?>) return const [];
       final seenIds = {for (final builtIn in kBuiltInPromptTemplates) builtIn.id};
       final custom = <PromptTemplate>[];
       for (final item in decoded) {

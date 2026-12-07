@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../core/feather_platform.dart';
 import '../../core/runtime_contract.dart';
 import '../../runtime/engine_hibernate.dart';
 import '../../runtime/runtime_controller.dart';
@@ -64,7 +65,7 @@ Future<void> _openValidatedUrl(
   }
 }
 
-/// 1. Isolated API Keys & Providers section.
+/// Isolated API Keys & Providers section.
 class ApiKeysAndProvidersSection extends ConsumerStatefulWidget {
   const ApiKeysAndProvidersSection({super.key});
 
@@ -285,9 +286,13 @@ class _ApiKeysAndProvidersSectionState extends ConsumerState<ApiKeysAndProviders
                     children: [
                       Icon(Icons.add_rounded, size: 18, color: c.accent),
                       const SizedBox(width: 8),
-                      Text(
-                        'Add Custom Provider',
-                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: c.accent),
+                      Expanded(
+                        child: Text(
+                          'Add Custom Provider',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: c.accent),
+                        ),
                       ),
                     ],
                   ),
@@ -305,14 +310,14 @@ class _ApiKeysAndProvidersSectionState extends ConsumerState<ApiKeysAndProviders
   }
 }
 
-/// 2. Isolated Local Engine section.
+/// Isolated Local Engine section.
 class LocalEngineSection extends ConsumerWidget {
   const LocalEngineSection({super.key});
 
-  String _enginePhaseLabel(RuntimePhase phase, bool hibernated) {
+  String _enginePhaseLabel(RuntimePhase phase, bool hibernated, {required bool isDesktop}) {
     if (hibernated && phase == RuntimePhase.installed) return 'Hibernated';
     return switch (phase) {
-      RuntimePhase.notInstalled => 'Not installed',
+      RuntimePhase.notInstalled => isDesktop ? 'Not started' : 'Not installed',
       RuntimePhase.downloading => 'Downloading',
       RuntimePhase.extracting => 'Extracting',
       RuntimePhase.installed => 'Stopped',
@@ -339,9 +344,9 @@ class LocalEngineSection extends ConsumerWidget {
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Uninstall local engine'),
-        content: const Text(
-          'This removes the ~163 MB Linux, Node.js, and DSH runtime from app storage. '
-          'You can download it again anytime.',
+        content: Text(
+          'This removes the ${FeatherRuntimeRelease.approxInstallLabel} Linux, Node.js, and DSH runtime '
+          'from app storage. You can download it again anytime.',
         ),
         actions: [
           TextButton(onPressed: () => Navigator.of(dialogContext).pop(false), child: const Text('Cancel')),
@@ -362,10 +367,16 @@ class LocalEngineSection extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final platform = ref.watch(featherPlatformProvider);
+    if (!platform.supportsLocalRuntime) {
+      return const SizedBox.shrink();
+    }
+
     final c = context.featherColors;
     final runtime = ref.watch(runtimeStatusProvider);
     final hibernated = ref.watch(engineHibernatedProvider);
     final autoHibernate = ref.watch(settingsProvider.select((s) => s.autoHibernate));
+    final isDesktop = platform.supportsDesktopLocalEngine;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -384,7 +395,7 @@ class LocalEngineSection extends ConsumerWidget {
                       children: [
                         Expanded(
                           child: Text(
-                            'On-Device Runtime',
+                            isDesktop ? 'Local DSH Engine' : 'On-Device Runtime',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: Theme.of(context).textTheme.titleSmall,
@@ -392,7 +403,7 @@ class LocalEngineSection extends ConsumerWidget {
                         ),
                         const SizedBox(width: 8),
                         _StatusTag(
-                          label: _enginePhaseLabel(runtime.phase, hibernated),
+                          label: _enginePhaseLabel(runtime.phase, hibernated, isDesktop: isDesktop),
                           color: _enginePhaseColor(c, runtime.phase, hibernated),
                         ),
                       ],
@@ -407,8 +418,9 @@ class LocalEngineSection extends ConsumerWidget {
                         if (runtime.dshVersion != null) _MonoMeta('DSH ${runtime.dshVersion}'),
                       ],
                     ),
-                    if (runtime.phase == RuntimePhase.downloading ||
-                        runtime.phase == RuntimePhase.extracting) ...[
+                    if (!isDesktop &&
+                        (runtime.phase == RuntimePhase.downloading ||
+                            runtime.phase == RuntimePhase.extracting)) ...[
                       const SizedBox(height: 12),
                       ClipRRect(
                         borderRadius: BorderRadius.circular(4),
@@ -436,17 +448,28 @@ class LocalEngineSection extends ConsumerWidget {
                       spacing: 8,
                       runSpacing: 8,
                       children: [
-                        if (!(runtime.phase.isInstalled || runtime.runtimeVersion != null) && !runtime.phase.isBusy)
-                          FilledButton(
-                            onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).installAndStart()),
-                            child: const Text('Install Local Engine (~163 MB)'),
-                          ),
-                        if (runtime.phase == RuntimePhase.installed ||
-                            (runtime.phase == RuntimePhase.error && runtime.runtimeVersion != null))
-                          FilledButton(
-                            onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).start()),
-                            child: const Text('Start'),
-                          ),
+                        if (isDesktop) ...[
+                          if ((runtime.phase == RuntimePhase.notInstalled ||
+                                  runtime.phase == RuntimePhase.installed ||
+                                  runtime.phase == RuntimePhase.error) &&
+                              !runtime.phase.isBusy)
+                            FilledButton(
+                              onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).start()),
+                              child: const Text('Start Local dsh'),
+                            ),
+                        ] else ...[
+                          if (!(runtime.phase.isInstalled || runtime.runtimeVersion != null) && !runtime.phase.isBusy)
+                            FilledButton(
+                              onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).installAndStart()),
+                              child: Text('Install Local Engine (${FeatherRuntimeRelease.approxInstallLabel})'),
+                            ),
+                          if (runtime.phase == RuntimePhase.installed ||
+                              (runtime.phase == RuntimePhase.error && runtime.runtimeVersion != null))
+                            FilledButton(
+                              onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).start()),
+                              child: const Text('Start'),
+                            ),
+                        ],
                         if (runtime.phase == RuntimePhase.running) ...[
                           OutlinedButton(
                             onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).stop()),
@@ -462,11 +485,11 @@ class LocalEngineSection extends ConsumerWidget {
                             onPressed: () => unawaited(showEngineLogsSheet(context, ref)),
                             child: const Text('View Logs'),
                           ),
-                        if (runtime.phase.isInstalled || runtime.runtimeVersion != null)
+                        if (!isDesktop && (runtime.phase.isInstalled || runtime.runtimeVersion != null))
                           OutlinedButton(
                             onPressed: runtime.phase.isBusy ? null : () => unawaited(_confirmUninstall(context, ref)),
                             style: OutlinedButton.styleFrom(foregroundColor: c.danger),
-                            child: const Text('Uninstall (~163 MB)'),
+                            child: Text('Uninstall (${FeatherRuntimeRelease.approxInstallLabel})'),
                           ),
                       ],
                     ),
@@ -485,7 +508,9 @@ class LocalEngineSection extends ConsumerWidget {
                           Text('Auto-Hibernate', style: Theme.of(context).textTheme.titleSmall),
                           const SizedBox(height: 2),
                           Text(
-                            'Pause local engine after 3 min idle to save battery',
+                            isDesktop
+                                ? 'Pause local engine after 3 min idle to save memory'
+                                : 'Pause local engine after 3 min idle to save battery',
                             style: TextStyle(fontSize: 12.5, color: c.inkSecondary),
                           ),
                         ],
@@ -510,7 +535,7 @@ class LocalEngineSection extends ConsumerWidget {
   }
 }
 
-/// 3. Isolated Hosts & SSH section.
+/// Isolated Hosts & SSH section.
 class HostsAndSshSection extends ConsumerWidget {
   const HostsAndSshSection({super.key});
 
@@ -559,7 +584,11 @@ class HostsAndSshSection extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.featherColors;
+    final platform = ref.watch(featherPlatformProvider);
     final hostsState = ref.watch(hostsProvider);
+    final visibleHosts = platform.supportsLocalRuntime
+        ? hostsState.hosts
+        : hostsState.hosts.where((h) => !h.isLocal).toList(growable: false);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -569,22 +598,31 @@ class HostsAndSshSection extends ConsumerWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              for (var i = 0; i < hostsState.hosts.length; i++) ...[
+              if (visibleHosts.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Text(
+                    'No remote or SSH hosts configured yet.',
+                    style: TextStyle(fontSize: 13, color: c.inkMuted),
+                  ),
+                ),
+              for (var i = 0; i < visibleHosts.length; i++) ...[
                 if (i > 0) Divider(color: c.border, height: 1),
                 _HostRow(
-                  host: hostsState.hosts[i],
-                  active: hostsState.hosts[i].id == hostsState.activeHostId,
+                  host: visibleHosts[i],
+                  platform: platform,
+                  active: visibleHosts[i].id == hostsState.activeHostId,
                   onSelect: () {
-                    final h = hostsState.hosts[i];
+                    final h = visibleHosts[i];
                     unawaited(ref.read(hostsProvider.notifier).selectHost(h.id));
                     ref.read(engineHibernatedProvider.notifier).onActiveHostChanged(h.isLocal);
                   },
-                  onEdit: hostsState.hosts[i].isLocal
+                  onEdit: visibleHosts[i].isLocal
                       ? null
-                      : () => unawaited(_addOrEditHost(context, ref, hostsState.hosts[i])),
-                  onDelete: hostsState.hosts[i].isLocal
+                      : () => unawaited(_addOrEditHost(context, ref, visibleHosts[i])),
+                  onDelete: visibleHosts[i].isLocal
                       ? null
-                      : () => unawaited(_confirmRemoveHost(context, ref, hostsState.hosts[i])),
+                      : () => unawaited(_confirmRemoveHost(context, ref, visibleHosts[i])),
                 ),
               ],
               Divider(color: c.border, height: 1),
@@ -597,9 +635,13 @@ class HostsAndSshSection extends ConsumerWidget {
                     children: [
                       Icon(Icons.add_rounded, size: 18, color: c.accent),
                       const SizedBox(width: 8),
-                      Text(
-                        'Add Remote / SSH Host',
-                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: c.accent),
+                      Expanded(
+                        child: Text(
+                          'Add Remote / SSH Host',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: c.accent),
+                        ),
                       ),
                     ],
                   ),
@@ -613,13 +655,14 @@ class HostsAndSshSection extends ConsumerWidget {
   }
 }
 
-/// 4. Isolated Appearance & Haptics section.
+/// Isolated Appearance & Haptics section.
 class AppearanceSection extends ConsumerWidget {
   const AppearanceSection({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.featherColors;
+    final platform = ref.watch(featherPlatformProvider);
     final (themeMode, hapticsEnabled) = ref.watch(
       settingsProvider.select((s) => (s.themeMode, s.hapticsEnabled)),
     );
@@ -635,49 +678,52 @@ class AppearanceSection extends ConsumerWidget {
             unawaited(ref.read(settingsProvider.notifier).setThemeMode(mode));
           },
         ),
-        const SizedBox(height: 10),
-        _FlatCard(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text('Haptic Feedback', style: Theme.of(context).textTheme.titleSmall),
-                      const SizedBox(height: 2),
-                      Text(
-                        'Subtle tactile feedback on send, DeepThink, and toggles',
-                        style: TextStyle(fontSize: 12.5, color: c.inkSecondary),
-                      ),
-                    ],
+        if (!platform.isDesktop) ...[
+          const SizedBox(height: 10),
+          _FlatCard(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Haptic Feedback', style: Theme.of(context).textTheme.titleSmall),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Subtle tactile feedback on send, DeepThink, and toggles',
+                          style: TextStyle(fontSize: 12.5, color: c.inkSecondary),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                const SizedBox(width: 10),
-                Switch(
-                  value: hapticsEnabled,
-                  onChanged: (value) {
-                    if (value) FeatherHaptics.selection(true);
-                    unawaited(ref.read(settingsProvider.notifier).setHapticsEnabled(value));
-                  },
-                ),
-              ],
+                  const SizedBox(width: 10),
+                  Switch(
+                    value: hapticsEnabled,
+                    onChanged: (value) {
+                      if (value) FeatherHaptics.selection(true);
+                      unawaited(ref.read(settingsProvider.notifier).setHapticsEnabled(value));
+                    },
+                  ),
+                ],
+              ),
             ),
           ),
-        ),
+        ],
       ],
     );
   }
 }
 
-/// 5. Isolated About & Updates section powered by [updateCheckerProvider].
+/// Isolated About & Updates section powered by [updateCheckerProvider].
 class AboutSection extends ConsumerWidget {
   const AboutSection({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.featherColors;
+    final platform = ref.watch(featherPlatformProvider);
     final updateState = ref.watch(updateCheckerProvider);
     final checking = updateState.checking;
     final info = updateState.info;
@@ -783,11 +829,13 @@ class AboutSection extends ConsumerWidget {
                       onPressed: () => unawaited(
                         _openValidatedUrl(
                           context,
-                          info.apkDownloadUrl ?? info.releaseUrl,
+                          info.downloadUrl ?? info.apkDownloadUrl ?? info.releaseUrl,
                           requireGitHubHost: true,
                         ),
                       ),
-                      child: const Text('Download APK'),
+                      child: Text(
+                        info.downloadLabel ?? (platform.isAndroid ? 'Download APK' : 'Download Update'),
+                      ),
                     ),
                   ),
                 ),
@@ -1016,6 +1064,7 @@ class _ProviderRow extends StatelessWidget {
 class _HostRow extends StatelessWidget {
   const _HostRow({
     required this.host,
+    required this.platform,
     required this.active,
     required this.onSelect,
     this.onEdit,
@@ -1023,6 +1072,7 @@ class _HostRow extends StatelessWidget {
   });
 
   final HostProfile host;
+  final FeatherPlatform platform;
   final bool active;
   final VoidCallback onSelect;
   final VoidCallback? onEdit;
@@ -1032,7 +1082,7 @@ class _HostRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.featherColors;
     final icon = switch (host.kind) {
-      HostKind.local => Icons.smartphone_rounded,
+      HostKind.local => platform.isDesktop ? Icons.computer_rounded : Icons.smartphone_rounded,
       HostKind.directHttp => Icons.lan_outlined,
       HostKind.sshTunnel => Icons.terminal_rounded,
     };
@@ -1055,7 +1105,7 @@ class _HostRow extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    host.name,
+                    host.displayNameFor(platform),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -1066,7 +1116,7 @@ class _HostRow extends StatelessWidget {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    host.subtitle,
+                    host.subtitleFor(platform),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: FeatherStyle.mono(fontSize: 11.5, height: 1.25, color: c.inkMuted),

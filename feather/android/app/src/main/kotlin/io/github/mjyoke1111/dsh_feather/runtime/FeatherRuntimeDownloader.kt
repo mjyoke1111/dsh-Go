@@ -540,7 +540,7 @@ class FeatherRuntimeDownloader(
         if (!manifest.isLayered || manifest.archives.size != 2) return false
         val baseArchive = manifest.baseArchive ?: return false
         val engineArchive = manifest.engineArchive ?: return false
-        val expectedBaseSha = baseArchive.sha256?.takeIf { SHA256_REGEX.matches(it) } ?: return false
+        val expectedBaseSha = baseArchive.sha256?.takeIf { FeatherManifest.SHA256_REGEX.matches(it) } ?: return false
         if (engineArchive.sha256.isNullOrEmpty()) return false
 
         val installedBaseSha = installedBaseSha256InDir(baseDir) ?: return false
@@ -1745,17 +1745,11 @@ class FeatherRuntimeDownloader(
         runCatching { Os.chmod(tmpDir.path, 0x1FF) } // 0777
         tmpDir.setWritable(true, false)
 
-        // /etc/resolv.conf with active Android DNS + 8.8.8.8 / 1.1.1.1 fallback.
         refreshResolvConf(context, staging)
-
-        // Ensure /etc/passwd has root entry.
         ensurePasswd(staging)
-
-        // Ensure /etc/group has root entry and Android process supplementary GIDs.
         val addedGroups = ensureGroupEntries(staging)
         onLog("[feather] guest setup complete (workspace /data/ws, added $addedGroups android group entries)")
 
-        // Write default AGENTS.md if absent so DSH knows the Android environment & workspace.
         val agentsFile = File(staging, "root/.dsh/AGENTS.md")
         if (!Files.exists(agentsFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             agentsFile.parentFile?.mkdirs()
@@ -2374,7 +2368,6 @@ class FeatherRuntimeDownloader(
         private const val CONNECT_TIMEOUT_MS = 30_000
         private const val READ_TIMEOUT_MS = 60_000
         private const val HTTP_RANGE_NOT_SATISFIABLE = 416
-        private val SHA256_REGEX = Regex("[0-9a-fA-F]{64}")
         private val ENGINE_SWAP_TARGETS = listOf("opt/dsh", "opt/dsh-go", "usr/local/bin/dsh")
         private val CONTENT_RANGE_REGEX = Regex(
             "^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$",
@@ -2394,14 +2387,6 @@ class FeatherRuntimeDownloader(
         fun runtimeDir(context: Context): File = File(context.filesDir, "runtime")
 
         fun rootfsDir(context: Context): File = rootfsDirInDir(runtimeDir(context))
-
-        fun manifestFile(context: Context): File = manifestFileInDir(runtimeDir(context))
-
-        fun versionFile(context: Context): File = versionFileInDir(runtimeDir(context))
-
-        fun baseSha256File(context: Context): File = baseSha256FileInDir(runtimeDir(context))
-
-        fun extractStatsFile(context: Context): File = extractStatsFileInDir(runtimeDir(context))
 
         internal fun rootfsDirInDir(baseDir: File): File = File(baseDir, "rootfs")
 
@@ -2534,8 +2519,6 @@ class FeatherRuntimeDownloader(
             )
         }.getOrNull()
 
-        fun installedVersion(context: Context): String? = installedVersionInDir(runtimeDir(context))
-
         internal fun installedVersionInDir(baseDir: File): String? {
             val rootfs = rootfsDirInDir(baseDir)
             val version = versionFileInDir(baseDir)
@@ -2549,9 +2532,6 @@ class FeatherRuntimeDownloader(
             return runCatching { version.readText(Charsets.UTF_8).trim().ifEmpty { null } }.getOrNull()
         }
 
-        fun loadInstalledManifest(context: Context): FeatherManifest? =
-            loadInstalledManifestInDir(runtimeDir(context))
-
         internal fun loadInstalledManifestInDir(baseDir: File): FeatherManifest? {
             val file = manifestFileInDir(baseDir)
             if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
@@ -2562,7 +2542,7 @@ class FeatherRuntimeDownloader(
             val file = baseSha256FileInDir(baseDir)
             if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
             val text = runCatching { file.readText(Charsets.UTF_8).trim().lowercase() }.getOrNull() ?: return null
-            return text.takeIf { SHA256_REGEX.matches(it) }
+            return text.takeIf { FeatherManifest.SHA256_REGEX.matches(it) }
         }
 
         internal fun persistExtractStatsInDir(baseDir: File, stats: ExtractStats) {
@@ -2587,8 +2567,6 @@ class FeatherRuntimeDownloader(
                 tmp.delete()
             }
         }
-
-        fun loadExtractStats(context: Context): ExtractStats? = loadExtractStatsInDir(runtimeDir(context))
 
         internal fun loadExtractStatsInDir(baseDir: File): ExtractStats? {
             val file = extractStatsFileInDir(baseDir)

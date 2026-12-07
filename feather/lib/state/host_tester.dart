@@ -5,6 +5,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:dsh_client/dsh_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/direct_http_endpoint.dart';
 import 'hosts_state.dart';
 import 'ssh_tunnel.dart';
 
@@ -128,9 +129,9 @@ Future<HostTestResult> _testDirectHttp(
   required Stopwatch stopwatch,
   HostTestCancelToken? cancelToken,
 }) async {
-  final ({Uri baseUri, String? token}) resolved;
+  final DirectHttpEndpoint resolved;
   try {
-    resolved = _resolveDirectHttpTarget(host);
+    resolved = resolveDirectHttpEndpoint(host, requireToken: false);
   } on FormatException catch (error) {
     stopwatch.stop();
     return HostTestResult(
@@ -345,7 +346,7 @@ Future<HostTestResult> _testSshTunnel(
     final activeConnection = connection;
     internalCancel.onCancel(() => activeConnection.close(force: true));
 
-    final remoteToken = _extractToken(host.remoteToken);
+    final remoteToken = extractLaunchToken(host.remoteToken);
     if (remoteToken != null && remoteToken.isNotEmpty) {
       await activeConnection.login(remoteToken).timeout(_remainingBudget(stopwatch, timeout));
       if (cancelToken?.isCancelled ?? false) return _cancelledResult(stopwatch);
@@ -498,48 +499,6 @@ Future<HostTestResult> _testSshTunnel(
       }
     }
   }
-}
-
-({Uri baseUri, String? token}) _resolveDirectHttpTarget(HostProfile host) {
-  final rawUrl = host.url?.trim() ?? '';
-  if (rawUrl.isEmpty) {
-    throw const FormatException('Server URL is required.');
-  }
-
-  final parsedLaunch = DshLaunchUrl.tryParse(rawUrl);
-  if (parsedLaunch != null) {
-    final explicitToken = _extractToken(host.token);
-    return (
-      baseUri: parsedLaunch.baseUri,
-      token: explicitToken ?? parsedLaunch.token,
-    );
-  }
-
-  final candidate = rawUrl.contains('://') ? rawUrl : 'http://$rawUrl';
-  final uri = Uri.tryParse(candidate);
-  if (uri == null ||
-      (uri.scheme != 'http' && uri.scheme != 'https') ||
-      uri.host.isEmpty ||
-      (uri.hasPort && (uri.port <= 0 || uri.port > 65535))) {
-    throw const FormatException('Enter a valid http:// or https:// URL.');
-  }
-
-  final queryToken = uri.queryParameters['token']?.trim();
-  final token = _extractToken(host.token) ?? (queryToken != null && queryToken.isNotEmpty ? queryToken : null);
-  final cleanUri = Uri(
-    scheme: uri.scheme,
-    host: uri.host,
-    port: uri.hasPort ? uri.port : (uri.scheme == 'https' ? 443 : 80),
-    path: uri.path == '/' ? '' : uri.path,
-  );
-  return (baseUri: cleanUri, token: token);
-}
-
-String? _extractToken(String? raw) {
-  final trimmed = raw?.trim();
-  if (trimmed == null || trimmed.isEmpty) return null;
-  final launch = DshLaunchUrl.tryParse(trimmed);
-  return launch != null ? launch.token : trimmed;
 }
 
 HostTestResult _formatDshFailure(

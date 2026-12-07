@@ -59,7 +59,7 @@ Map<String, Object?> decodeBinaryResponse(Uint8List body, String boundary) {
   final fields = parseFormData(body, boundary);
   final metadata = fields.remove('metadata');
   if (metadata == null) throw const DshProtocolException('binary response without metadata');
-  final envelope = asMap(tryDecodeJson(utf8.decode(metadata, allowMalformed: true)));
+  final envelope = asMap(tryDecodeUtf8Json(metadata));
   final result = asMap(envelope?['result']);
   final attachments = envelope?['attachments'];
   if (envelope == null || result == null || result['ok'] != true || attachments is! List || attachments.isEmpty) {

@@ -48,7 +48,7 @@ data class FeatherManifest(
             ?: if (isLayered && archives.size >= 2) archives[1] else null
 
     companion object {
-        private val SHA256_REGEX = Regex("[0-9a-fA-F]{64}")
+        internal val SHA256_REGEX = Regex("[0-9a-fA-F]{64}")
         private val ROLE_REGEX = Regex("[a-z0-9][a-z0-9_-]{0,31}")
         private val SUPPORTED_ABIS = setOf("arm64-v8a", "x86_64")
         private val SUPPORTED_FORMATS = setOf("tar.zst", "tar.xz", "tar.gz")

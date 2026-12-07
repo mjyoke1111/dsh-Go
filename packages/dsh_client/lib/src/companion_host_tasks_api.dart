@@ -10,6 +10,7 @@ import 'package:crypto/crypto.dart' show sha256;
 import 'carrier.dart';
 import 'connection.dart';
 import 'errors.dart';
+import 'json.dart';
 import 'session_api.dart';
 
 const _path = '/dsh-go/v1/companion/tasks';
@@ -380,13 +381,13 @@ extension CompanionHostTasksApi on DshClient {
       }
       final line = BytesBuilder(copy: false);
       var received = false;
-      void emit() {
-        if (line.isEmpty) {
+      void emitBytes(Uint8List bytes) {
+        if (bytes.isEmpty) {
           return;
         }
         final Object? value;
         try {
-          value = jsonDecode(utf8.decode(line.takeBytes()));
+          value = strictUtf8JsonDecoder.convert(bytes);
         } on FormatException {
           _invalid();
         }
@@ -414,9 +415,15 @@ extension CompanionHostTasksApi on DshClient {
             if (line.length + index - start > 1024 * 1024) {
               _invalid();
             }
-            line.add(Uint8List.sublistView(chunk, start, index));
             if (index != chunk.length) {
-              emit();
+              if (line.isEmpty) {
+                emitBytes(Uint8List.sublistView(chunk, start, index));
+              } else {
+                if (index > start) line.add(Uint8List.sublistView(chunk, start, index));
+                emitBytes(line.takeBytes());
+              }
+            } else if (index > start) {
+              line.add(Uint8List.sublistView(chunk, start, index));
             }
             start = index + 1;
           }
@@ -427,7 +434,9 @@ extension CompanionHostTasksApi on DshClient {
           rethrow;
         }
       }
-      emit();
+      if (line.isNotEmpty) {
+        emitBytes(line.takeBytes());
+      }
       if (!received && !abort.isAborted) {
         _invalid();
       }
@@ -548,7 +557,7 @@ extension CompanionHostTasksApi on DshClient {
             : map['reason'] is! String || (map['reason']! as String).isEmpty)) {
       _invalid();
     }
-    if (map['status'] == 'available' && utf8.encode(map['content']! as String).length > 65536) {
+    if (map['status'] == 'available' && utf8ByteLength(map['content']! as String) > 65536) {
       _invalid();
     }
     return map;
@@ -571,7 +580,7 @@ _Row _decode(DshHttpResponse response) {
     _invalid();
   }
   try {
-    final value = jsonDecode(utf8.decode(response.body));
+    final value = strictUtf8JsonDecoder.convert(response.body);
     if (value is Map<String, Object?>) {
       return value;
     }

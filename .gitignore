@@ -46,3 +46,9 @@ site/build/
 runtime/ohos/process/build/
 # NodeMobile, the runtime archive and addon sources: tooling/ios/prepare-engine.sh
 app/ios/Engine/
+
+# OS & editor artifacts
+.DS_Store
+.idea/
+*.iml
+*.swp

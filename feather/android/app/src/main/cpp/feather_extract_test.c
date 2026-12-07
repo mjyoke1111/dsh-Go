@@ -19,9 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
-/* =========================================================================
- * Minimal Test Assertions & Temp Directory Helpers
- * ========================================================================= */
+/* Minimal test assertions and temp directory helpers */
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -115,9 +113,7 @@ static void write_file_all(const char *path, const void *data, size_t len, mode_
     ASSERT_TRUE(close(fd) == 0);
 }
 
-/* =========================================================================
- * Dynamic Byte Buffer, Tar Builder & RFC 8878 Zstd Raw Frame Writer
- * ========================================================================= */
+/* Dynamic byte buffer, tar builder, and RFC 8878 Zstd raw frame writer */
 
 typedef struct {
     uint8_t *data;
@@ -308,9 +304,7 @@ static void write_tar_as_zst(const char *path, const bytebuf_t *tar) {
     bb_free(&zst);
 }
 
-/* =========================================================================
- * Test 1: Regular files, empty files, umask-immune fchmod, read-only dirs
- * ========================================================================= */
+/* Test 1: Regular files, empty files, umask-immune fchmod, read-only dirs */
 
 static void test_basic_files_modes_and_readonly_dir(void) {
     char tmp[256], arc[512], root[512], p[1024];
@@ -369,9 +363,7 @@ static void test_basic_files_modes_and_readonly_dir(void) {
     rm_rf_test(tmp);
 }
 
-/* =========================================================================
- * Test 2: Tar-Slip ('..' and absolute paths) rejection
- * ========================================================================= */
+/* Test 2: Tar-Slip ('..' and absolute paths) rejection */
 
 static void test_tarslip_traversal_and_absolute_paths(void) {
     char tmp[256], arc[512], root[512], p[1024], abs_target[512];
@@ -413,9 +405,7 @@ static void test_tarslip_traversal_and_absolute_paths(void) {
     rm_rf_test(tmp);
 }
 
-/* =========================================================================
- * Test 3 & 4: Dot-segment overwrite & Usr-merge symlink canonicalization
- * ========================================================================= */
+/* Test 3 & 4: Dot-segment overwrite and usr-merge symlink canonicalization */
 
 static void test_dot_segment_and_usr_merge_canonicalization(void) {
     char tmp[256], arc[512], root[512], victim1[512], victim2[512], p[1024];
@@ -484,9 +474,7 @@ static void test_dot_segment_and_usr_merge_canonicalization(void) {
     rm_rf_test(tmp);
 }
 
-/* =========================================================================
- * Test 5 & 6: Symlink escape after cache warmup, relative .. escape, loops
- * ========================================================================= */
+/* Test 5 & 6: Symlink escape after cache warmup, relative '..' escape, loops */
 
 static void test_symlink_cache_eviction_relative_escape_and_loops(void) {
     char tmp[256], arc[512], root[512], outside[512], p[1024];
@@ -550,9 +538,7 @@ static void test_symlink_cache_eviction_relative_escape_and_loops(void) {
     rm_rf_test(tmp);
 }
 
-/* =========================================================================
- * Test 7: Hardlink-via-symlink escape vs legitimate hardlink
- * ========================================================================= */
+/* Test 7: Hardlink-via-symlink escape vs legitimate hardlink */
 
 static void test_hardlink_security_and_copy(void) {
     char tmp[256], arc[512], root[512], secret[512], p[1024];
@@ -603,9 +589,7 @@ static void test_hardlink_security_and_copy(void) {
     rm_rf_test(tmp);
 }
 
-/* =========================================================================
- * Test 8: Symlink over deferred dir chmod
- * ========================================================================= */
+/* Test 8: Symlink over deferred dir chmod */
 
 static void test_symlink_over_deferred_dir_chmod(void) {
     char tmp[256], arc[512], root[512], outside_file[512], p[1024];
@@ -636,9 +620,7 @@ static void test_symlink_over_deferred_dir_chmod(void) {
     rm_rf_test(tmp);
 }
 
-/* =========================================================================
- * Test 9 & 10: Oversized / Zero / Negative Ext Headers + Embedded NUL Bytes
- * ========================================================================= */
+/* Test 9 & 10: Oversized/zero/negative ext headers and embedded NUL bytes */
 
 static void test_malformed_ext_headers_and_embedded_nul(void) {
     char tmp[256], arc[512], root[512], p[1024], err[256];
@@ -729,9 +711,7 @@ static void test_malformed_ext_headers_and_embedded_nul(void) {
     rm_rf_test(tmp);
 }
 
-/* =========================================================================
- * Test 11: PAX path/linkpath/size, GNU 'L'/'K', USTAR prefix, 'g', base-256
- * ========================================================================= */
+/* Test 11: PAX path/linkpath/size, GNU 'L'/'K', USTAR prefix, 'g', base-256 */
 
 static void test_pax_gnu_ustar_base256_and_special_skip(void) {
     char tmp[256], arc[512], root[512], p[1024], err[256];
@@ -852,9 +832,7 @@ static void test_pax_gnu_ustar_base256_and_special_skip(void) {
     rm_rf_test(tmp);
 }
 
-/* =========================================================================
- * Test 12: Large file (> 256 KiB) sparse zero-page holes + ftruncate
- * ========================================================================= */
+/* Test 12: Large file (> 256 KiB) sparse zero-page holes and ftruncate */
 
 static void test_large_sparse_holes(void) {
     char tmp[256], arc[512], root[512], p[1024], err[256];
@@ -925,9 +903,7 @@ static void test_large_sparse_holes(void) {
     rm_rf_test(tmp);
 }
 
-/* =========================================================================
- * Test 13: Safe Dir Replacement (w/ nested symlink) & Overwrite Race Stress
- * ========================================================================= */
+/* Test 13: Safe dir replacement (nested symlink) and overwrite race stress */
 
 static void test_dir_replacement_and_overwrite_stress(void) {
     char tmp[256], arc[512], root[512], outside[512], outside_keep[1024], p[1024], err[256];
@@ -977,9 +953,7 @@ static void test_dir_replacement_and_overwrite_stress(void) {
     rm_rf_test(tmp);
 }
 
-/* =========================================================================
- * Test 14: Corrupt / Truncated / Empty / Multi-Frame Zstd & Truncated Tar
- * ========================================================================= */
+/* Test 14: Corrupt/truncated/empty/multi-frame Zstd and truncated tar */
 
 static void test_corrupt_truncated_and_multiframe_zstd(void) {
     char tmp[256], arc[512], root[512], p[1024], err[256];
@@ -1073,9 +1047,7 @@ static void test_corrupt_truncated_and_multiframe_zstd(void) {
     rm_rf_test(tmp);
 }
 
-/* =========================================================================
- * Test 15: Mid-Stream Cancellation & Deterministic Fuzzing
- * ========================================================================= */
+/* Test 15: Mid-stream cancellation and deterministic fuzzing */
 
 typedef struct {
     int calls;
@@ -1164,9 +1136,7 @@ static void test_cancellation_and_fuzz(void) {
     rm_rf_test(tmp);
 }
 
-/* =========================================================================
- * Test 16: Real 20 MB / 5,000-File zstd -19 Throughput Benchmark
- * ========================================================================= */
+/* Test 19: Real 20 MB / 5,000-file zstd -19 throughput benchmark */
 
 static double monotonic_sec(void) {
     struct timespec ts;
@@ -1316,6 +1286,8 @@ static void test_benchmark_20mb_5000_files(void) {
     rm_rf_test(tmp);
 }
 
+/* Test 16: Non-fresh root with pre-existing symlinks */
+
 static void test_non_fresh_root_preexisting_symlinks(void) {
     char tmp[256], arc[512], root[512], outside[512], outside_secret[1024], p[1024], err[256];
     make_temp_dir(tmp, sizeof(tmp));
@@ -1369,6 +1341,8 @@ static void test_non_fresh_root_preexisting_symlinks(void) {
 
     rm_rf_test(tmp);
 }
+
+/* Test 17: PAX size before GNU longname and dir/file conflict */
 
 static void test_pax_size_before_gnu_longname_and_dir_file_conflict(void) {
     char tmp[256], arc[512], root[512], p[1024], err[256];
@@ -1441,6 +1415,8 @@ static void test_pax_size_before_gnu_longname_and_dir_file_conflict(void) {
 
     rm_rf_test(tmp);
 }
+
+/* Test 18: Read-only 0555 dir replacement, SUID modes, and strict PAX size */
 
 static void test_readonly_0555_dir_replacement_suid_modes_and_strict_pax_size(void) {
     char tmp[256], arc[512], root[512], p[1024], err[256];
@@ -1573,9 +1549,7 @@ static void test_readonly_0555_dir_replacement_suid_modes_and_strict_pax_size(vo
     rm_rf_test(tmp);
 }
 
-/* =========================================================================
- * Test 20: FIPS 180-4 SHA-256 Known-Answer Vectors & Multi-Chunk Streaming
- * ========================================================================= */
+/* Test 20: FIPS 180-4 SHA-256 known-answer vectors and multi-chunk streaming */
 
 static void compute_sha256_hex_buf(const void *data, size_t len, char out_hex[65]) {
     feather_sha256_ctx_t ctx;
@@ -1662,9 +1636,7 @@ static void test_sha256_fips_180_4_vectors(void) {
     free(million_a);
 }
 
-/* =========================================================================
- * Test 21: Fused Streaming SHA-256 Verification, Invalid Hex & Trailing Bytes
- * ========================================================================= */
+/* Test 21: Fused streaming SHA-256 verification, invalid hex, and trailing bytes */
 
 static void test_fused_sha256_verification_and_trailing_bytes(void) {
     char tmp[256], arc[512], root[512], err[384], expected_hex[65], upper_hex[65];
@@ -1848,9 +1820,7 @@ static void test_fused_sha256_verification_and_trailing_bytes(void) {
     rm_rf_test(tmp);
 }
 
-/* =========================================================================
- * Test 22: Schema-2 Two-Layer Sequential Extraction (Base + Engine Overlay)
- * ========================================================================= */
+/* Test 22: Schema-2 two-layer sequential extraction (base + engine overlay) */
 
 static void test_schema2_two_layer_extraction(void) {
     char tmp[256], base_arc[512], engine_arc[512], root[512], p[1024], err[384];
@@ -2028,9 +1998,7 @@ static void test_schema2_two_layer_extraction(void) {
     rm_rf_test(tmp);
 }
 
-/* =========================================================================
- * Test 23: Scalar Reference vs Dispatched SHA-256 & Multi-MiB Streaming
- * ========================================================================= */
+/* Test 23: Scalar reference vs dispatched SHA-256 and multi-MiB streaming */
 
 static uint32_t ref_rotr32(uint32_t x, unsigned n) {
     return (x >> n) | (x << (32u - n));
@@ -2176,9 +2144,7 @@ static void test_sha256_scalar_vs_dispatched_and_multimib_streaming(void) {
     free(big);
 }
 
-/* =========================================================================
- * Test 24: DirFD LRU Cache Stress, Zero FD Leaks, Fresh-Subtree Layer-2 & Fail-Fast
- * ========================================================================= */
+/* Test 24: DirFD LRU cache stress, zero FD leaks, fresh-subtree layer-2, and fail-fast */
 
 static int count_open_fds(void) {
     DIR *d = opendir("/proc/self/fd");

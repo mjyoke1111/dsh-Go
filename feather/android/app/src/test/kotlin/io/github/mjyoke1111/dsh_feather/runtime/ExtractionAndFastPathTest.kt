@@ -29,7 +29,7 @@ class ExtractionAndFastPathTest {
 
     @After
     fun tearDown() {
-        tempDir.deleteRecursively()
+        FeatherRuntimeDownloader.deleteRecursivelySafely(tempDir)
     }
 
     @Test
@@ -161,7 +161,8 @@ class ExtractionAndFastPathTest {
     fun tarExtractorRejectsPathTraversalAndSymlinkEscapeAfterCacheWarmup() {
         val extractRoot = File(tempDir, "rootfs").apply { mkdirs() }
         val outsideDir = File(tempDir, "outside").apply { mkdirs() }
-        val tmpEscapeName = "feather-escape-${System.nanoTime()}.txt"
+        val absOutsideDir = File(tempDir, "outside-abs").apply { mkdirs() }
+        val absEscapeName = "feather-escape-${System.nanoTime()}.txt"
 
         val tarBytes = buildTar(
             listOf(
@@ -174,9 +175,9 @@ class ExtractionAndFastPathTest {
                 // Replace `sub` with a symlink pointing outside extractRoot; MUST invalidate verifiedParents!
                 TarSpec.symlink("sub", outsideDir.absolutePath),
                 TarSpec.file("sub/pwned.txt", "escaped!".toByteArray()),
-                // Direct symlink to /tmp must also reject child writes.
-                TarSpec.symlink("subtmp", "/tmp"),
-                TarSpec.file("subtmp/$tmpEscapeName", "escaped-tmp!".toByteArray()),
+                // Direct absolute symlink outside extractRoot must also reject child writes.
+                TarSpec.symlink("subabs", absOutsideDir.absolutePath),
+                TarSpec.file("subabs/$absEscapeName", "escaped-abs!".toByteArray()),
                 // Normal extraction inside root continues working after cache clear.
                 TarSpec.file("safe/ok.txt", "clean".toByteArray()),
             ),
@@ -187,8 +188,9 @@ class ExtractionAndFastPathTest {
         assertFalse(File(tempDir, "escape.txt").exists())
         assertFalse(File(tempDir, "escape2.txt").exists())
         assertFalse(File(outsideDir, "pwned.txt").exists())
-        assertFalse(File("/tmp", tmpEscapeName).exists())
+        assertFalse(File(absOutsideDir, absEscapeName).exists())
         assertTrue(Files.isSymbolicLink(File(extractRoot, "sub").toPath()))
+        assertTrue(Files.isSymbolicLink(File(extractRoot, "subabs").toPath()))
         assertEquals("clean", File(extractRoot, "safe/ok.txt").readText())
     }
 

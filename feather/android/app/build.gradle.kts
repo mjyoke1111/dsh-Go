@@ -94,6 +94,9 @@ android {
                 "META-INF/*.kotlin_module",
                 "META-INF/*.version",
                 "META-INF/*.properties",
+                "META-INF/androidx/**",
+                "META-INF/com/android/build/gradle/**",
+                "META-INF/version-control-info.textproto",
                 "META-INF/{AL2.0,LGPL2.1}",
                 "META-INF/proguard/**",
                 "DebugProbesKt.bin",
@@ -132,6 +135,9 @@ android {
             signingConfig = signingConfigs.getByName(if (hasWholeReleaseKey) "release" else "debug")
             isMinifyEnabled = true
             isShrinkResources = true
+            vcsInfo {
+                include = false
+            }
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
@@ -198,8 +204,16 @@ val buildHostNativeExtractor = tasks.register("buildHostNativeExtractor") {
     val extractSrc = cppDir.file("feather_extract.c")
     val jniSrc = cppDir.file("feather_extract_jni.c")
     val headerSrc = cppDir.file("feather_extract.h")
+    val cryptoSrc = cppDir.file("feather_crypto.c")
+    val cryptoHeader = cppDir.file("feather_crypto.h")
 
     inputs.files(zstdSrc, extractSrc, jniSrc, headerSrc)
+    if (cryptoSrc.asFile.isFile) {
+        inputs.file(cryptoSrc)
+    }
+    if (cryptoHeader.asFile.isFile) {
+        inputs.file(cryptoHeader)
+    }
     outputs.file(hostJniLib)
     onlyIf { canBuildHostJni || requireHostJni }
 
@@ -244,32 +258,36 @@ val buildHostNativeExtractor = tasks.register("buildHostNativeExtractor") {
                     zstdObj.absolutePath,
                 ),
             )
-            runGcc(
-                listOf(
-                    hostGcc.absolutePath,
-                    "-std=c11",
-                    "-O2",
-                    "-fPIC",
-                    "-fvisibility=hidden",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-D_GNU_SOURCE",
-                    "-D_FILE_OFFSET_BITS=64",
-                    "-DZSTD_DISABLE_ASM=1",
-                    "-DZSTDLIB_VISIBLE=",
-                    "-DZSTDERRORLIB_VISIBLE=",
-                    "-I${hostJniInclude.absolutePath}",
-                    "-I${File(hostJniInclude, "linux").absolutePath}",
-                    "-shared",
-                    extractSrc.asFile.absolutePath,
-                    jniSrc.asFile.absolutePath,
-                    zstdObj.absolutePath,
-                    "-lpthread",
-                    "-o",
-                    outLib.absolutePath,
-                ),
+            val linkArgs = mutableListOf(
+                hostGcc.absolutePath,
+                "-std=c11",
+                "-O2",
+                "-fPIC",
+                "-fvisibility=hidden",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-D_GNU_SOURCE",
+                "-D_FILE_OFFSET_BITS=64",
+                "-DZSTD_DISABLE_ASM=1",
+                "-DZSTDLIB_VISIBLE=",
+                "-DZSTDERRORLIB_VISIBLE=",
+                "-I${hostJniInclude.absolutePath}",
+                "-I${File(hostJniInclude, "linux").absolutePath}",
+                "-shared",
+                extractSrc.asFile.absolutePath,
+                jniSrc.asFile.absolutePath,
             )
+            if (cryptoSrc.asFile.isFile) {
+                linkArgs += cryptoSrc.asFile.absolutePath
+            }
+            linkArgs += listOf(
+                zstdObj.absolutePath,
+                "-lpthread",
+                "-o",
+                outLib.absolutePath,
+            )
+            runGcc(linkArgs)
         } finally {
             zstdObj.delete()
         }
@@ -291,5 +309,41 @@ tasks.withType<Test>().configureEach {
     }
     System.getProperty("feather.requireHostJni")?.let {
         systemProperty("feather.requireHostJni", it)
+    }
+}
+
+tasks.matching {
+    it.name == "mergeReleaseAssets" || it.name == "copyFlutterAssetsRelease"
+}.configureEach {
+    doLast {
+        val candidateDirs = linkedSetOf<File>()
+        for (out in outputs.files) {
+            if (!out.isDirectory) continue
+            val nested = File(out, "flutter_assets")
+            if (nested.isDirectory) {
+                candidateDirs += nested
+            }
+            if (out.name == "flutter_assets" || File(out, "FontManifest.json").isFile) {
+                candidateDirs += out
+            }
+        }
+        val pruneScript = rootProject.file("../../tooling/prune_flutter_assets.py")
+        if (candidateDirs.isNotEmpty() && pruneScript.isFile) {
+            val pythonBin = listOf("python3", "python").firstOrNull { bin ->
+                try {
+                    ProcessBuilder(bin, "--version").start().waitFor() == 0
+                } catch (_: Exception) {
+                    false
+                }
+            } ?: throw GradleException("python3 is required to prune release Flutter assets cleanly")
+            val cmd = mutableListOf(pythonBin, pruneScript.absolutePath)
+            candidateDirs.forEach { cmd += it.absolutePath }
+            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader().readText()
+            val rc = proc.waitFor()
+            if (rc != 0) {
+                throw GradleException("prune_flutter_assets.py failed (exit $rc):\n$out")
+            }
+        }
     }
 }

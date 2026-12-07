@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/feather_platform.dart';
 import '../../runtime/engine_hibernate.dart';
 import '../../state/connection_state.dart';
 import '../../state/drafts_state.dart';
@@ -12,9 +14,8 @@ import '../../state/sessions_state.dart';
 import '../../theme/feather_theme.dart';
 import '../widgets/feather_mark.dart';
 
-/// Clean 300px slide-over drawer with search, date-grouped sessions, draft
-/// indicators, isolated quick host switcher, and Settings entry.
-class SessionsDrawer extends ConsumerStatefulWidget {
+/// Clean 300px slide-over mobile drawer wrapping [SessionsSidebarBody].
+class SessionsDrawer extends StatelessWidget {
   const SessionsDrawer({
     super.key,
     required this.onOpenSettings,
@@ -25,10 +26,44 @@ class SessionsDrawer extends ConsumerStatefulWidget {
   final Future<void> Function() onAddHost;
 
   @override
-  ConsumerState<SessionsDrawer> createState() => _SessionsDrawerState();
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    return Drawer(
+      width: 300,
+      backgroundColor: c.surface,
+      elevation: 0,
+      child: SessionsSidebarBody(
+        embedded: false,
+        onOpenSettings: onOpenSettings,
+        onAddHost: onAddHost,
+      ),
+    );
+  }
 }
 
-class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
+/// Shared sessions sidebar body used inside both the mobile [SessionsDrawer]
+/// (`embedded: false`) and the desktop/tablet persistent split-pane (`embedded: true`).
+class SessionsSidebarBody extends ConsumerStatefulWidget {
+  const SessionsSidebarBody({
+    super.key,
+    required this.embedded,
+    required this.onOpenSettings,
+    required this.onAddHost,
+    this.onNewChat,
+    this.onToggleCollapse,
+  });
+
+  final bool embedded;
+  final VoidCallback onOpenSettings;
+  final Future<void> Function() onAddHost;
+  final VoidCallback? onNewChat;
+  final VoidCallback? onToggleCollapse;
+
+  @override
+  ConsumerState<SessionsSidebarBody> createState() => _SessionsSidebarBodyState();
+}
+
+class _SessionsSidebarBodyState extends ConsumerState<SessionsSidebarBody> {
   final TextEditingController _searchController = TextEditingController();
   bool _hasQuery = false;
 
@@ -78,6 +113,17 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
     );
     if (confirmed != true || !mounted) return;
     await ref.read(sessionsProvider.notifier).deleteOrArchiveSession(session.sessionId);
+  }
+
+  Future<void> _applySessionAction(SessionSummary session, String? action) async {
+    if (!mounted || action == null) return;
+    if (action == 'pin') {
+      await ref.read(sessionsProvider.notifier).togglePin(session.sessionId);
+    } else if (action == 'rename') {
+      await _renameSession(session);
+    } else if (action == 'delete') {
+      await _deleteSession(session);
+    }
   }
 
   Future<void> _showSessionActions(SessionSummary session) async {
@@ -146,14 +192,84 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
         ),
       ),
     );
-    if (!mounted || action == null) return;
-    if (action == 'pin') {
-      await ref.read(sessionsProvider.notifier).togglePin(session.sessionId);
-    } else if (action == 'rename') {
-      await _renameSession(session);
-    } else if (action == 'delete') {
-      await _deleteSession(session);
-    }
+    await _applySessionAction(session, action);
+  }
+
+  Future<void> _showSessionContextMenu(SessionSummary session, Offset globalPosition) async {
+    final c = context.featherColors;
+    final isConnected = ref.read(connectionProvider).isConnected;
+    final isPinned = ref.read(sessionsProvider).isPinned(session.sessionId);
+    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox?;
+    final size = overlay?.size ?? MediaQuery.sizeOf(context);
+
+    final action = await showMenu<String>(
+      context: context,
+      color: c.bg,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: c.border, width: 1),
+      ),
+      position: RelativeRect.fromLTRB(
+        globalPosition.dx,
+        globalPosition.dy,
+        math.max(0.0, size.width - globalPosition.dx),
+        math.max(0.0, size.height - globalPosition.dy),
+      ),
+      items: <PopupMenuEntry<String>>[
+        PopupMenuItem<String>(
+          value: 'pin',
+          child: Row(
+            children: [
+              Icon(
+                isPinned ? Icons.push_pin_outlined : Icons.push_pin_rounded,
+                size: 17,
+                color: isPinned ? c.inkSecondary : c.accent,
+              ),
+              const SizedBox(width: 10),
+              Text(isPinned ? 'Unpin' : 'Pin', style: TextStyle(fontSize: 13.5, color: c.ink)),
+            ],
+          ),
+        ),
+        PopupMenuItem<String>(
+          value: 'rename',
+          enabled: isConnected,
+          child: Row(
+            children: [
+              Icon(
+                Icons.drive_file_rename_outline_rounded,
+                size: 17,
+                color: isConnected ? c.inkSecondary : c.inkMuted,
+              ),
+              const SizedBox(width: 10),
+              Text(
+                'Rename',
+                style: TextStyle(fontSize: 13.5, color: isConnected ? c.ink : c.inkMuted),
+              ),
+            ],
+          ),
+        ),
+        PopupMenuItem<String>(
+          value: 'delete',
+          enabled: isConnected,
+          child: Row(
+            children: [
+              Icon(
+                Icons.delete_outline_rounded,
+                size: 17,
+                color: isConnected ? c.danger : c.inkMuted,
+              ),
+              const SizedBox(width: 10),
+              Text(
+                'Delete',
+                style: TextStyle(fontSize: 13.5, color: isConnected ? c.danger : c.inkMuted),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+    await _applySessionAction(session, action);
   }
 
   @override
@@ -177,67 +293,80 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
     );
     final isConnected = ref.watch(connectionProvider.select((conn) => conn.isConnected));
 
-    return Drawer(
-      width: 300,
-      backgroundColor: c.surface,
-      elevation: 0,
-      child: Container(
+    return Material(
+      color: c.surface,
+      child: DecoratedBox(
         decoration: BoxDecoration(
-          color: c.surface,
-          border: Border(right: BorderSide(color: c.border, width: 1)),
+          border: widget.embedded ? null : Border(right: BorderSide(color: c.border, width: 1)),
         ),
         child: SafeArea(
+          right: !widget.embedded,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // Brand header + refresh
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 12, 10, 10),
-                child: Row(
-                  children: [
-                    const FeatherMark(size: 24),
-                    const SizedBox(width: 9),
-                    Expanded(
-                      child: Text(
-                        'DSH Feather',
-                        style: Theme.of(context).textTheme.titleMedium?.copyWith(fontSize: 15.5),
-                      ),
+            // Brand header + refresh
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 10, 10),
+              child: Row(
+                children: [
+                  const FeatherMark(size: 24),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Text(
+                      'DSH Feather',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(fontSize: 15.5),
                     ),
-                    if (isConnected)
-                      IconButton(
-                        tooltip: 'Refresh chats',
-                        visualDensity: VisualDensity.compact,
-                        onPressed: loading
-                            ? null
-                            : () => unawaited(ref.read(sessionsProvider.notifier).refresh()),
-                        icon: loading
-                            ? SizedBox.square(
-                                dimension: 14,
-                                child: CircularProgressIndicator(strokeWidth: 1.7, color: c.accent),
-                              )
-                            : Icon(Icons.refresh_rounded, size: 18, color: c.inkSecondary),
-                      ),
-                  ],
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: OutlinedButton.icon(
-                  onPressed: () {
-                    ref.read(activeSessionIdProvider.notifier).select(null);
-                    Navigator.of(context).pop();
-                  },
-                  style: OutlinedButton.styleFrom(
-                    backgroundColor: c.bg,
-                    foregroundColor: c.ink,
-                    side: BorderSide(color: c.border, width: 1),
-                    alignment: Alignment.centerLeft,
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                   ),
-                  icon: Icon(Icons.add_rounded, size: 18, color: c.accent),
-                  label: const Text('New Chat'),
-                ),
+                  if (isConnected)
+                    IconButton(
+                      tooltip: 'Refresh chats',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: loading
+                          ? null
+                          : () => unawaited(ref.read(sessionsProvider.notifier).refresh()),
+                      icon: loading
+                          ? SizedBox.square(
+                              dimension: 14,
+                              child: CircularProgressIndicator(strokeWidth: 1.7, color: c.accent),
+                            )
+                          : Icon(Icons.refresh_rounded, size: 18, color: c.inkSecondary),
+                    ),
+                  if (widget.embedded && widget.onToggleCollapse != null)
+                    IconButton(
+                      tooltip: 'Collapse sidebar',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: widget.onToggleCollapse,
+                      icon: Icon(Icons.keyboard_double_arrow_left_rounded, size: 18, color: c.inkSecondary),
+                    ),
+                ],
               ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: OutlinedButton.icon(
+                onPressed: () {
+                  if (widget.onNewChat != null) {
+                    widget.onNewChat!();
+                  } else {
+                    ref.read(activeSessionIdProvider.notifier).select(null);
+                  }
+                  if (!widget.embedded) {
+                    Navigator.of(context).pop();
+                  }
+                },
+                style: OutlinedButton.styleFrom(
+                  backgroundColor: c.bg,
+                  foregroundColor: c.ink,
+                  side: BorderSide(color: c.border, width: 1),
+                  alignment: Alignment.centerLeft,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                ),
+                icon: Icon(Icons.add_rounded, size: 18, color: c.accent),
+                label: const Text('New Chat'),
+              ),
+            ),
               const SizedBox(height: 10),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -338,17 +467,24 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
               // Isolated, memoized grouped sessions list
               Expanded(
                 child: _DrawerSessionsList(
+                  embedded: widget.embedded,
                   onShowSessionActions: _showSessionActions,
+                  onShowSessionContextMenu: _showSessionContextMenu,
                 ),
               ),
 
               // Isolated bottom host switcher (toggling never rebuilds session rows)
               Divider(color: c.border, height: 1),
-              _DrawerHostSwitcher(onAddHost: widget.onAddHost),
+              _DrawerHostSwitcher(
+                embedded: widget.embedded,
+                onAddHost: widget.onAddHost,
+              ),
               Divider(color: c.border, height: 1),
               InkWell(
                 onTap: () {
-                  Navigator.of(context).pop();
+                  if (!widget.embedded) {
+                    Navigator.of(context).pop();
+                  }
                   widget.onOpenSettings();
                 },
                 child: Padding(
@@ -379,9 +515,15 @@ class _SessionsDrawerState extends ConsumerState<SessionsDrawer> {
 typedef _FlatDrawerItem = ({bool isHeader, String? header, SessionSummary? session});
 
 class _DrawerSessionsList extends ConsumerStatefulWidget {
-  const _DrawerSessionsList({required this.onShowSessionActions});
+  const _DrawerSessionsList({
+    required this.embedded,
+    required this.onShowSessionActions,
+    required this.onShowSessionContextMenu,
+  });
 
+  final bool embedded;
   final Future<void> Function(SessionSummary session) onShowSessionActions;
+  final Future<void> Function(SessionSummary session, Offset globalPosition) onShowSessionContextMenu;
 
   @override
   ConsumerState<_DrawerSessionsList> createState() => _DrawerSessionsListState();
@@ -390,32 +532,40 @@ class _DrawerSessionsList extends ConsumerStatefulWidget {
 class _DrawerSessionsListState extends ConsumerState<_DrawerSessionsList> {
   Map<String, List<SessionSummary>>? _cachedGroups;
   List<_FlatDrawerItem> _cachedFlatItems = const [];
+  Map<String, int> _cachedIndexByKey = const <String, int>{};
 
-  List<_FlatDrawerItem> _flattenGroups(Map<String, List<SessionSummary>> groups) {
-    if (identical(_cachedGroups, groups)) {
-      return _cachedFlatItems;
-    }
+  void _syncFlattenedGroups(Map<String, List<SessionSummary>> groups) {
+    if (identical(_cachedGroups, groups)) return;
     _cachedGroups = groups;
-    return _cachedFlatItems = List<_FlatDrawerItem>.unmodifiable([
-      for (final entry in groups.entries) ...[
-        (isHeader: true, header: entry.key, session: null),
-        for (final session in entry.value) (isHeader: false, header: null, session: session),
-      ],
-    ]);
+    final flat = <_FlatDrawerItem>[];
+    final indexMap = <String, int>{};
+    for (final entry in groups.entries) {
+      indexMap['hdr:${entry.key}'] = flat.length;
+      flat.add((isHeader: true, header: entry.key, session: null));
+      for (final session in entry.value) {
+        indexMap[session.sessionId] = flat.length;
+        flat.add((isHeader: false, header: null, session: session));
+      }
+    }
+    _cachedFlatItems = List<_FlatDrawerItem>.unmodifiable(flat);
+    _cachedIndexByKey = indexMap;
   }
 
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
-    final sessionsState = ref.watch(sessionsProvider);
+    final (groups, searchQuery, pinnedIds, previewSnippets, filter, hasSessions) = ref.watch(
+      sessionsProvider.select(
+        (s) => (s.groupedSessions, s.searchQuery, s.pinnedIds, s.previewSnippets, s.filter, s.sessions.isNotEmpty),
+      ),
+    );
     final activeId = ref.watch(activeSessionIdProvider);
     final activeHostId = ref.watch(hostsProvider.select((h) => h.activeHostId));
     final isConnected = ref.watch(connectionProvider.select((conn) => conn.isConnected));
-    ref.watch(draftsProvider);
-    final draftsNotifier = ref.read(draftsProvider.notifier);
-    final groups = sessionsState.groupedSessions;
+    ref.watch(draftKeysProvider);
+    final draftKeysNotifier = ref.read(draftKeysProvider.notifier);
 
-    if (!isConnected && sessionsState.sessions.isEmpty) {
+    if (!isConnected && !hasSessions) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(20),
@@ -429,9 +579,9 @@ class _DrawerSessionsListState extends ConsumerState<_DrawerSessionsList> {
     }
 
     if (groups.isEmpty) {
-      final emptyMessage = sessionsState.searchQuery.trim().isNotEmpty
+      final emptyMessage = searchQuery.trim().isNotEmpty
           ? 'No matching chats.'
-          : switch (sessionsState.filter) {
+          : switch (filter) {
               SessionFilter.all => 'No chats yet.',
               SessionFilter.pinned => 'No pinned chats yet.',
               SessionFilter.running => 'No running chats.',
@@ -448,38 +598,52 @@ class _DrawerSessionsListState extends ConsumerState<_DrawerSessionsList> {
       );
     }
 
-    final flatItems = _flattenGroups(groups);
-    final hasSearch = sessionsState.searchQuery.trim().isNotEmpty;
+    _syncFlattenedGroups(groups);
+    final flatItems = _cachedFlatItems;
+    final indexByKey = _cachedIndexByKey;
+    final hasSearch = searchQuery.trim().isNotEmpty;
+    final sessionsSnapshot = hasSearch && previewSnippets.isNotEmpty ? ref.read(sessionsProvider) : null;
 
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(8, 8, 8, 12),
       addAutomaticKeepAlives: false,
       itemCount: flatItems.length,
+      findChildIndexCallback: (Key key) {
+        if (key is ValueKey<String>) {
+          return indexByKey[key.value];
+        }
+        return null;
+      },
       itemBuilder: (context, index) {
         final entry = flatItems[index];
         if (entry.isHeader) {
+          final header = entry.header!;
           return Padding(
+            key: ValueKey<String>('hdr:$header'),
             padding: const EdgeInsets.fromLTRB(8, 10, 8, 4),
             child: Text(
-              entry.header!,
+              header,
               style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: c.inkMuted),
             ),
           );
         }
         final item = entry.session!;
-        final snippet = hasSearch ? sessionsState.snippetFor(item.sessionId) : null;
+        final snippet = sessionsSnapshot?.snippetFor(item.sessionId);
         return _SessionRow(
           key: ValueKey<String>(item.sessionId),
           session: item,
           active: item.sessionId == activeId,
-          pinned: sessionsState.isPinned(item.sessionId),
-          hasDraft: draftsNotifier.hasDraft(item.sessionId, hostId: activeHostId),
+          pinned: pinnedIds.contains(item.sessionId),
+          hasDraft: draftKeysNotifier.hasDraft(item.sessionId, hostId: activeHostId),
           searchSnippet: snippet,
           onTap: () {
             ref.read(activeSessionIdProvider.notifier).select(item.sessionId);
-            Navigator.of(context).pop();
+            if (!widget.embedded) {
+              Navigator.of(context).pop();
+            }
           },
           onMore: () => unawaited(widget.onShowSessionActions(item)),
+          onSecondaryTapUp: (pos) => unawaited(widget.onShowSessionContextMenu(item, pos)),
         );
       },
     );
@@ -487,8 +651,12 @@ class _DrawerSessionsListState extends ConsumerState<_DrawerSessionsList> {
 }
 
 class _DrawerHostSwitcher extends ConsumerStatefulWidget {
-  const _DrawerHostSwitcher({required this.onAddHost});
+  const _DrawerHostSwitcher({
+    required this.embedded,
+    required this.onAddHost,
+  });
 
+  final bool embedded;
   final Future<void> Function() onAddHost;
 
   @override
@@ -501,8 +669,26 @@ class _DrawerHostSwitcherState extends ConsumerState<_DrawerHostSwitcher> {
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
+    final platform = ref.watch(featherPlatformProvider);
     final hostsState = ref.watch(hostsProvider);
     final isConnected = ref.watch(connectionProvider.select((conn) => conn.isConnected));
+    final visibleHosts = platform.supportsLocalRuntime
+        ? hostsState.hosts
+        : <HostProfile>[
+            for (final h in hostsState.hosts)
+              if (!h.isLocal) h,
+          ];
+    final activeHost = hostsState.activeHost;
+    final hasActiveHost = platform.supportsLocalRuntime || !activeHost.isLocal;
+    final activeHostName = hasActiveHost ? activeHost.displayNameFor(platform) : 'No Host Selected';
+    final activeHostSubtitle = hasActiveHost ? activeHost.subtitleFor(platform) : 'Add a remote or SSH host';
+    final activeHostIcon = !hasActiveHost
+        ? Icons.cloud_off_outlined
+        : activeHost.isLocal
+        ? (platform.isDesktop ? Icons.computer_rounded : Icons.smartphone_rounded)
+        : activeHost.kind == HostKind.sshTunnel
+        ? Icons.terminal_rounded
+        : Icons.lan_outlined;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -519,55 +705,59 @@ class _DrawerHostSwitcherState extends ConsumerState<_DrawerHostSwitcher> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Flexible(
-                        child: ListView(
-                          shrinkWrap: true,
-                          padding: const EdgeInsets.symmetric(vertical: 4),
-                          children: [
-                            for (final host in hostsState.hosts)
-                              InkWell(
-                                onTap: () {
-                                  unawaited(ref.read(hostsProvider.notifier).selectHost(host.id));
-                                  ref.read(engineHibernatedProvider.notifier).onActiveHostChanged(host.isLocal);
-                                  setState(() => _hostsExpanded = false);
-                                },
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                                  child: Row(
-                                    children: [
-                                      Icon(
-                                        host.id == hostsState.activeHostId
-                                            ? Icons.check_circle_rounded
-                                            : Icons.circle_outlined,
-                                        size: 15,
-                                        color: host.id == hostsState.activeHostId ? c.accent : c.inkMuted,
-                                      ),
-                                      const SizedBox(width: 9),
-                                      Expanded(
-                                        child: Text(
-                                          host.name,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 13,
-                                            fontWeight: host.id == hostsState.activeHostId
-                                                ? FontWeight.w600
-                                                : FontWeight.w400,
-                                            color: c.ink,
+                      if (visibleHosts.isNotEmpty)
+                        Flexible(
+                          child: ListView(
+                            shrinkWrap: true,
+                            padding: const EdgeInsets.symmetric(vertical: 4),
+                            children: [
+                              for (final host in visibleHosts)
+                                InkWell(
+                                  onTap: () {
+                                    unawaited(ref.read(hostsProvider.notifier).selectHost(host.id));
+                                    ref.read(engineHibernatedProvider.notifier).onActiveHostChanged(host.isLocal);
+                                    setState(() => _hostsExpanded = false);
+                                  },
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          host.id == hostsState.activeHostId
+                                              ? Icons.check_circle_rounded
+                                              : Icons.circle_outlined,
+                                          size: 15,
+                                          color: host.id == hostsState.activeHostId ? c.accent : c.inkMuted,
+                                        ),
+                                        const SizedBox(width: 9),
+                                        Expanded(
+                                          child: Text(
+                                            host.displayNameFor(platform),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: host.id == hostsState.activeHostId
+                                                  ? FontWeight.w600
+                                                  : FontWeight.w400,
+                                              color: c.ink,
+                                            ),
                                           ),
                                         ),
-                                      ),
-                                    ],
+                                      ],
+                                    ),
                                   ),
                                 ),
-                              ),
-                          ],
+                            ],
+                          ),
                         ),
-                      ),
                       Divider(color: c.border, height: 1),
                       InkWell(
                         onTap: () {
-                          Navigator.of(context).pop();
+                          setState(() => _hostsExpanded = false);
+                          if (!widget.embedded) {
+                            Navigator.of(context).pop();
+                          }
                           unawaited(widget.onAddHost());
                         },
                         child: Padding(
@@ -597,11 +787,7 @@ class _DrawerHostSwitcherState extends ConsumerState<_DrawerHostSwitcher> {
             child: Row(
               children: [
                 Icon(
-                  hostsState.activeHost.isLocal
-                      ? Icons.smartphone_rounded
-                      : hostsState.activeHost.kind == HostKind.sshTunnel
-                      ? Icons.terminal_rounded
-                      : Icons.lan_outlined,
+                  activeHostIcon,
                   size: 18,
                   color: isConnected ? c.success : c.inkSecondary,
                 ),
@@ -611,13 +797,13 @@ class _DrawerHostSwitcherState extends ConsumerState<_DrawerHostSwitcher> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        hostsState.activeHost.name,
+                        activeHostName,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500, color: c.ink),
                       ),
                       Text(
-                        hostsState.activeHost.subtitle,
+                        activeHostSubtitle,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: FeatherStyle.mono(fontSize: 11, height: 1.2, color: c.inkMuted),
@@ -706,6 +892,7 @@ class _SessionRow extends StatelessWidget {
     this.searchSnippet,
     required this.onTap,
     required this.onMore,
+    required this.onSecondaryTapUp,
   });
 
   final SessionSummary session;
@@ -715,6 +902,7 @@ class _SessionRow extends StatelessWidget {
   final String? searchSnippet;
   final VoidCallback onTap;
   final VoidCallback onMore;
+  final ValueChanged<Offset> onSecondaryTapUp;
 
   @override
   Widget build(BuildContext context) {
@@ -726,13 +914,15 @@ class _SessionRow extends StatelessWidget {
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 1),
-      child: Material(
-        color: active ? c.surfaceRaised : Colors.transparent,
-        borderRadius: BorderRadius.circular(9),
-        child: InkWell(
-          onTap: onTap,
-          onLongPress: onMore,
+      child: GestureDetector(
+        onSecondaryTapUp: (details) => onSecondaryTapUp(details.globalPosition),
+        child: Material(
+          color: active ? c.surfaceRaised : Colors.transparent,
           borderRadius: BorderRadius.circular(9),
+          child: InkWell(
+            onTap: onTap,
+            onLongPress: onMore,
+            borderRadius: BorderRadius.circular(9),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(10, 8, 4, 8),
             child: Row(
@@ -831,6 +1021,7 @@ class _SessionRow extends StatelessWidget {
             ),
           ),
         ),
+      ),
       ),
     );
   }

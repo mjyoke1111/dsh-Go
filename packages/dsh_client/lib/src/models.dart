@@ -213,18 +213,23 @@ class Message {
     this.toolCallId,
     this.isError = false,
     this.raw = const {},
-  });
+    bool? isFinalAnswer,
+  }) : _isFinalAnswer = isFinalAnswer;
 
   factory Message.fromJson(Object? json) {
     final map = asMapOrEmpty(json);
+    final role = MessageRole.parse(map['role']);
+    final parts = Part.listFromJson(map['content']);
+    final source = MessageSource.fromJson(map['source']);
     return Message(
       id: asString(map['id']) ?? '',
-      role: MessageRole.parse(map['role']),
-      parts: Part.listFromJson(map['content']),
-      source: MessageSource.fromJson(map['source']),
+      role: role,
+      parts: parts,
+      source: source,
       toolCallId: asString(map['toolCallId']),
       isError: map['isError'] == true,
       raw: map,
+      isFinalAnswer: _computeIsFinalAnswer(role, source, parts),
     );
   }
 
@@ -237,6 +242,7 @@ class Message {
   final String? toolCallId;
   final bool isError;
   final Map<String, Object?> raw;
+  final bool? _isFinalAnswer;
 
   /// Concatenated visible text (text parts only).
   String get text {
@@ -262,7 +268,9 @@ class Message {
 
   /// Explicit final-answer text in the known pi-ai v2 replay format.
   /// Text blocks are joined for display, so any final block keeps the message.
-  bool get isFinalAnswer {
+  bool get isFinalAnswer => _isFinalAnswer ?? _computeIsFinalAnswer(role, source, parts);
+
+  static bool _computeIsFinalAnswer(MessageRole role, MessageSource source, List<Part> parts) {
     if (role != MessageRole.assistant || source.kind != 'model') return false;
     final replay = asMap(source.raw['replayState']);
     final response = asMap(replay?['response']);
@@ -461,6 +469,41 @@ class TimedChunk {
   const TimedChunk(this.time, this.chunk);
   final DateTime time;
   final StreamChunk chunk;
+}
+
+/// First and last token timestamps of a compact `AssistantStreamRecord[]`
+/// (`assistant/message.stream` / `assistant/attempt.stream`) without expanding
+/// every chunk object.
+({DateTime? first, DateTime? last}) extractStreamBounds(Object? records) {
+  int? first;
+  int? last;
+  void see(int time) {
+    if (first == null || time < first!) first = time;
+    if (last == null || time > last!) last = time;
+  }
+
+  for (final record in asListOrEmpty(records)) {
+    final map = asMapOrEmpty(record);
+    switch (asString(map['type'])) {
+      case 'chunk':
+        final type = asString(asMapOrEmpty(map['chunk'])['type']);
+        if (type == 'text-delta' || type == 'reasoning-delta' || type == 'tool-call-delta') {
+          final time = asInt(map['time']);
+          if (time != null) see(time);
+        }
+      case 'text-chunks' || 'reasoning-chunks' || 'tool-call-chunks':
+        final time0 = asInt(map['time0']);
+        if (time0 == null) break;
+        see(time0);
+        var time = time0;
+        for (final dt in asListOrEmpty(map['dt'])) {
+          time += asInt(dt) ?? 0;
+        }
+        see(time);
+    }
+  }
+  DateTime? at(int? ms) => ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms);
+  return (first: at(first), last: at(last));
 }
 
 /// Expands the compact `AssistantStreamRecord[]` stored in
@@ -1600,7 +1643,13 @@ final class AssistantMessageEvent extends SessionLogEvent {
     required this.message,
     this.usage,
     this.interrupted = false,
-  }) : super(seq, time, 'assistant/message', data);
+    DateTime? firstToken,
+    DateTime? lastToken,
+    bool hasStreamBounds = false,
+  }) : _firstToken = firstToken,
+       _lastToken = lastToken,
+       _hasStreamBounds = hasStreamBounds,
+       super(seq, time, 'assistant/message', data);
   final int turn;
   final int step;
   final Message message;
@@ -1608,9 +1657,40 @@ final class AssistantMessageEvent extends SessionLogEvent {
 
   /// Cancelled mid-stream: [message] holds the delivered prefix.
   final bool interrupted;
+  final DateTime? _firstToken;
+  final DateTime? _lastToken;
+  final bool _hasStreamBounds;
+
+  /// First and last streamed token timestamps (cached after compaction).
+  ({DateTime? first, DateTime? last}) get streamBounds =>
+      _hasStreamBounds ? (first: _firstToken, last: _lastToken) : extractStreamBounds(data['stream']);
 
   /// The exact timed stream (`data.stream`), expanded on demand.
   List<TimedChunk> get chunks => expandCompactStream(data['stream']);
+
+  /// Returns a memory-compacted copy with `(firstToken, lastToken)` extracted
+  /// and the redundant raw `data['stream']` chunk array stripped.
+  AssistantMessageEvent compactForTranscript() {
+    if (!data.containsKey('stream') || data['stream'] == null) return this;
+    final bounds = streamBounds;
+    final trimmed = <String, Object?>{
+      for (final entry in data.entries)
+        if (entry.key != 'stream') entry.key: entry.value,
+    };
+    return AssistantMessageEvent(
+      seq,
+      time,
+      trimmed,
+      turn: turn,
+      step: step,
+      message: message,
+      usage: usage,
+      interrupted: interrupted,
+      firstToken: bounds.first,
+      lastToken: bounds.last,
+      hasStreamBounds: true,
+    );
+  }
 }
 
 /// A model attempt that committed no message (failed, retried, cancelled).
@@ -1621,19 +1701,63 @@ final class AssistantAttemptEvent extends SessionLogEvent {
     Map<String, Object?> data, {
     required this.turn,
     required this.step,
-  }) : super(seq, time, 'assistant/attempt', data);
+    DateTime? firstToken,
+    DateTime? lastToken,
+    bool hasStreamBounds = false,
+    LlmFailure? cachedFailure,
+    bool hasCachedFailure = false,
+  }) : _firstToken = firstToken,
+       _lastToken = lastToken,
+       _hasStreamBounds = hasStreamBounds,
+       _cachedFailure = cachedFailure,
+       _hasCachedFailure = hasCachedFailure,
+       super(seq, time, 'assistant/attempt', data);
   final int turn;
   final int step;
+  final DateTime? _firstToken;
+  final DateTime? _lastToken;
+  final bool _hasStreamBounds;
+  final LlmFailure? _cachedFailure;
+  final bool _hasCachedFailure;
+
+  /// First and last streamed token timestamps (cached after compaction).
+  ({DateTime? first, DateTime? last}) get streamBounds =>
+      _hasStreamBounds ? (first: _firstToken, last: _lastToken) : extractStreamBounds(data['stream']);
 
   List<TimedChunk> get chunks => expandCompactStream(data['stream']);
 
   /// The terminal failure, when the attempt's finish chunk carried one.
   LlmFailure? get failure {
+    if (_hasCachedFailure) return _cachedFailure;
     for (final timed in chunks.reversed) {
       final chunk = timed.chunk;
       if (chunk is FinishChunk) return chunk.failure;
     }
     return null;
+  }
+
+  /// Returns a memory-compacted copy with stream timestamps and failure cached
+  /// and the redundant raw `data['stream']` chunk array stripped.
+  AssistantAttemptEvent compactForTranscript() {
+    if (!data.containsKey('stream') || data['stream'] == null) return this;
+    final bounds = streamBounds;
+    final terminalFailure = failure;
+    final trimmed = <String, Object?>{
+      for (final entry in data.entries)
+        if (entry.key != 'stream') entry.key: entry.value,
+    };
+    return AssistantAttemptEvent(
+      seq,
+      time,
+      trimmed,
+      turn: turn,
+      step: step,
+      firstToken: bounds.first,
+      lastToken: bounds.last,
+      hasStreamBounds: true,
+      cachedFailure: terminalFailure,
+      hasCachedFailure: true,
+    );
   }
 }
 

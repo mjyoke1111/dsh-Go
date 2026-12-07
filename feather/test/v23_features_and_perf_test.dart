@@ -1428,35 +1428,35 @@ echo "lazy grammar registration"
       }, _RealHttpOverrides());
     });
 
-    test('UpdateCheckerController verifies v2.7.0, SemVer 2.0.0 precedence, and ETag/304 + TTL caching', () async {
-      expect(kFeatherAppVersion, '2.7.0');
+    test('UpdateCheckerController verifies v3.0.0, SemVer 2.0.0 precedence, and ETag/304 + TTL caching', () async {
+      expect(kFeatherAppVersion, '3.0.0');
 
       // SemVer 2.0.0 build metadata & prerelease precedence checks.
-      expect(compareSemver('2.7.0+1', '2.7.0+99'), 0);
-      expect(compareSemver('v2.7.0+build.42', '2.7.0'), 0);
-      expect(compareSemver('2.7.0', '2.7.0-rc.1'), greaterThan(0));
-      expect(compareSemver('2.7.0-rc.10', '2.7.0-rc.2'), greaterThan(0));
-      expect(compareSemver('2.7.0-1', '2.7.0-alpha'), lessThan(0));
-      expect(compareSemver('2.7.0-alpha.1', '2.7.0-alpha'), greaterThan(0));
+      expect(compareSemver('3.0.0+1', '3.0.0+99'), 0);
+      expect(compareSemver('v3.0.0+build.42', '3.0.0'), 0);
+      expect(compareSemver('3.0.0', '3.0.0-rc.1'), greaterThan(0));
+      expect(compareSemver('3.0.0-rc.10', '3.0.0-rc.2'), greaterThan(0));
+      expect(compareSemver('3.0.0-1', '3.0.0-alpha'), lessThan(0));
+      expect(compareSemver('3.0.0-alpha.1', '3.0.0-alpha'), greaterThan(0));
 
       final parsedStable = parseLatestFeatherRelease([
         {
-          'tag_name': 'v2.8.0-rc.1',
+          'tag_name': 'v3.1.0-rc.1',
           'draft': false,
           'prerelease': true,
-          'html_url': 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v2.8.0-rc.1',
+          'html_url': 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v3.1.0-rc.1',
           'assets': const <Object?>[],
         },
         {
-          'tag_name': 'v2.7.0',
+          'tag_name': 'v3.0.0',
           'draft': false,
           'prerelease': false,
-          'html_url': 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v2.7.0',
+          'html_url': 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v3.0.0',
           'assets': const <Object?>[],
         },
       ]);
       expect(parsedStable, isNotNull);
-      expect(parsedStable!.latestTag, 'v2.7.0');
+      expect(parsedStable!.latestTag, 'v3.0.0');
       expect(parsedStable.updateAvailable, isFalse);
 
       // End-to-end ETag / 304 Not Modified / 6-hour TTL verification via loopback HttpServer.
@@ -1467,14 +1467,14 @@ echo "lazy grammar registration"
 
       final releasePayload = jsonEncode([
         {
-          'tag_name': 'v2.8.0',
+          'tag_name': 'v3.1.0',
           'draft': false,
           'prerelease': false,
-          'html_url': 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v2.8.0',
+          'html_url': 'https://github.com/mjyoke1111/dsh-Go/releases/tag/v3.1.0',
           'assets': [
             {
-              'name': 'dsh-feather-v2.8.0-android-arm64.apk',
-              'browser_download_url': 'https://github.com/mjyoke1111/dsh-Go/releases/download/v2.8.0/arm64.apk',
+              'name': 'dsh-feather-v3.1.0-android-arm64.apk',
+              'browser_download_url': 'https://github.com/mjyoke1111/dsh-Go/releases/download/v3.1.0/arm64.apk',
               'size': 15200000,
             },
           ],
@@ -1520,14 +1520,14 @@ echo "lazy grammar registration"
         // 1. Initial network fetch caches ETag and release metadata.
         await notifier.check();
         expect(requestCount, 1);
-        expect(lastUserAgent, 'DSH-Feather/2.7.0');
+        expect(lastUserAgent, 'DSH-Feather/3.0.0');
         expect(lastIfNoneMatch, isNull);
 
         final state1 = container.read(updateCheckerProvider);
         expect(state1.checking, isFalse);
         expect(state1.error, isNull);
         expect(state1.info, isNotNull);
-        expect(state1.info!.latestTag, 'v2.8.0');
+        expect(state1.info!.latestTag, 'v3.1.0');
         expect(state1.info!.updateAvailable, isTrue);
         expect(state1.checkedAt, isNotNull);
         final firstCheckedAt = state1.checkedAt!;
@@ -1545,7 +1545,7 @@ echo "lazy grammar registration"
         final state3 = container.read(updateCheckerProvider);
         expect(state3.checking, isFalse);
         expect(state3.error, isNull);
-        expect(state3.info?.latestTag, 'v2.8.0');
+        expect(state3.info?.latestTag, 'v3.1.0');
         expect(state3.checkedAt, isNotNull);
         expect(state3.checkedAt!.isBefore(firstCheckedAt), isFalse);
 
@@ -1560,7 +1560,7 @@ echo "lazy grammar registration"
         );
         addTearDown(container2.dispose);
         final hydrated = container2.read(updateCheckerProvider);
-        expect(hydrated.info?.latestTag, 'v2.8.0');
+        expect(hydrated.info?.latestTag, 'v3.1.0');
         expect(hydrated.checkedAt, isNotNull);
         expect(requestCount, 2);
       }, _LoopbackRedirectOverrides(server.port));
@@ -1900,7 +1900,7 @@ echo "lazy grammar registration"
       expect(nextButton.onPressed, isNull);
     });
 
-    testWidgets('SettingsPage renders isolated sections, persists Haptics toggle (feather.haptics.v1), and shows v2.7.0', (
+    testWidgets('SettingsPage renders isolated sections, persists Haptics toggle (feather.haptics.v1), and shows v3.0.0', (
       tester,
     ) async {
       SharedPreferences.setMockInitialValues(const {});
@@ -1975,12 +1975,11 @@ echo "lazy grammar registration"
       expect(container.read(settingsProvider).hapticsEnabled, isTrue);
       expect(prefs.getBool('feather.haptics.v1'), isTrue);
 
-      // About section displays v2.7.0.
-      await tester.scrollUntilVisible(find.text('DSH Feather v2.7.0'), 150, scrollable: settingsScrollable);
-      await tester.ensureVisible(find.text('DSH Feather v2.7.0'));
+      await tester.scrollUntilVisible(find.text('DSH Feather v3.0.0'), 150, scrollable: settingsScrollable);
+      await tester.ensureVisible(find.text('DSH Feather v3.0.0'));
       await tester.pumpAndSettle();
       expect(find.byType(AboutSection), findsOneWidget);
-      expect(find.text('DSH Feather v2.7.0'), findsOneWidget);
+      expect(find.text('DSH Feather v3.0.0'), findsOneWidget);
       expect(find.text('AGPL-3.0'), findsOneWidget);
       expect(find.text('Check for Updates'), findsOneWidget);
     });

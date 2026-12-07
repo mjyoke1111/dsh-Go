@@ -33,7 +33,7 @@ class FeatherLaunchTest {
     @After
     fun tearDown() {
         FeatherLaunch.clearPreparedDirectCache()
-        tempDir.deleteRecursively()
+        FeatherRuntimeDownloader.deleteRecursivelySafely(tempDir)
     }
 
     @Test

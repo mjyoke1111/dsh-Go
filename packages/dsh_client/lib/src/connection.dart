@@ -69,10 +69,12 @@ class DshLaunchUrl {
   final Uri baseUri;
   final String token;
 
+  static final RegExp _urlPattern = RegExp(r'https?://\S+');
+
   /// Accepts the whole `dsh web: <url>` line or a bare URL; `null` when no
   /// URL with a `token` query parameter is present.
   static DshLaunchUrl? tryParse(String text) {
-    final match = RegExp(r'https?://\S+').firstMatch(text);
+    final match = _urlPattern.firstMatch(text);
     if (match == null) return null;
     final uri = Uri.tryParse(match.group(0)!);
     final token = uri?.queryParameters['token'];
@@ -217,6 +219,7 @@ class DshConnection {
       _http
         ..connectionTimeout = connectTimeout
         ..idleTimeout = const Duration(seconds: 60)
+        ..maxConnectionsPerHost = 6
         ..autoUncompress = true;
     }
   }
@@ -228,6 +231,9 @@ class DshConnection {
   final String? hostHeader;
   final Duration connectTimeout;
   final Duration requestTimeout;
+
+  bool get _isDirectLoopback =>
+      hostHeader == null && (baseUri.host == '127.0.0.1' || baseUri.host == 'localhost' || baseUri.host == '::1');
   DshTracer? _tracer;
   DshTracer? get tracer => _tracer;
   set tracer(DshTracer? value) {
@@ -630,6 +636,7 @@ class DshConnection {
       _applyHost(req.headers);
       if (cookie != null) req.headers.set(HttpHeaders.cookieHeader, cookie!.header);
       if (contentType != null) req.headers.set(HttpHeaders.contentTypeHeader, contentType);
+      if (_isDirectLoopback) req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
       headers?.forEach(req.headers.set);
       if (body != null) {
         req.contentLength = body.length;
@@ -797,6 +804,9 @@ final class _DshHttpStream {
     final cookie = connection.cookie;
     if (cookie != null) request.headers.set(HttpHeaders.cookieHeader, cookie.header);
     request.headers.contentType = ContentType.json;
+    if (connection._isDirectLoopback) {
+      request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+    }
     request.contentLength = payload.length;
     request.add(payload);
     final response = await request.close();

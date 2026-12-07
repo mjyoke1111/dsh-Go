@@ -126,7 +126,7 @@ class FeatherSshTunnel {
     if (raw == null || raw.isEmpty) return <String, String>{};
     try {
       final decoded = jsonDecode(raw);
-      if (decoded is! Map) return <String, String>{};
+      if (decoded is! Map<Object?, Object?>) return <String, String>{};
       return <String, String>{
         for (final entry in decoded.entries)
           if (entry.key is String && entry.value is String)
@@ -594,15 +594,7 @@ Future<void> clearKnownSshHosts(SharedPreferences prefs) async {
   await prefs.remove(FeatherSshTunnel.knownHostsPrefsKey);
 }
 
-/// Namespace facade exposing SSH known-hosts management helpers backed by
-/// [FeatherSshTunnel.knownHostsPrefsKey].
+/// Namespace holding the [SharedPreferences] key for SSH known hosts.
 abstract final class FeatherSshKnownHosts {
   static const String prefsKey = FeatherSshTunnel.knownHostsPrefsKey;
-
-  static List<KnownSshHost> list(SharedPreferences prefs) => listKnownSshHosts(prefs);
-
-  static Future<void> remove(SharedPreferences prefs, String hostPort) =>
-      removeKnownSshHost(prefs, hostPort);
-
-  static Future<void> clear(SharedPreferences prefs) => clearKnownSshHosts(prefs);
 }

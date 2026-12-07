@@ -107,6 +107,7 @@ class SlashCommandPalette extends StatelessWidget {
     required this.loadingSkills,
     required this.onSelect,
     this.maxHeight = 220,
+    this.highlightedIndex,
   });
 
   /// Current slash query starting with `'/'` (e.g. `'/'`, `'/mo'`).
@@ -115,8 +116,9 @@ class SlashCommandPalette extends StatelessWidget {
   final bool loadingSkills;
   final ValueChanged<SlashCommandEntry> onSelect;
   final double maxHeight;
+  final int? highlightedIndex;
 
-  List<SlashCommandEntry> _filteredEntries() {
+  static List<SlashCommandEntry> filterEntries(String query, List<SkillInfo> skills) {
     final filter = query.startsWith('/') ? query.substring(1).toLowerCase() : query.toLowerCase();
     final builtInNames = <String>{
       for (final item in kBuiltInSlashCommands) item.command.toLowerCase(),
@@ -153,7 +155,7 @@ class SlashCommandPalette extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
-    final entries = _filteredEntries();
+    final entries = filterEntries(query, skills);
     if (entries.isEmpty && !loadingSkills) {
       return const SizedBox.shrink();
     }
@@ -214,19 +216,25 @@ class SlashCommandPalette extends StatelessWidget {
                   separatorBuilder: (_, _) => Divider(color: c.border, height: 1),
                   itemBuilder: (context, index) {
                     final entry = entries[index];
+                    final isHighlighted =
+                        highlightedIndex != null &&
+                        entries.isNotEmpty &&
+                        index == highlightedIndex!.clamp(0, entries.length - 1);
                     final tag = switch (entry.kind) {
                       SlashCommandKind.local => null,
                       SlashCommandKind.host => 'host',
                       SlashCommandKind.skill => 'skill',
                     };
-                    return InkWell(
-                      onTap: () => onSelect(entry),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                        child: Row(
-                          children: [
-                            Icon(entry.icon, size: 16, color: c.inkSecondary),
-                            const SizedBox(width: 9),
+                    return Material(
+                      color: isHighlighted ? c.accentSoft.withValues(alpha: 0.7) : Colors.transparent,
+                      child: InkWell(
+                        onTap: () => onSelect(entry),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                          child: Row(
+                            children: [
+                              Icon(entry.icon, size: 16, color: isHighlighted ? c.accent : c.inkSecondary),
+                              const SizedBox(width: 9),
                             Flexible(
                               flex: 2,
                               child: Text(
@@ -278,6 +286,7 @@ class SlashCommandPalette extends StatelessWidget {
                           ],
                         ),
                       ),
+                    ),
                     );
                   },
                 ),

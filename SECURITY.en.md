@@ -8,8 +8,8 @@ Never post exploit details, API keys, launch tokens, SSH private keys, real user
 
 | Version | Security Support |
 | --- | --- |
-| `v2.7.x` (Latest) | ✅ Supported |
-| `v2.0.x` – `v2.6.x` | ⚠️ Please upgrade to `v2.7.x` (in-place via persistent keystore) |
+| `v3.0.x` (Latest) | ✅ Supported |
+| `v2.0.x` – `v2.7.x` | ⚠️ Please upgrade to `v3.0.x` (in-place via persistent keystore) |
 | Legacy `v1.x` / `app/` | ❌ Unsupported |
 
 ## Reporting a Vulnerability Privately
@@ -21,15 +21,15 @@ GitHub **Private Vulnerability Reporting** is enabled on this repository:
 
 ## What to Include
 
-- DSH Feather version (**Settings › About**) and affected component or commit (`feather/`, `packages/dsh_client/`, `packages/dartssh2/`, `libfeather_extract.so`, or `runtime/`).
-- Android version, ABI (`arm64-v8a`), and connection mode (`Local Engine`, `SSH Tunnel`, or `Direct HTTP`).
+- DSH Feather version (**Settings › About**) and affected component or commit (`feather/`, `packages/dsh_client/`, `packages/dartssh2/`, `libfeather_extract.so` / `libfeather_crypto.{so,dll}`, or `runtime/`).
+- Platform and OS version (Android `arm64-v8a`, Linux, macOS, Windows, or iOS) and connection mode (`Local Engine`, `SSH Tunnel`, or `Direct HTTP`).
 - Security impact, preconditions, and minimal reproduction steps using synthetic/fictional fixtures and redacted logs.
 - If your own real API keys, tokens, or SSH private keys were exposed, revoke and rotate them immediately with the relevant provider.
 
 ## DSH Feather Security Architecture
 
 - **6 Minimal Permissions**: Enforced via `tools:node="remove"` and automated `aapt2` release audits — zero accessibility, screen overlay, MediaProjection, camera, microphone, location, or external storage permissions.
-- **Credential Protection**: Host tokens and SSH secrets are encrypted off the UI thread using Android Keystore **AES-256-GCM** (fail-closed, zero silent plaintext fallback). Encrypted PEM passphrases are strictly isolated to local key decoding and never forwarded to remote password auth callbacks.
+- **Cross-Platform Credential Protection**: Host tokens and SSH secrets are encrypted fail-closed with zero silent plaintext fallback — off-main-thread Android Keystore **AES-256-GCM** on Android, **Apple CryptoKit + Keychain** on iOS, and **AES-256-GCM keyfiles (POSIX `0600` + parent symlink guards)** on Linux/macOS/Windows. Encrypted PEM passphrases are strictly isolated to local key decoding and never forwarded to remote password auth callbacks.
 - **Transport & Archive Integrity**: SSH tunnels enforce **TOFU host-key pinning & MITM rejection**. On-demand Schema-2 runtime downloads enforce HTTPS (blocking downgrades), verify integrity via **fused single-pass FIPS 180-4 SHA-256**, and extract with `O_NOFOLLOW` Tar-Slip / symlink-escape protection.
 - **Testing Boundaries**: Reproduce issues only on your own devices, accounts, and authorized environments. Note that running the local agent engine still sends model requests to the LLM API provider you configure.
 

@@ -15,13 +15,13 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'carrier.dart';
 import 'errors.dart';
 import 'json.dart';
 import 'session_api.dart';
+import 'worker_isolate.dart';
 
 /// One regular file as the Host sees it (`workspaceFiles/stat`).
 class DshFileStat {
@@ -238,4 +238,4 @@ Uint8List _bytesOf(Object? data) {
   return Uint8List(0);
 }
 
-Future<Uint8List> _decodeLargeFileWindow(String data) => Isolate.run(() => base64Decode(data));
+Future<Uint8List> _decodeLargeFileWindow(String data) => DshDecoderWorker.shared.decodeBase64(data);

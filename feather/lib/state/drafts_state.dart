@@ -20,10 +20,20 @@ class DraftsController extends Notifier<Map<String, String>> {
 
   final LinkedHashMap<String, String> _ordered = LinkedHashMap<String, String>();
   final Map<String, int> _entryBytes = <String, int>{};
+  final Set<String> _nonEmptyKeys = <String>{};
+  Set<String> _nonEmptyKeysSnapshot = const <String>{};
   int _totalEntryBytes = 0;
   SharedPreferences? _prefs;
   Timer? _saveTimer;
   bool _dirty = false;
+
+  /// Cached unmodifiable set of storage keys currently holding a non-whitespace
+  /// draft. Only produces a new instance when a key enters or leaves the set.
+  Set<String> get nonEmptyKeys => _nonEmptyKeysSnapshot;
+
+  /// Computes the canonical storage key used for [sessionId] and optional [hostId].
+  static String storageKeyFor(String? sessionId, {String? hostId}) =>
+      _storageKey(sessionId, hostId: hostId);
 
   int get _totalJsonBytes => _ordered.isEmpty ? 2 : 2 + _totalEntryBytes + (_ordered.length - 1);
 
@@ -31,6 +41,8 @@ class DraftsController extends Notifier<Map<String, String>> {
   Map<String, String> build() {
     _ordered.clear();
     _entryBytes.clear();
+    _nonEmptyKeys.clear();
+    _nonEmptyKeysSnapshot = const <String>{};
     _totalEntryBytes = 0;
     _saveTimer?.cancel();
     _saveTimer = null;
@@ -41,6 +53,7 @@ class DraftsController extends Notifier<Map<String, String>> {
     if (raw != null && raw.isNotEmpty) {
       _hydrateFromJson(raw);
     }
+    _syncNonEmptyKeysSnapshot();
 
     ref.onDispose(() {
       _saveTimer?.cancel();
@@ -87,6 +100,7 @@ class DraftsController extends Notifier<Map<String, String>> {
     _removeEntry(key);
     _insertEntry(key, bounded);
     _enforceBounds(protectedKey: key);
+    _syncNonEmptyKeysSnapshot();
 
     state = Map<String, String>.unmodifiable(_ordered);
     _scheduleSave();
@@ -97,6 +111,7 @@ class DraftsController extends Notifier<Map<String, String>> {
     final key = _storageKey(sessionId, hostId: hostId);
     if (!_ordered.containsKey(key)) return;
     _removeEntry(key);
+    _syncNonEmptyKeysSnapshot();
     state = Map<String, String>.unmodifiable(_ordered);
     _scheduleSave();
   }
@@ -120,7 +135,7 @@ class DraftsController extends Notifier<Map<String, String>> {
   void _hydrateFromJson(String raw) {
     try {
       final decoded = jsonDecode(raw);
-      if (decoded is! Map) return;
+      if (decoded is! Map<Object?, Object?>) return;
       for (final entry in decoded.entries) {
         final key = entry.key;
         final value = entry.value;
@@ -137,6 +152,7 @@ class DraftsController extends Notifier<Map<String, String>> {
     } on Object {
       _ordered.clear();
       _entryBytes.clear();
+      _nonEmptyKeys.clear();
       _totalEntryBytes = 0;
     }
   }
@@ -179,6 +195,11 @@ class DraftsController extends Notifier<Map<String, String>> {
     _ordered[key] = value;
     _entryBytes[key] = bytes;
     _totalEntryBytes += bytes;
+    if (value.trim().isNotEmpty) {
+      _nonEmptyKeys.add(key);
+    } else {
+      _nonEmptyKeys.remove(key);
+    }
   }
 
   void _removeEntry(String key) {
@@ -187,7 +208,18 @@ class DraftsController extends Notifier<Map<String, String>> {
       if (prevBytes != null) {
         _totalEntryBytes -= prevBytes;
       }
+      _nonEmptyKeys.remove(key);
     }
+  }
+
+  void _syncNonEmptyKeysSnapshot() {
+    if (_nonEmptyKeys.length == _nonEmptyKeysSnapshot.length &&
+        _nonEmptyKeys.every(_nonEmptyKeysSnapshot.contains)) {
+      return;
+    }
+    _nonEmptyKeysSnapshot = _nonEmptyKeys.isEmpty
+        ? const <String>{}
+        : Set<String>.unmodifiable(_nonEmptyKeys);
   }
 
   void _enforceBounds({String? protectedKey}) {
@@ -398,4 +430,33 @@ class DraftsController extends Notifier<Map<String, String>> {
 
 final draftsProvider = NotifierProvider<DraftsController, Map<String, String>>(
   DraftsController.new,
+);
+
+/// Lightweight presence-only draft key set that notifies listeners ONLY when a
+/// session draft transitions between empty/whitespace-only and non-empty,
+/// avoiding sidebar rebuilds on intra-draft keystrokes.
+class DraftKeysController extends Notifier<Set<String>> {
+  @override
+  Set<String> build() {
+    ref.read(draftsProvider);
+    final initial = ref.read(draftsProvider.notifier).nonEmptyKeys;
+
+    ref.listen<Map<String, String>>(draftsProvider, (_, _) {
+      final nextKeys = ref.read(draftsProvider.notifier).nonEmptyKeys;
+      if (!identical(state, nextKeys)) {
+        state = nextKeys;
+      }
+    });
+
+    return initial;
+  }
+
+  /// Returns whether [sessionId] (optionally scoped to [hostId]) currently has
+  /// a non-whitespace saved draft.
+  bool hasDraft(String? sessionId, {String? hostId}) =>
+      state.contains(DraftsController.storageKeyFor(sessionId, hostId: hostId));
+}
+
+final draftKeysProvider = NotifierProvider<DraftKeysController, Set<String>>(
+  DraftKeysController.new,
 );

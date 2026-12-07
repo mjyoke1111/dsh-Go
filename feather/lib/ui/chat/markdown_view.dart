@@ -33,6 +33,7 @@ import 'markdown_splitter.dart';
 
 const int _kHighlightMaxChars = 16000;
 const int _kStreamingPlainCodeThreshold = 200;
+const Duration _kStreamingHighlightCooldown = Duration(milliseconds: 200);
 const int _kInlineCodeFoldLineLimit = 80;
 const int _kInlineCodePreviewLines = 40;
 
@@ -172,6 +173,90 @@ const Map<String, TextStyle> _darkSyntax = {
   'strong': TextStyle(fontWeight: FontWeight.w600),
 };
 
+/// Flat coalescing `re_highlight` renderer that emits a depth-1 list of leaf
+/// [TextSpan]s, merging adjacent runs with identical styles and resolving
+/// dotted and space-separated highlight.js scopes.
+class _FlatSyntaxSpanRenderer implements HighlightRenderer {
+  _FlatSyntaxSpanRenderer(this._theme);
+
+  final Map<String, TextStyle> _theme;
+  final List<TextStyle?> _styleStack = <TextStyle?>[];
+  final List<TextSpan> _spans = <TextSpan>[];
+  final StringBuffer _buffer = StringBuffer();
+  TextStyle? _runStyle;
+  bool _hasRun = false;
+
+  TextStyle? _resolveDotted(String scope) {
+    final exact = _theme[scope];
+    if (exact != null) return exact;
+    var dot = scope.lastIndexOf('.');
+    while (dot > 0) {
+      final match = _theme[scope.substring(0, dot)];
+      if (match != null) return match;
+      dot = scope.lastIndexOf('.', dot - 1);
+    }
+    return null;
+  }
+
+  TextStyle? _resolveScope(String? scope) {
+    if (scope == null || scope.isEmpty) return null;
+    final exact = _theme[scope];
+    if (exact != null) return exact;
+    if (scope.contains(' ')) {
+      final dottedMatch = _theme[scope.replaceAll(' ', '.')];
+      if (dottedMatch != null) return dottedMatch;
+      for (final part in scope.split(' ')) {
+        if (part.isEmpty) continue;
+        final match = _resolveDotted(part);
+        if (match != null) return match;
+      }
+      return null;
+    }
+    return _resolveDotted(scope);
+  }
+
+  @override
+  void openNode(DataNode node) {
+    _styleStack.add(_resolveScope(node.scope));
+  }
+
+  @override
+  void closeNode(DataNode node) {
+    if (_styleStack.isNotEmpty) {
+      _styleStack.removeLast();
+    }
+  }
+
+  @override
+  void addText(String text) {
+    if (text.isEmpty) return;
+    final style = _styleStack.isEmpty ? null : _styleStack.last;
+    if (_hasRun && (identical(_runStyle, style) || _runStyle == style)) {
+      _buffer.write(text);
+      return;
+    }
+    if (_hasRun) {
+      _flush();
+    }
+    _runStyle = style;
+    _hasRun = true;
+    _buffer.write(text);
+  }
+
+  void _flush() {
+    if (!_hasRun) return;
+    _spans.add(TextSpan(text: _buffer.toString(), style: _runStyle));
+    _buffer.clear();
+    _hasRun = false;
+  }
+
+  TextSpan? build() {
+    _flush();
+    if (_spans.isEmpty) return null;
+    return TextSpan(children: List<TextSpan>.unmodifiable(_spans));
+  }
+}
+
 /// Bounded LRU cache for syntax-highlighted code [TextSpan]s.
 ///
 /// Keyed by record `(lang, brightness, code)` (avoiding large string-concat
@@ -194,10 +279,11 @@ abstract final class FeatherSyntaxCache {
 
   static const int maxHighlightChars = _kHighlightMaxChars;
 
-  /// Clears all cached syntax-highlighted spans (called on memory pressure and tests).
+  /// Clears all cached syntax-highlighted spans and fast-path inline spans.
   static void clear() {
     _entries.clear();
     _styledCache.clear();
+    FeatherMarkdownFastPath.clearCache();
     hits = 0;
     misses = 0;
   }
@@ -258,13 +344,11 @@ abstract final class FeatherSyntaxCache {
     }
     try {
       final result = _highlight.highlight(code: code, language: lang);
-      final renderer = TextSpanRenderer(
-        null,
+      final renderer = _FlatSyntaxSpanRenderer(
         brightness == Brightness.dark ? _darkSyntax : _lightSyntax,
       );
       result.render(renderer);
-      final rendered = renderer.span;
-      return rendered != null ? TextSpan(children: [rendered]) : TextSpan(text: code);
+      return renderer.build() ?? TextSpan(text: code);
     } catch (_) {
       return TextSpan(text: code);
     }
@@ -332,6 +416,414 @@ abstract final class FeatherSyntaxCache {
   }
 }
 
+/// Two-tier native Flutter Markdown fast-path bypassing `GptMarkdown` for
+/// plain prose paragraphs (Tier 0 -> `Text`) and simple inline emphasis
+/// paragraphs (Tier 1 -> flat `Text.rich` with bounded 64-entry LRU cache).
+///
+/// Any paragraph containing inline code, links/images, LaTeX, headings, lists,
+/// blockquotes, HTML, tables, underscores, escapes, autolinks, nested/unclosed
+/// delimiters, or internal single newlines falls back to `GptMarkdown`.
+abstract final class FeatherMarkdownFastPath {
+  static const int cacheCapacity = 64;
+
+  static const TextStyle _boldStyle = TextStyle(fontWeight: FontWeight.bold);
+  static const TextStyle _italicStyle = TextStyle(fontStyle: FontStyle.italic);
+  static const TextStyle _boldItalicStyle = TextStyle(
+    fontWeight: FontWeight.bold,
+    fontStyle: FontStyle.italic,
+  );
+  static const TextStyle _strikeStyle = TextStyle(decoration: TextDecoration.lineThrough);
+
+  static final Map<String, List<TextSpan>> _tier1Cache = <String, List<TextSpan>>{};
+
+  static int get cacheLength => _tier1Cache.length;
+
+  static void clearCache() => _tier1Cache.clear();
+
+  /// Attempts to render [text] using paragraph-level native Flutter [Text] /
+  /// [Text.rich] widgets, falling back to [fallbackBuilder] for rich paragraphs.
+  /// Returns `null` when the entire block should be delegated to `GptMarkdown`.
+  static Widget? tryBuild({
+    required String text,
+    required TextStyle bodyStyle,
+    required Widget Function(String data, TextStyle bodyStyle) fallbackBuilder,
+  }) {
+    if (text.isEmpty || _blockHasCrossParagraphConstruct(text)) {
+      return null;
+    }
+
+    final paragraphs = _splitBlankLineParagraphs(text);
+    if (paragraphs.isEmpty) return null;
+
+    if (paragraphs.length == 1) {
+      return _tryBuildParagraph(paragraphs.first, bodyStyle);
+    }
+
+    final children = <Widget>[];
+    final fallbackBuffer = StringBuffer();
+    var usedFastPath = false;
+
+    void flushFallback() {
+      if (fallbackBuffer.isEmpty) return;
+      children.add(fallbackBuilder(fallbackBuffer.toString(), bodyStyle));
+      fallbackBuffer.clear();
+    }
+
+    for (final paragraph in paragraphs) {
+      final hasLeadingWs =
+          paragraph.isNotEmpty && (paragraph.codeUnitAt(0) == 0x20 || paragraph.codeUnitAt(0) == 0x09);
+      final fast = hasLeadingWs ? null : _tryBuildParagraph(paragraph, bodyStyle);
+      if (fast != null) {
+        flushFallback();
+        usedFastPath = true;
+        children.add(fast);
+      } else {
+        if (fallbackBuffer.isNotEmpty) {
+          fallbackBuffer.write('\n\n');
+        }
+        fallbackBuffer.write(paragraph);
+      }
+    }
+
+    if (!usedFastPath) return null;
+    flushFallback();
+
+    return _MarkdownBlockColumn(bodyStyle: bodyStyle, children: children);
+  }
+
+  /// Rejects blocks that may contain multi-paragraph constructs (` ``` `, `~~~`,
+  /// `$$`, `\[`, HTML `<`, reference/footnote defs `]:`, or table pipes `|`).
+  static bool _blockHasCrossParagraphConstruct(String text) {
+    final len = text.length;
+    for (var i = 0; i < len; i++) {
+      switch (text.codeUnitAt(i)) {
+        case 0x3C: // <
+        case 0x7C: // |
+          return true;
+        case 0x60: // `
+          if (i + 2 < len && text.codeUnitAt(i + 1) == 0x60 && text.codeUnitAt(i + 2) == 0x60) {
+            return true;
+          }
+        case 0x7E: // ~
+          if (i + 2 < len && text.codeUnitAt(i + 1) == 0x7E && text.codeUnitAt(i + 2) == 0x7E) {
+            return true;
+          }
+        case 0x24: // $
+          if (i + 1 < len && text.codeUnitAt(i + 1) == 0x24) {
+            return true;
+          }
+        case 0x5C: // \
+          if (i + 1 < len) {
+            final next = text.codeUnitAt(i + 1);
+            if (next == 0x5B || next == 0x28) {
+              return true;
+            }
+            if (next == 0x62 && i + 6 < len && text.startsWith(r'\begin{', i)) {
+              return true;
+            }
+          }
+        case 0x5D: // ]
+          if (i + 1 < len && text.codeUnitAt(i + 1) == 0x3A) {
+            return true;
+          }
+      }
+    }
+    return false;
+  }
+
+  static List<String> _splitBlankLineParagraphs(String text) {
+    final len = text.length;
+    final out = <String>[];
+    var pos = 0;
+    var paraStart = -1;
+    var paraEnd = -1;
+
+    while (pos < len) {
+      var lineEnd = pos;
+      var hasNonBlank = false;
+      while (lineEnd < len) {
+        final cu = text.codeUnitAt(lineEnd);
+        if (cu == 0x0A || cu == 0x0D) break;
+        if (cu != 0x20 && cu != 0x09) hasNonBlank = true;
+        lineEnd++;
+      }
+
+      if (hasNonBlank) {
+        if (paraStart < 0) paraStart = pos;
+        paraEnd = lineEnd;
+      } else if (paraStart >= 0) {
+        out.add(text.substring(paraStart, paraEnd));
+        paraStart = -1;
+      }
+
+      if (lineEnd < len) {
+        final cu = text.codeUnitAt(lineEnd);
+        pos = (cu == 0x0D && lineEnd + 1 < len && text.codeUnitAt(lineEnd + 1) == 0x0A)
+            ? lineEnd + 2
+            : lineEnd + 1;
+      } else {
+        pos = len;
+      }
+    }
+
+    if (paraStart >= 0) {
+      out.add(text.substring(paraStart, paraEnd));
+    }
+    return out;
+  }
+
+  static Widget? _tryBuildParagraph(String raw, TextStyle bodyStyle) {
+    final len = raw.length;
+    if (len == 0) return null;
+
+    var start = 0;
+    while (start < len && raw.codeUnitAt(start) == 0x20) {
+      start++;
+      if (start >= 4) return null;
+    }
+    if (start >= len || raw.codeUnitAt(start) == 0x09) return null;
+
+    var end = len;
+    while (end > start) {
+      final tail = raw.codeUnitAt(end - 1);
+      if (tail == 0x20 || tail == 0x09) {
+        end--;
+      } else {
+        break;
+      }
+    }
+    if (start >= end) return null;
+
+    if (_startsWithBlockMarker(raw, start, end)) {
+      return null;
+    }
+
+    var hasEmphasis = false;
+    for (var i = start; i < end; i++) {
+      final cu = raw.codeUnitAt(i);
+      switch (cu) {
+        case 0x0A: // \n
+        case 0x0D: // \r
+        case 0x5F: // _
+        case 0x60: // `
+        case 0x5B: // [
+        case 0x5D: // ]
+        case 0x3C: // <
+        case 0x3E: // >
+        case 0x24: // $
+        case 0x5C: // \
+        case 0x26: // &
+        case 0x7C: // |
+          return null;
+        case 0x3A: // :
+          if (i + 2 < end && raw.codeUnitAt(i + 1) == 0x2F && raw.codeUnitAt(i + 2) == 0x2F) {
+            return null;
+          }
+        case 0x77: // w
+        case 0x57: // W
+          if (i + 3 < end &&
+              (i == start || _isUnicodeSpace(raw.codeUnitAt(i - 1)) || _isUnicodePunct(raw.codeUnitAt(i - 1))) &&
+              _isAsciiW(raw.codeUnitAt(i + 1)) &&
+              _isAsciiW(raw.codeUnitAt(i + 2)) &&
+              raw.codeUnitAt(i + 3) == 0x2E) {
+            return null;
+          }
+        case 0x2A: // *
+        case 0x7E: // ~
+          hasEmphasis = true;
+      }
+    }
+
+    final paragraph = (start == 0 && end == len) ? raw : raw.substring(start, end);
+    if (!hasEmphasis) {
+      return Text(paragraph, style: bodyStyle);
+    }
+
+    final cached = _tier1Cache.remove(paragraph);
+    if (cached != null) {
+      _tier1Cache[paragraph] = cached;
+      return Text.rich(TextSpan(style: bodyStyle, children: cached));
+    }
+
+    final spans = _parseSimpleInlineEmphasis(paragraph);
+    if (spans == null) return null;
+    if (spans.isEmpty) {
+      return Text(paragraph, style: bodyStyle);
+    }
+
+    _tier1Cache[paragraph] = spans;
+    if (_tier1Cache.length > cacheCapacity) {
+      _tier1Cache.remove(_tier1Cache.keys.first);
+    }
+    return Text.rich(TextSpan(style: bodyStyle, children: spans));
+  }
+
+  static bool _isAsciiW(int cu) => cu == 0x77 || cu == 0x57;
+
+  static bool _startsWithBlockMarker(String s, int start, int end) {
+    final first = s.codeUnitAt(start);
+    if (first == 0x23 || first == 0x3E) {
+      return true;
+    }
+    if (first == 0x2D || first == 0x2B || first == 0x2A) {
+      if (start + 1 == end) return true;
+      final next = s.codeUnitAt(start + 1);
+      if (next == 0x20 || next == 0x09) return true;
+      if ((first == 0x2D || first == 0x2A) && _isThematicBreak(s, start, end, first)) {
+        return true;
+      }
+      return false;
+    }
+    if (first >= 0x30 && first <= 0x39) {
+      var idx = start + 1;
+      var digits = 1;
+      while (idx < end && digits < 9) {
+        final cu = s.codeUnitAt(idx);
+        if (cu >= 0x30 && cu <= 0x39) {
+          idx++;
+          digits++;
+        } else {
+          break;
+        }
+      }
+      if (idx < end) {
+        final delim = s.codeUnitAt(idx);
+        if (delim == 0x2E || delim == 0x29) {
+          if (idx + 1 == end) return true;
+          final after = s.codeUnitAt(idx + 1);
+          if (after == 0x20 || after == 0x09) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  static bool _isThematicBreak(String s, int start, int end, int marker) {
+    var count = 0;
+    for (var i = start; i < end; i++) {
+      final cu = s.codeUnitAt(i);
+      if (cu == marker) {
+        count++;
+      } else if (cu != 0x20 && cu != 0x09) {
+        return false;
+      }
+    }
+    return count >= 3;
+  }
+
+  static bool _isUnicodeSpace(int cu) =>
+      cu == 0x20 || cu == 0x09 || cu == 0x0A || cu == 0x0D || cu == 0x00A0 || cu == 0x3000;
+
+  static bool _isUnicodePunct(int cu) {
+    if ((cu >= 0x21 && cu <= 0x2F) ||
+        (cu >= 0x3A && cu <= 0x40) ||
+        (cu >= 0x5B && cu <= 0x60) ||
+        (cu >= 0x7B && cu <= 0x7E)) {
+      return true;
+    }
+    return (cu >= 0x2000 && cu <= 0x206F) ||
+        (cu >= 0x3001 && cu <= 0x303F) ||
+        (cu >= 0xFF01 && cu <= 0xFF0F) ||
+        (cu >= 0xFF1A && cu <= 0xFF20) ||
+        (cu >= 0xFF3B && cu <= 0xFF40) ||
+        (cu >= 0xFF5B && cu <= 0xFF65);
+  }
+
+  /// Parses flat non-nested `*italic*`, `**bold**`, `***bold-italic***`, and
+  /// `~~strike~~` runs using strict CommonMark left/right-flanking rules.
+  ///
+  /// Returns `null` to bail to `GptMarkdown`, an empty list when all delimiter
+  /// characters were non-flanking literals, or an unmodifiable flat span list.
+  static List<TextSpan>? _parseSimpleInlineEmphasis(String text) {
+    final len = text.length;
+    final spans = <TextSpan>[];
+    var activeDelim = 0; // 0: none, 1: *, 2: **, 3: ***, 4: ~~
+    var plainStart = 0;
+    var contentStart = 0;
+    var hasStyled = false;
+
+    var i = 0;
+    while (i < len) {
+      final cu = text.codeUnitAt(i);
+      if (cu != 0x2A && cu != 0x7E) {
+        i++;
+        continue;
+      }
+
+      var runEnd = i + 1;
+      while (runEnd < len && text.codeUnitAt(runEnd) == cu) {
+        runEnd++;
+      }
+      final runLen = runEnd - i;
+
+      final before = i == 0 ? 0x20 : text.codeUnitAt(i - 1);
+      final after = runEnd == len ? 0x20 : text.codeUnitAt(runEnd);
+      if (before >= 0x80 || after >= 0x80) return null;
+      final beforeWs = _isUnicodeSpace(before);
+      final afterWs = _isUnicodeSpace(after);
+      final beforePunct = !beforeWs && _isUnicodePunct(before);
+      final afterPunct = !afterWs && _isUnicodePunct(after);
+      final leftFlanking = !afterWs && (!afterPunct || beforeWs || beforePunct);
+      final rightFlanking = !beforeWs && (!beforePunct || afterWs || afterPunct);
+
+      if (cu == 0x7E) {
+        if (runLen != 2) return null;
+        if (activeDelim == 0) {
+          if (!leftFlanking) return null;
+          if (i > plainStart) {
+            spans.add(TextSpan(text: text.substring(plainStart, i)));
+          }
+          activeDelim = 4;
+          contentStart = runEnd;
+        } else if (activeDelim == 4) {
+          if (!rightFlanking || i <= contentStart) return null;
+          spans.add(TextSpan(text: text.substring(contentStart, i), style: _strikeStyle));
+          hasStyled = true;
+          activeDelim = 0;
+          plainStart = runEnd;
+        } else {
+          return null;
+        }
+      } else {
+        if (runLen > 3) return null;
+        if (activeDelim == 0) {
+          if (!leftFlanking && !rightFlanking) {
+            i = runEnd;
+            continue;
+          }
+          if (!leftFlanking) return null;
+          if (i > plainStart) {
+            spans.add(TextSpan(text: text.substring(plainStart, i)));
+          }
+          activeDelim = runLen;
+          contentStart = runEnd;
+        } else if (activeDelim == runLen) {
+          if (!rightFlanking || i <= contentStart) return null;
+          final style = switch (activeDelim) {
+            1 => _italicStyle,
+            2 => _boldStyle,
+            _ => _boldItalicStyle,
+          };
+          spans.add(TextSpan(text: text.substring(contentStart, i), style: style));
+          hasStyled = true;
+          activeDelim = 0;
+          plainStart = runEnd;
+        } else {
+          return null;
+        }
+      }
+      i = runEnd;
+    }
+
+    if (activeDelim != 0) return null;
+    if (!hasStyled) return const <TextSpan>[];
+    if (plainStart < len) {
+      spans.add(TextSpan(text: text.substring(plainStart)));
+    }
+    return List<TextSpan>.unmodifiable(spans);
+  }
+}
+
 /// Clean, lean assistant Markdown renderer using `gpt_markdown` and `re_highlight`.
 ///
 /// Splits streaming and long responses into cached, repaint-isolated blocks so
@@ -356,6 +848,26 @@ class FeatherMarkdownView extends StatefulWidget {
   static final RegExp _wsRegex = RegExp(r'\s+');
 
   static final Map<(Brightness, bool), GptMarkdownThemeData> _themeCache = {};
+  static const TextStyle _lightBodyStyle = TextStyle(fontSize: 15, height: 1.55, color: Color(0xFF0F172A));
+  static const TextStyle _lightCompactBodyStyle = TextStyle(fontSize: 13, height: 1.5, color: Color(0xFF475569));
+  static const TextStyle _darkBodyStyle = TextStyle(fontSize: 15, height: 1.55, color: Color(0xFFF1F5F9));
+  static const TextStyle _darkCompactBodyStyle = TextStyle(fontSize: 13, height: 1.5, color: Color(0xFF94A3B8));
+
+  static TextStyle _bodyStyle(Brightness brightness, FeatherColors c, bool compact) {
+    final color = compact ? c.inkSecondary : c.ink;
+    final cached = switch ((brightness, compact)) {
+      (Brightness.light, false) => _lightBodyStyle,
+      (Brightness.light, true) => _lightCompactBodyStyle,
+      (Brightness.dark, false) => _darkBodyStyle,
+      (Brightness.dark, true) => _darkCompactBodyStyle,
+    };
+    if (cached.color == color) return cached;
+    return TextStyle(
+      fontSize: compact ? 13 : 15,
+      height: compact ? 1.5 : 1.55,
+      color: color,
+    );
+  }
 
   /// Resolves a raw Markdown fence language tag or alias to a registered
   /// `re_highlight` grammar name, or `null` if unsupported.
@@ -474,11 +986,19 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
     minBlockLength: FeatherMarkdownView.blockThreshold,
     splitCarriageReturns: true,
   );
+  final GlobalKey _contentKey = GlobalKey();
   final List<({String text, Widget widget})> _builtBlocks = [];
   Brightness? _builtBrightness;
   bool? _builtCompact;
+  StaticSelectionContainerDelegate? _selectionDelegate;
 
   bool _wantsBlocks() => widget.streaming || widget.text.length >= FeatherMarkdownView.blockThreshold;
+
+  @override
+  void dispose() {
+    _selectionDelegate?.dispose();
+    super.dispose();
+  }
 
   @override
   void didUpdateWidget(FeatherMarkdownView oldWidget) {
@@ -532,10 +1052,19 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
     );
   }
 
+  Widget _buildBlockContent(String data, TextStyle bodyStyle) {
+    return FeatherMarkdownFastPath.tryBuild(
+          text: data,
+          bodyStyle: bodyStyle,
+          fallbackBuilder: _buildMarkdown,
+        ) ??
+        _buildMarkdown(data, bodyStyle);
+  }
+
   Widget _buildBlocks(Brightness brightness, TextStyle bodyStyle) {
     // Only clear cached blocks on theme/compact changes; `widget.selectable`
-    // only affects the outer `SelectionArea` wrapper so turn completion never
-    // re-parses settled prefix blocks.
+    // only updates the outer selection container so turn completion never
+    // re-parses or remounts settled prefix blocks.
     if (_builtBrightness != brightness || _builtCompact != widget.compact) {
       _builtBlocks.clear();
       _builtBrightness = brightness;
@@ -548,7 +1077,7 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
       final blockText = blocks[i];
       var built = i < _builtBlocks.length ? _builtBlocks[i] : null;
       if (built == null || !(identical(built.text, blockText) || built.text == blockText)) {
-        final blockWidget = _buildMarkdown(blockText, bodyStyle);
+        final blockWidget = _buildBlockContent(blockText, bodyStyle);
         built = (
           text: blockText,
           widget: RepaintBoundary(child: blockWidget),
@@ -574,27 +1103,60 @@ class _FeatherMarkdownViewState extends State<FeatherMarkdownView> {
   Widget build(BuildContext context) {
     final brightness = Theme.of(context).brightness;
     final c = context.featherColors;
-    final bodyStyle = TextStyle(
-      fontSize: widget.compact ? 13 : 15,
-      height: widget.compact ? 1.5 : 1.55,
-      color: widget.compact ? c.inkSecondary : c.ink,
-    );
+    final bodyStyle = FeatherMarkdownView._bodyStyle(brightness, c, widget.compact);
 
-    Widget content = _MarkdownStreamScope(
+    final content = _MarkdownStreamScope(
+      key: _contentKey,
       streaming: widget.streaming,
       child: GptMarkdownTheme(
         gptThemeData: FeatherMarkdownView._themeData(brightness, c, widget.compact),
         child: _useBlocks
             ? _buildBlocks(brightness, bodyStyle)
-            : _buildMarkdown(widget.text, bodyStyle),
+            : _buildBlockContent(widget.text, bodyStyle),
       ),
     );
 
     final effectiveSelectable = widget.selectable && !widget.streaming;
-    if (effectiveSelectable && SelectionContainer.maybeOf(context) == null) {
-      content = SelectionArea(child: content);
+    if (effectiveSelectable) {
+      _selectionDelegate ??= StaticSelectionContainerDelegate();
+    } else if (_selectionDelegate != null) {
+      _selectionDelegate!.dispose();
+      _selectionDelegate = null;
     }
-    return content;
+
+    // Reparent `content` via `_contentKey` across distinct SelectionContainer keys so
+    // settled block Elements/States survive streaming <-> settled transitions without
+    // triggering Flutter's disabled-container didUpdateWidget assertion.
+    final outerRegistrar = SelectionContainer.maybeOf(context);
+    if (outerRegistrar != null) {
+      return effectiveSelectable
+          ? SelectionContainer(
+              key: const ValueKey<bool>(true),
+              registrar: outerRegistrar,
+              delegate: _selectionDelegate!,
+              child: content,
+            )
+          : SelectionContainer.disabled(
+              key: const ValueKey<bool>(false),
+              child: content,
+            );
+    }
+
+    return SelectionArea(
+      child: Builder(
+        builder: (innerContext) => effectiveSelectable
+            ? SelectionContainer(
+                key: const ValueKey<bool>(true),
+                registrar: SelectionContainer.maybeOf(innerContext),
+                delegate: _selectionDelegate!,
+                child: content,
+              )
+            : SelectionContainer.disabled(
+                key: const ValueKey<bool>(false),
+                child: content,
+              ),
+      ),
+    );
   }
 }
 
@@ -616,7 +1178,7 @@ class _MarkdownBlockColumn extends StatelessWidget {
 }
 
 class _MarkdownStreamScope extends InheritedWidget {
-  const _MarkdownStreamScope({required this.streaming, required super.child});
+  const _MarkdownStreamScope({super.key, required this.streaming, required super.child});
 
   final bool streaming;
 
@@ -643,9 +1205,30 @@ class _FeatherCodeBlock extends StatefulWidget {
 }
 
 class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
+  static final TextStyle _lightCodeStyle = FeatherStyle.mono(
+    fontSize: 12.5,
+    height: 1.5,
+    color: FeatherColors.light.ink,
+  );
+  static final TextStyle _darkCodeStyle = FeatherStyle.mono(
+    fontSize: 12.5,
+    height: 1.5,
+    color: FeatherColors.dark.ink,
+  );
+
+  static TextStyle _codeBaseStyle(Brightness brightness, Color inkColor) {
+    final cached = brightness == Brightness.dark ? _darkCodeStyle : _lightCodeStyle;
+    if (cached.color == inkColor) return cached;
+    return FeatherStyle.mono(fontSize: 12.5, height: 1.5, color: inkColor);
+  }
+
   bool _copied = false;
   bool _expandedLongCode = false;
   Timer? _resetTimer;
+  Timer? _streamHighlightTimer;
+  DateTime? _lastStreamHighlightAt;
+  String _streamHighlightedPrefix = '';
+  TextSpan? _streamHighlightedSpan;
 
   Brightness _brightness = Brightness.light;
   Color _inkColor = FeatherColors.light.ink;
@@ -671,8 +1254,16 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final c = context.featherColors;
-    _brightness = Theme.of(context).brightness;
-    _inkColor = c.ink;
+    final brightness = Theme.of(context).brightness;
+    final inkColor = c.ink;
+    if (widget.closed &&
+        _cachedSpan != null &&
+        _cachedBrightness == brightness &&
+        _cachedInkColor == inkColor) {
+      return;
+    }
+    _brightness = brightness;
+    _inkColor = inkColor;
     _isStreaming = _MarkdownStreamScope.of(context);
     _syncHighlight();
   }
@@ -690,7 +1281,16 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
   @override
   void dispose() {
     _resetTimer?.cancel();
+    _streamHighlightTimer?.cancel();
     super.dispose();
+  }
+
+  void _clearStreamHighlightThrottle() {
+    _streamHighlightTimer?.cancel();
+    _streamHighlightTimer = null;
+    _lastStreamHighlightAt = null;
+    _streamHighlightedPrefix = '';
+    _streamHighlightedSpan = null;
   }
 
   void _syncCodeMetrics(String code) {
@@ -753,29 +1353,65 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
     _cachedUnclosedStreaming = isUnclosedStreaming;
     _cachedExpandedLongCode = _expandedLongCode;
 
-    final baseStyle = FeatherStyle.mono(fontSize: 12.5, height: 1.5, color: _inkColor);
+    final baseStyle = _codeBaseStyle(_brightness, _inkColor);
     if (deferred) {
+      _clearStreamHighlightThrottle();
       _cachedSpan = TextSpan(text: displayCode, style: baseStyle);
       return;
     }
 
     final lang = FeatherMarkdownView.resolveLanguage(widget.language);
     if (lang == null || displayCode.length > _kHighlightMaxChars) {
+      _clearStreamHighlightThrottle();
       _cachedSpan = TextSpan(text: displayCode, style: baseStyle);
       return;
     }
 
-    // Never insert unclosed streaming prefixes into the global LRU cache.
-    if (isUnclosedStreaming || isFolded) {
-      _cachedSpan = FeatherSyntaxCache.highlightUncached(
+    if (isUnclosedStreaming) {
+      final now = DateTime.now();
+      final lastAt = _lastStreamHighlightAt;
+      final prefixSpan = _streamHighlightedSpan;
+      if (lastAt != null &&
+          prefixSpan != null &&
+          displayCode.startsWith(_streamHighlightedPrefix)) {
+        final elapsed = now.difference(lastAt);
+        if (elapsed < _kStreamingHighlightCooldown) {
+          final tail = displayCode.substring(_streamHighlightedPrefix.length);
+          _cachedSpan = tail.isEmpty
+              ? prefixSpan
+              : TextSpan(
+                  style: baseStyle,
+                  children: <InlineSpan>[
+                    prefixSpan,
+                    TextSpan(text: tail),
+                  ],
+                );
+          _streamHighlightTimer ??= Timer(_kStreamingHighlightCooldown - elapsed, () {
+            _streamHighlightTimer = null;
+            if (!mounted) return;
+            _lastStreamHighlightAt = null;
+            _cachedCode = null;
+            setState(_syncHighlight);
+          });
+          return;
+        }
+      }
+      _streamHighlightTimer?.cancel();
+      _streamHighlightTimer = null;
+      final highlighted = FeatherSyntaxCache.highlightUncached(
         lang: lang,
         brightness: _brightness,
         code: displayCode,
         baseStyle: baseStyle,
       );
+      _lastStreamHighlightAt = now;
+      _streamHighlightedPrefix = displayCode;
+      _streamHighlightedSpan = highlighted;
+      _cachedSpan = highlighted;
       return;
     }
 
+    _clearStreamHighlightThrottle();
     _cachedSpan = FeatherSyntaxCache.highlight(
       lang: lang,
       brightness: _brightness,
@@ -806,159 +1442,158 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
           borderRadius: BorderRadius.circular(10),
           border: Border.all(color: c.border, width: 1),
         ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(9),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              height: 34,
+              padding: const EdgeInsets.only(left: 12, right: 6),
+              decoration: BoxDecoration(
+                color: c.codeHeader,
+                borderRadius: const BorderRadius.vertical(top: Radius.circular(9)),
+                border: Border(bottom: BorderSide(color: c.border, width: 1)),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _cachedLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: FeatherStyle.mono(fontSize: 11.5, height: 1.2, color: c.inkSecondary),
+                    ),
+                  ),
+                  Tooltip(
+                    message: 'Expand code',
+                    child: InkWell(
+                      onTap: () => unawaited(
+                        showCodeFullscreenSheet(
+                          context,
+                          language: _cachedLabel,
+                          code: _trimmedCode,
+                        ),
+                      ),
+                      borderRadius: BorderRadius.circular(6),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                        child: Icon(
+                          Icons.open_in_full_rounded,
+                          size: 13.5,
+                          color: c.inkSecondary,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  InkWell(
+                    onTap: _copy,
+                    borderRadius: BorderRadius.circular(6),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _copied ? Icons.check_rounded : Icons.copy_rounded,
+                            size: 13.5,
+                            color: _copied ? c.success : c.inkSecondary,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            _copied ? 'Copied' : 'Copy',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: _copied ? c.success : c.inkSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.all(12),
+              child: Text.rich(span),
+            ),
+            if (_lineCount > _kInlineCodeFoldLineLimit)
               Container(
-                height: 34,
-                padding: const EdgeInsets.only(left: 12, right: 6),
                 decoration: BoxDecoration(
                   color: c.codeHeader,
-                  border: Border(bottom: BorderSide(color: c.border, width: 1)),
+                  borderRadius: const BorderRadius.vertical(bottom: Radius.circular(9)),
+                  border: Border(top: BorderSide(color: c.border, width: 1)),
                 ),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                 child: Row(
                   children: [
                     Expanded(
-                      child: Text(
-                        _cachedLabel,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: FeatherStyle.mono(fontSize: 11.5, height: 1.2, color: c.inkSecondary),
-                      ),
-                    ),
-                    Tooltip(
-                      message: 'Expand code',
                       child: InkWell(
-                        onTap: () => unawaited(
-                          showCodeFullscreenSheet(
-                            context,
-                            language: _cachedLabel,
-                            code: _trimmedCode,
-                          ),
-                        ),
+                        onTap: () => setState(() {
+                          _expandedLongCode = !_expandedLongCode;
+                          _syncHighlight();
+                        }),
                         borderRadius: BorderRadius.circular(6),
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                          child: Icon(
-                            Icons.open_in_full_rounded,
-                            size: 13.5,
-                            color: c.inkSecondary,
+                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _expandedLongCode
+                                    ? Icons.unfold_less_rounded
+                                    : Icons.unfold_more_rounded,
+                                size: 14,
+                                color: c.accent,
+                              ),
+                              const SizedBox(width: 5),
+                              Flexible(
+                                child: Text(
+                                  _expandedLongCode
+                                      ? 'Collapse to $_kInlineCodePreviewLines lines'
+                                      : 'Show all $_lineCount lines',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                    color: c.accent,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ),
                     ),
-                    const SizedBox(width: 2),
+                    const SizedBox(width: 6),
                     InkWell(
-                      onTap: _copy,
+                      onTap: () => unawaited(
+                        showCodeFullscreenSheet(
+                          context,
+                          language: _cachedLabel,
+                          code: _trimmedCode,
+                        ),
+                      ),
                       borderRadius: BorderRadius.circular(6),
                       child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              _copied ? Icons.check_rounded : Icons.copy_rounded,
-                              size: 13.5,
-                              color: _copied ? c.success : c.inkSecondary,
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              _copied ? 'Copied' : 'Copy',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w500,
-                                color: _copied ? c.success : c.inkSecondary,
-                              ),
-                            ),
-                          ],
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        child: Text(
+                          'Fullscreen',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                            color: c.inkSecondary,
+                          ),
                         ),
                       ),
                     ),
                   ],
                 ),
               ),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.all(12),
-                child: Text.rich(span),
-              ),
-              if (_lineCount > _kInlineCodeFoldLineLimit)
-                Container(
-                  decoration: BoxDecoration(
-                    color: c.codeHeader,
-                    border: Border(top: BorderSide(color: c.border, width: 1)),
-                  ),
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: InkWell(
-                          onTap: () => setState(() {
-                            _expandedLongCode = !_expandedLongCode;
-                            _syncHighlight();
-                          }),
-                          borderRadius: BorderRadius.circular(6),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  _expandedLongCode
-                                      ? Icons.unfold_less_rounded
-                                      : Icons.unfold_more_rounded,
-                                  size: 14,
-                                  color: c.accent,
-                                ),
-                                const SizedBox(width: 5),
-                                Flexible(
-                                  child: Text(
-                                    _expandedLongCode
-                                        ? 'Collapse to $_kInlineCodePreviewLines lines'
-                                        : 'Show all $_lineCount lines',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w500,
-                                      color: c.accent,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      InkWell(
-                        onTap: () => unawaited(
-                          showCodeFullscreenSheet(
-                            context,
-                            language: _cachedLabel,
-                            code: _trimmedCode,
-                          ),
-                        ),
-                        borderRadius: BorderRadius.circular(6),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                          child: Text(
-                            'Fullscreen',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
-                              color: c.inkSecondary,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-            ],
-          ),
+          ],
         ),
       ),
     );

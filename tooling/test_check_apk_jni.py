@@ -2,10 +2,12 @@
 
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 import zipfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_apk_jni import ApkJniError, REQUIRED_CLASSES, check_apk_jni, dex_classes
 
 

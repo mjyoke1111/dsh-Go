@@ -1,8 +1,11 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:dsh_client/src/binary_response.dart';
+import 'package:dsh_client/src/json.dart';
+import 'package:dsh_client/src/worker_isolate.dart';
 import 'package:test/test.dart';
 
 Map<String, Object?> _eventRecord(int seq, String type, Map<String, Object?> data) => {
@@ -306,6 +309,418 @@ void main() {
       final fields = parseFormData(body, boundary);
       expect(fields.keys, ['x']);
       expect(fields['x'], [90]);
+    });
+  });
+
+  group('Stream compaction and Message.isFinalAnswer memoization', () {
+    test('compacts assistant stream arrays on transcript ingestion while preserving trace bounds and failure', () {
+      final rawAttempt =
+          parseFollowFrame(
+                's1',
+                _eventRecord(2, 'assistant/attempt', {
+                  'turn': 1,
+                  'step': 1,
+                  'stream': [
+                    {
+                      'type': 'text-chunks',
+                      'index': 0,
+                      'time0': 1200,
+                      'texts': ['partial'],
+                      'dt': <int>[],
+                    },
+                    {
+                      'type': 'chunk',
+                      'time': 1250,
+                      'chunk': {
+                        'type': 'finish',
+                        'reason': {
+                          'kind': 'error',
+                          'failure': {'code': 'RATE_LIMIT', 'message': 'slow down'},
+                        },
+                      },
+                    },
+                  ],
+                }),
+              )
+              as AssistantAttemptEvent;
+      final rawMessage =
+          parseFollowFrame(
+                's1',
+                _eventRecord(3, 'assistant/message', {
+                  'turn': 1,
+                  'step': 1,
+                  'message': {
+                    'id': 'a3',
+                    'role': 'assistant',
+                    'source': {'kind': 'model', 'provider': 'p', 'model': 'm'},
+                    'content': [
+                      {'type': 'text', 'text': 'hello world'},
+                    ],
+                  },
+                  'stream': [
+                    {
+                      'type': 'text-chunks',
+                      'index': 0,
+                      'time0': 1400,
+                      'texts': ['hello ', 'world'],
+                      'dt': [250],
+                    },
+                  ],
+                }),
+              )
+              as AssistantMessageEvent;
+
+      // Raw parsed events keep chunks intact for direct consumers.
+      expect(rawAttempt.chunks, hasLength(2));
+      expect(rawMessage.chunks, hasLength(2));
+
+      final transcript = ChatTranscript();
+      transcript.apply(parseFollowFrame('s1', _eventRecord(0, 'turn/start', {'turn': 1})));
+      transcript.apply(parseFollowFrame('s1', _eventRecord(1, 'step/start', {'turn': 1, 'step': 1})));
+      transcript.apply(rawAttempt);
+      transcript.apply(rawMessage);
+      transcript.apply(
+        parseFollowFrame(
+          's1',
+          _eventRecord(4, 'turn/end', {
+            'turn': 1,
+            'reason': {'kind': 'completed'},
+          }),
+        ),
+      );
+
+      final storedAttempt = transcript.events.whereType<AssistantAttemptEvent>().single;
+      final storedMessage = transcript.events.whereType<AssistantMessageEvent>().single;
+      expect(storedAttempt.data.containsKey('stream'), isFalse);
+      expect(storedMessage.data.containsKey('stream'), isFalse);
+      expect(storedAttempt.failure?.code, 'RATE_LIMIT');
+      expect(storedAttempt.failure?.message, 'slow down');
+      expect(storedAttempt.streamBounds.first, DateTime.fromMillisecondsSinceEpoch(1200));
+      expect(storedMessage.streamBounds.first, DateTime.fromMillisecondsSinceEpoch(1400));
+      expect(storedMessage.streamBounds.last, DateTime.fromMillisecondsSinceEpoch(1650));
+
+      final trace = transcript.turns.single;
+      final modelSpan = trace.spans.where((s) => s.kind == TraceKind.model).single;
+      // Earlier attempt first token (1200) is preserved alongside final last token (1650).
+      expect(modelSpan.firstToken, DateTime.fromMillisecondsSinceEpoch(1200));
+      expect(modelSpan.lastToken, DateTime.fromMillisecondsSinceEpoch(1650));
+    });
+
+    test('Message.fromJson memoizes isFinalAnswer identically to const Message', () {
+      final finalSourceMap = <String, Object?>{
+        'kind': 'model',
+        'replayState': {
+          'response': {'kind': 'pi-ai', 'version': 2},
+          'blocks': [
+            {'type': 'text', 'textSignature': '{"v":1,"phase":"final_answer","id":"msg-1"}'},
+          ],
+        },
+      };
+      final fromJsonFinal = Message.fromJson({
+        'id': 'm1',
+        'role': 'assistant',
+        'source': finalSourceMap,
+        'content': [
+          {'type': 'text', 'text': 'Done.'},
+        ],
+      });
+      final constFinal = Message(
+        id: 'm1',
+        role: MessageRole.assistant,
+        source: MessageSource('model', finalSourceMap),
+        parts: const [TextPart('Done.')],
+      );
+      expect(fromJsonFinal.isFinalAnswer, isTrue);
+      expect(constFinal.isFinalAnswer, isTrue);
+
+      final fromJsonPlain = Message.fromJson({
+        'id': 'm2',
+        'role': 'assistant',
+        'source': {'kind': 'model'},
+        'content': [
+          {'type': 'text', 'text': 'Interim.'},
+        ],
+      });
+      const constPlain = Message(
+        id: 'm2',
+        role: MessageRole.assistant,
+        source: MessageSource('model', {}),
+        parts: [TextPart('Interim.')],
+      );
+      expect(fromJsonPlain.isFinalAnswer, isFalse);
+      expect(constPlain.isFinalAnswer, isFalse);
+    });
+  });
+
+  group('ChatTranscript reverse title scan, incremental resync, and chunked snapshots', () {
+    SessionHeader makeHeader() => SessionHeader(
+      id: 's1',
+      version: 4,
+      createdAt: DateTime.fromMillisecondsSinceEpoch(0),
+      isSeeded: false,
+    );
+
+    test('recomputes latest title via reverse scan and handles incremental vs overlapping resyncs', () {
+      final transcript = ChatTranscript();
+      transcript.apply(
+        SessionSnapshotEvent(
+          sessionId: 's1',
+          header: makeHeader(),
+          cursor: 3,
+          hasMore: true,
+          projections: SessionProjections.empty,
+          assistantRevision: 0,
+          events: [
+            parseFollowFrame('s1', _userRecord(1, 'hi')) as SessionLogEvent,
+            parseFollowFrame('s1', _eventRecord(2, 'session/title', {'title': 'First Title'})) as SessionLogEvent,
+            parseFollowFrame('s1', _assistantRecord(3, 1, 1, 'hello')) as SessionLogEvent,
+          ],
+        ),
+      );
+      expect(transcript.title, 'First Title');
+      final durableInitial = transcript.durableItems;
+      expect(durableInitial, hasLength(2));
+
+      // Empty resync preserves durableItems identity while refreshing projections.
+      transcript.apply(
+        SessionSnapshotEvent(
+          sessionId: 's1',
+          header: makeHeader(),
+          cursor: 3,
+          hasMore: false,
+          isResync: true,
+          assistantRevision: 0,
+          projections: SessionProjections.fromJson({
+            'asOfSeq': 3,
+            'values': {
+              'todos': [
+                {'content': 'check', 'status': 'pending'},
+              ],
+            },
+          }),
+          events: const [],
+        ),
+      );
+      expect(identical(transcript.durableItems, durableInitial), isTrue);
+      expect(transcript.todos, hasLength(1));
+
+      // Strictly-after-last-seq resync appends incrementally and updates title.
+      transcript.apply(
+        SessionSnapshotEvent(
+          sessionId: 's1',
+          header: makeHeader(),
+          cursor: 5,
+          hasMore: false,
+          isResync: true,
+          assistantRevision: 0,
+          projections: SessionProjections.empty,
+          events: [
+            parseFollowFrame('s1', _eventRecord(4, 'session/title', {'title': 'Second Title'})) as SessionLogEvent,
+            parseFollowFrame('s1', _userRecord(5, 'follow up')) as SessionLogEvent,
+          ],
+        ),
+      );
+      expect(transcript.title, 'Second Title');
+      expect(transcript.durableItems, hasLength(3));
+      expect(durableInitial, hasLength(2));
+
+      // Prepending an older title does not override the newer title.
+      transcript.prependHistory(
+        HistoryPage([
+          parseFollowFrame('s1', _eventRecord(0, 'session/title', {'title': 'Older Title'})) as SessionLogEvent,
+        ], false),
+      );
+      expect(transcript.title, 'Second Title');
+
+      // Overlapping resync safely falls back to full rebuild.
+      transcript.apply(
+        SessionSnapshotEvent(
+          sessionId: 's1',
+          header: makeHeader(),
+          cursor: 5,
+          hasMore: false,
+          isResync: true,
+          assistantRevision: 0,
+          projections: SessionProjections.empty,
+          events: [
+            parseFollowFrame('s1', _userRecord(5, 'replaced follow up')) as SessionLogEvent,
+          ],
+        ),
+      );
+      expect((transcript.durableItems.last as UserChatItem).text, 'replaced follow up');
+    });
+
+    test('chunked CoW durable snapshots stay isolated across >150 items and tool updates in earlier chunks', () {
+      final transcript = ChatTranscript();
+      transcript.apply(parseFollowFrame('s1', _userRecord(0, 'start')));
+      transcript.apply(parseFollowFrame('s1', _toolCallRecord(1, 'early-call')));
+
+      // Append 150 more durable items spanning 3 full 64-element chunks.
+      for (var seq = 2; seq < 152; seq++) {
+        transcript.apply(parseFollowFrame('s1', _userRecord(seq, 'msg-$seq')));
+      }
+
+      final snapshotBeforeToolResult = transcript.durableItems;
+      expect(snapshotBeforeToolResult, hasLength(152));
+      expect((snapshotBeforeToolResult[1] as ToolChatItem).status, ToolStatus.running);
+      expect(() => snapshotBeforeToolResult[0] = snapshotBeforeToolResult[1], throwsUnsupportedError);
+      expect(() => snapshotBeforeToolResult.length = 1, throwsUnsupportedError);
+      expect(() => snapshotBeforeToolResult[-1], throwsRangeError);
+      expect(() => snapshotBeforeToolResult[152], throwsRangeError);
+
+      // Update the tool in chunk 0 after chunk 0 was published in a snapshot.
+      transcript.apply(
+        parseFollowFrame(
+          's1',
+          _eventRecord(152, 'tool/result', {
+            'turn': 1,
+            'step': 1,
+            'callId': 'early-call',
+            'name': 'bash',
+            'isError': false,
+            'message': {
+              'id': 'tr-1',
+              'role': 'tool',
+              'toolCallId': 'early-call',
+              'source': {'kind': 'tool'},
+              'content': [
+                {'type': 'text', 'text': 'ok'},
+              ],
+            },
+          }),
+        ),
+      );
+
+      final snapshotAfterToolResult = transcript.durableItems;
+      expect(snapshotAfterToolResult, hasLength(152));
+      expect((snapshotAfterToolResult[1] as ToolChatItem).status, ToolStatus.succeeded);
+      // Earlier published snapshot must be completely unaffected by the chunk-0 CoW mutation.
+      expect((snapshotBeforeToolResult[1] as ToolChatItem).status, ToolStatus.running);
+      // Unmodified tail items retain exact object identity across snapshots.
+      expect(identical(snapshotBeforeToolResult[150], snapshotAfterToolResult[150]), isTrue);
+    });
+  });
+
+  group('DshDecoderWorker persistent isolate lifecycle', () {
+    test('decodes large JSON bytes, JSON text, base64, handles errors, reaps on idle, and respawns', () async {
+      final worker = DshDecoderWorker(idleTimeout: const Duration(milliseconds: 80));
+      addTearDown(worker.close);
+      expect(worker.isRunning, isFalse);
+
+      // Large (>48 KiB) UTF-8 JSON payload.
+      final largePayload = <String, Object?>{
+        'items': List<String>.generate(2500, (i) => 'entry-$i-0123456789abcdef'),
+      };
+      final largeText = jsonEncode(largePayload);
+      final largeBytes = Uint8List.fromList(utf8.encode(largeText));
+      expect(largeBytes.length, greaterThan(48 * 1024));
+
+      final rawBinary = Uint8List.fromList(List<int>.generate(4096, (i) => (i * 31) & 0xff));
+      final encodedB64 = base64Encode(rawBinary);
+
+      final results = await Future.wait<Object?>([
+        worker.decodeJsonBytes(largeBytes),
+        worker.decodeJsonText(largeText),
+        worker.decodeBase64(encodedB64),
+        worker.decodeJsonBytes(Uint8List.fromList(utf8.encode('{bad json'))),
+        worker.decodeJsonText('{bad json'),
+      ]);
+      expect(worker.isRunning, isTrue);
+
+      final decodedBytesMap = results[0]! as Map<String, Object?>;
+      expect((decodedBytesMap['items']! as List<Object?>), hasLength(2500));
+      final decodedTextMap = results[1]! as Map<String, Object?>;
+      expect((decodedTextMap['items']! as List<Object?>), hasLength(2500));
+      expect(results[2], rawBinary);
+      expect(results[3], isNull);
+      expect(results[4], isNull);
+
+      await expectLater(worker.decodeBase64('!!!not-base64!!!'), throwsFormatException);
+
+      // Wait past idleTimeout to confirm automatic isolate reaping.
+      await Future<void>.delayed(const Duration(milliseconds: 220));
+      expect(worker.isRunning, isFalse);
+
+      // Confirm clean respawn after idle shutdown.
+      final respawned = await worker.decodeJsonText('{"ok":true}');
+      expect(respawned, {'ok': true});
+      expect(worker.isRunning, isTrue);
+    });
+  });
+
+  group('Zero-alloc UTF-8 and fused JSON helpers', () {
+    test('utf8ByteLength matches utf8.encode length across ASCII, BMP, emoji, and lone surrogates', () {
+      const samples = <String>[
+        '',
+        'hello world 123',
+        'café naïve résumé Ω',
+        '中文测试 日本語 한국어 ✓',
+        '🚀🔥👨‍👩‍👧‍👦',
+        'mix-\u00e9-\u4e2d-\u{1f680}-end',
+        '\uD800',
+        '\uDC00',
+        'a\uD800b\uDC00c',
+        '\uD83D\uD83D\uDE80',
+      ];
+      for (final sample in samples) {
+        expect(utf8ByteLength(sample), utf8.encode(sample).length, reason: 'mismatch for codeUnits=${sample.codeUnits}');
+      }
+    });
+
+    test('isAsciiBlankBytes and fused UTF-8 JSON decoders operate on Uint8List.sublistView', () {
+      final raw = Uint8List.fromList(utf8.encode('  \t\r\n{"k":"值"}\n'));
+      expect(isAsciiBlankBytes(raw, 0, 5), isTrue);
+      expect(isAsciiBlankBytes(raw, 5, raw.length - 1), isFalse);
+      final slice = Uint8List.sublistView(raw, 5, raw.length - 1);
+      expect(strictUtf8JsonDecoder.convert(slice), {'k': '值'});
+      expect(tryDecodeUtf8Json(slice), {'k': '值'});
+      expect(tryDecodeUtf8Json(Uint8List.fromList(utf8.encode('{broken'))), isNull);
+    });
+  });
+
+  group('DshConnection loopback Accept-Encoding policy', () {
+    test('sends identity on direct loopback, still auto-uncompresses gzip, and skips identity with hostHeader', () async {
+      final seenAcceptEncoding = <String?>[];
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((HttpRequest req) async {
+        seenAcceptEncoding.add(req.headers.value(HttpHeaders.acceptEncodingHeader));
+        if (req.uri.path == '/gzip') {
+          final compressed = gzip.encode(utf8.encode('{"compressed":true}'));
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..headers.set(HttpHeaders.contentEncodingHeader, 'gzip')
+            ..add(compressed);
+        } else {
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write('{"ok":true}');
+        }
+        await req.response.close();
+      });
+
+      final base = Uri.parse('http://127.0.0.1:${server.port}');
+      final direct = DshConnection(base);
+      addTearDown(() => direct.close(force: true));
+
+      final plainRes = await direct.get('/plain');
+      expect(plainRes.statusCode, 200);
+      expect(seenAcceptEncoding.last, 'identity');
+
+      // Even if a loopback server responds with gzip anyway, autoUncompress still decodes it.
+      final gzipRes = await direct.get('/gzip');
+      expect(gzipRes.statusCode, 200);
+      expect(tryDecodeUtf8Json(gzipRes.body), {'compressed': true});
+
+      // Tunneled connection with custom hostHeader preserves default gzip negotiation.
+      final tunneled = DshConnection(base, hostHeader: '127.0.0.1:3080');
+      addTearDown(() => tunneled.close(force: true));
+      final tunneledRes = await tunneled.get('/plain');
+      expect(tunneledRes.statusCode, 200);
+      expect(seenAcceptEncoding.last, isNot('identity'));
     });
   });
 }

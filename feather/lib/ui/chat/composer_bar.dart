@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/feather_platform.dart';
 import '../../state/chat_state.dart';
 import '../../state/connection_state.dart';
 import '../../state/crash_log.dart';
@@ -37,11 +38,25 @@ const int _kIsolateBase64ThresholdBytes = 256 * 1024;
 const int _kMaxConcurrentImageEncodes = 2;
 
 class _QueuedImage {
-  const _QueuedImage({required this.name, required this.bytes, required this.mediaType});
+  _QueuedImage({
+    required this.name,
+    required this.bytes,
+    required this.mediaType,
+    required int thumbnailDimension,
+  }) : previewProvider = ResizeImage(
+         MemoryImage(bytes),
+         width: thumbnailDimension,
+         height: thumbnailDimension,
+       );
 
   final String name;
   final Uint8List bytes;
   final String mediaType;
+  final ImageProvider<Object> previewProvider;
+
+  void evictPreview() {
+    unawaited(previewProvider.evict());
+  }
 }
 
 class _QueuedFile {
@@ -134,9 +149,15 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   String _currentDraftKey = kNewSessionDraftKey;
   String _currentHostId = HostProfile.localId;
   String? _slashQuery;
+  int _slashSelectedIndex = 0;
   List<SkillInfo> _skills = const [];
   bool _skillsLoaded = false;
   bool _loadingSkills = false;
+
+  late final ContentInsertionConfiguration _contentInsertionConfig = ContentInsertionConfiguration(
+    allowedMimeTypes: const <String>['image/png', 'image/jpeg', 'image/gif', 'image/webp'],
+    onContentInserted: _onContentInserted,
+  );
 
   @override
   void initState() {
@@ -151,13 +172,45 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return KeyEventResult.ignored;
+    // Never hijack navigation or confirmation keys during active CJK IME composition.
+    if (!_controller.value.composing.isCollapsed) return KeyEventResult.ignored;
+
     final key = event.logicalKey;
-    if (key == LogicalKeyboardKey.escape) {
-      if (_slashQuery != null) {
-        setState(() => _slashQuery = null);
+    final slashOpen = _slashQuery != null && widget.editingMessage == null;
+
+    if (slashOpen) {
+      if (key == LogicalKeyboardKey.escape && event is KeyDownEvent) {
+        setState(() {
+          _slashQuery = null;
+          _slashSelectedIndex = 0;
+        });
         return KeyEventResult.handled;
       }
+      final entries = SlashCommandPalette.filterEntries(_slashQuery!, _skills);
+      if (entries.isNotEmpty) {
+        if (key == LogicalKeyboardKey.arrowDown) {
+          setState(() => _slashSelectedIndex = (_slashSelectedIndex + 1) % entries.length);
+          return KeyEventResult.handled;
+        }
+        if (key == LogicalKeyboardKey.arrowUp) {
+          setState(() => _slashSelectedIndex = (_slashSelectedIndex - 1 + entries.length) % entries.length);
+          return KeyEventResult.handled;
+        }
+        if (event is KeyDownEvent &&
+            (key == LogicalKeyboardKey.tab ||
+                ((key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) &&
+                    !HardwareKeyboard.instance.isShiftPressed))) {
+          final target = entries[_slashSelectedIndex.clamp(0, entries.length - 1)];
+          _onSelectSlashCommand(target);
+          return KeyEventResult.handled;
+        }
+      }
+    }
+
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+
+    if (key == LogicalKeyboardKey.escape) {
       if (widget.editingMessage != null) {
         widget.onCancelEdit?.call();
         _restoreDraft(_currentDraftKey);
@@ -167,7 +220,9 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     }
     if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) {
       final hasCtrlOrMeta = HardwareKeyboard.instance.isControlPressed || HardwareKeyboard.instance.isMetaPressed;
-      if (hasCtrlOrMeta) {
+      final hasShift = HardwareKeyboard.instance.isShiftPressed;
+      final isDesktop = ref.read(featherPlatformProvider).isDesktop;
+      if (hasCtrlOrMeta || (isDesktop && !hasShift)) {
         final sending = ref.read(chatProvider).sending;
         final isEditing = widget.editingMessage != null;
         final canSend = (isEditing ? _hasText : _hasDraft) && !sending && !_encoding;
@@ -243,14 +298,17 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     }
 
     if (nextHasText != _hasText || nextSlashQuery != _slashQuery) {
+      final resetSelection = nextSlashQuery != _slashQuery;
       if (notify && mounted) {
         setState(() {
           _hasText = nextHasText;
           _slashQuery = nextSlashQuery;
+          if (resetSelection) _slashSelectedIndex = 0;
         });
       } else {
         _hasText = nextHasText;
         _slashQuery = nextSlashQuery;
+        if (resetSelection) _slashSelectedIndex = 0;
       }
     }
   }
@@ -279,11 +337,69 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
 
   @override
   void dispose() {
+    for (final img in _images) {
+      img.evictPreview();
+    }
+    _images.clear();
     _focusNode.removeListener(_onFocusChange);
     _controller.removeListener(_onTextChange);
     _focusNode.dispose();
     _controller.dispose();
     super.dispose();
+  }
+
+  _QueuedImage _createQueuedImage({
+    required String name,
+    required Uint8List bytes,
+    required String mediaType,
+  }) {
+    final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 2.0;
+    final thumbnailDim = (22 * dpr).round().clamp(48, 96);
+    return _QueuedImage(
+      name: name,
+      bytes: bytes,
+      mediaType: mediaType,
+      thumbnailDimension: thumbnailDim,
+    );
+  }
+
+  String _extensionForMediaType(String mediaType) {
+    return switch (mediaType.toLowerCase()) {
+      'image/png' => 'png',
+      'image/jpeg' => 'jpg',
+      'image/gif' => 'gif',
+      'image/webp' => 'webp',
+      _ => 'img',
+    };
+  }
+
+  void _onContentInserted(KeyboardInsertedContent content) {
+    if (!mounted || _encoding || widget.editingMessage != null) return;
+    if (_attachmentCount >= _kMaxAttachments) {
+      _showSnack('Maximum $_kMaxAttachments attachments per message.');
+      return;
+    }
+    final bytes = content.data;
+    if (bytes == null || bytes.isEmpty) return;
+    if (bytes.length > _kMaxImageBytes) {
+      _showSnack('Skipped pasted image (exceeds 20 MB).');
+      return;
+    }
+    final sniffed = _sniffImageMediaType(bytes);
+    final mime = content.mimeType.trim().toLowerCase();
+    final mediaType = sniffed ?? (mime.startsWith('image/') ? mime : null);
+    if (mediaType == null) {
+      _showSnack('Skipped pasted image (unsupported image format).');
+      return;
+    }
+    final uri = Uri.tryParse(content.uri);
+    final rawName = uri != null && uri.pathSegments.isNotEmpty ? uri.pathSegments.last.trim() : '';
+    final fileName = rawName.isNotEmpty ? rawName : 'pasted-image.${_extensionForMediaType(mediaType)}';
+    setState(() {
+      _images.add(_createQueuedImage(name: fileName, bytes: bytes, mediaType: mediaType));
+      _slashQuery = null;
+      _slashSelectedIndex = 0;
+    });
   }
 
   int get _attachmentCount => _images.length + _files.length;
@@ -390,7 +506,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
           _showSnack('Skipped ${file.name} (unsupported image format).');
           continue;
         }
-        added.add(_QueuedImage(name: file.name, bytes: bytes, mediaType: mediaType));
+        added.add(_createQueuedImage(name: file.name, bytes: bytes, mediaType: mediaType));
       }
       if (!mounted) return;
       if (added.isNotEmpty) {
@@ -444,7 +560,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
         if (bytes.isEmpty) continue;
         final imageType = _sniffImageMediaType(bytes);
         if (imageType != null && bytes.length <= _kMaxImageBytes) {
-          addedImages.add(_QueuedImage(name: file.name, bytes: bytes, mediaType: imageType));
+          addedImages.add(_createQueuedImage(name: file.name, bytes: bytes, mediaType: imageType));
         } else {
           addedFiles.add(_QueuedFile(name: file.name, bytes: bytes));
         }
@@ -588,6 +704,17 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     _focusNode.requestFocus();
   }
 
+  void _clearAttachments() {
+    if (_images.isEmpty && _files.isEmpty) return;
+    for (final img in _images) {
+      img.evictPreview();
+    }
+    setState(() {
+      _images.clear();
+      _files.clear();
+    });
+  }
+
   void _clearComposerAndDraft() {
     ref.read(draftsProvider.notifier).clearDraft(_currentDraftKey, hostId: _currentHostId);
     _setControllerText('', syncDraft: false);
@@ -611,8 +738,11 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
 
   static Future<PromptImage> _encodePromptImage(_QueuedImage img) async {
     if (img.bytes.length > _kIsolateBase64ThresholdBytes) {
-      final bytes = img.bytes;
-      final base64Data = await Isolate.run(() => base64Encode(bytes));
+      final transferable = TransferableTypedData.fromList(<TypedData>[img.bytes]);
+      final base64Data = await Isolate.run(() {
+        final materialized = transferable.materialize().asUint8List();
+        return base64Encode(materialized);
+      });
       return PromptImage(mediaType: img.mediaType, base64Data: base64Data, name: img.name);
     }
     return PromptImage.fromBytes(img.bytes, mediaType: img.mediaType, name: img.name);
@@ -704,7 +834,11 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
       }
     }
     setState(() {
-      _images.removeWhere(queuedImages.contains);
+      for (final img in queuedImages) {
+        if (_images.remove(img)) {
+          img.evictPreview();
+        }
+      }
       _files.removeWhere(queuedFiles.contains);
       final remainingText = _controller.text;
       _hasText = remainingText.trim().isNotEmpty;
@@ -715,6 +849,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
               _slashQueryRegex.hasMatch(remainingText)
           ? remainingText
           : null;
+      _slashSelectedIndex = 0;
     });
 
     await ref.read(chatProvider.notifier).sendMessage(text, images: images, files: files);
@@ -744,6 +879,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
       final nextKey = next ?? kNewSessionDraftKey;
       if (nextKey == _currentDraftKey) return;
       _currentDraftKey = nextKey;
+      _clearAttachments();
       if (widget.editingMessage != null) {
         widget.onCancelEdit?.call();
       }
@@ -755,6 +891,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
       _currentHostId = next;
       _skills = const [];
       _skillsLoaded = false;
+      _clearAttachments();
       if (widget.editingMessage != null) {
         widget.onCancelEdit?.call();
       }
@@ -787,14 +924,20 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     final canSend = (isEditing ? _hasText : _hasDraft) && !sending && !_encoding;
     final onPrimary = Theme.of(context).colorScheme.onPrimary;
 
-    final screenHeight = MediaQuery.sizeOf(context).height;
-    final localBottomInset = MediaQuery.viewInsetsOf(context).bottom;
-    final scaffoldState = Scaffold.maybeOf(context);
-    final scaffoldBottomInset =
-        scaffoldState?.context.getInheritedWidgetOfExactType<MediaQuery>()?.data.viewInsets.bottom ?? 0.0;
-    final effectiveBottomInset = math.max(localBottomInset, scaffoldBottomInset);
-    final appBarHeight = scaffoldState?.appBarMaxHeight ?? 0.0;
-    final liveAvailableHeight = math.max(0.0, screenHeight - effectiveBottomInset - appBarHeight);
+    final showSlashPalette = _slashQuery != null && !isEditing;
+    // Subscribe to viewInsets only while the slash palette is open so soft
+    // keyboard slide animations never rebuild ComposerBar on normal typing.
+    double liveAvailableHeight = double.infinity;
+    if (showSlashPalette) {
+      final screenHeight = MediaQuery.sizeOf(context).height;
+      final localBottomInset = MediaQuery.viewInsetsOf(context).bottom;
+      final scaffoldState = Scaffold.maybeOf(context);
+      final scaffoldBottomInset =
+          scaffoldState?.context.getInheritedWidgetOfExactType<MediaQuery>()?.data.viewInsets.bottom ?? 0.0;
+      final effectiveBottomInset = math.max(localBottomInset, scaffoldBottomInset);
+      final appBarHeight = scaffoldState?.appBarMaxHeight ?? 0.0;
+      liveAvailableHeight = math.max(0.0, screenHeight - effectiveBottomInset - appBarHeight);
+    }
 
     return SafeArea(
       top: false,
@@ -803,20 +946,24 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
           final boundedHeight = constraints.hasBoundedHeight
               ? math.min(constraints.maxHeight, liveAvailableHeight)
               : liveAvailableHeight;
-          final paletteBudget = math.max(44.0, boundedHeight - 152.0);
-          final effectiveMaxPaletteHeight = math.min(
-            math.max(0.0, widget.maxPaletteHeight),
-            math.min(paletteBudget, math.max(44.0, boundedHeight * 0.34)),
-          );
-          final paletteWidget = (_slashQuery != null && !isEditing)
-              ? SlashCommandPalette(
-                  query: _slashQuery!,
-                  skills: _skills,
-                  loadingSkills: _loadingSkills,
-                  maxHeight: effectiveMaxPaletteHeight,
-                  onSelect: _onSelectSlashCommand,
-                )
-              : null;
+          final Widget? paletteWidget;
+          if (showSlashPalette) {
+            final paletteBudget = math.max(44.0, boundedHeight - 152.0);
+            final effectiveMaxPaletteHeight = math.min(
+              math.max(0.0, widget.maxPaletteHeight),
+              math.min(paletteBudget, math.max(44.0, boundedHeight * 0.34)),
+            );
+            paletteWidget = SlashCommandPalette(
+              query: _slashQuery!,
+              skills: _skills,
+              loadingSkills: _loadingSkills,
+              maxHeight: effectiveMaxPaletteHeight,
+              highlightedIndex: _slashSelectedIndex,
+              onSelect: _onSelectSlashCommand,
+            );
+          } else {
+            paletteWidget = null;
+          }
 
           return Padding(
             padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
@@ -904,12 +1051,12 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
                                 label: _images[i].name,
                                 leading: ClipRRect(
                                   borderRadius: BorderRadius.circular(5),
-                                  child: Image.memory(
-                                    _images[i].bytes,
+                                  child: Image(
+                                    image: _images[i].previewProvider,
                                     width: 22,
                                     height: 22,
                                     fit: BoxFit.cover,
-                                    cacheWidth: 64,
+                                    gaplessPlayback: true,
                                     errorBuilder: (_, _, _) => Container(
                                       width: 22,
                                       height: 22,
@@ -919,7 +1066,12 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
                                     ),
                                   ),
                                 ),
-                                onRemove: _encoding ? null : () => setState(() => _images.removeAt(i)),
+                                onRemove: _encoding
+                                    ? null
+                                    : () => setState(() {
+                                        final removed = _images.removeAt(i);
+                                        removed.evictPreview();
+                                      }),
                               ),
                             for (var i = 0; i < _files.length; i++)
                               _AttachmentChip(
@@ -937,9 +1089,10 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
                       controller: _controller,
                       focusNode: _focusNode,
                       minLines: 1,
-                      maxLines: boundedHeight < 300 ? 3 : 6,
+                      maxLines: (constraints.hasBoundedHeight && constraints.maxHeight < 300) ? 3 : 6,
                       keyboardType: TextInputType.multiline,
                       textInputAction: TextInputAction.newline,
+                      contentInsertionConfiguration: isEditing ? null : _contentInsertionConfig,
                       style: TextStyle(fontSize: 15, height: 1.45, color: c.ink),
                       decoration: InputDecoration(
                         hintText: isEditing ? 'Edit message...' : 'Message DSH...',

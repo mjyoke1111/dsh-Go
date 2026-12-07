@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/feather_platform.dart';
 import '../../core/runtime_contract.dart';
 import '../../runtime/engine_hibernate.dart';
 import '../../runtime/runtime_controller.dart';
@@ -59,6 +60,7 @@ class EmptyChatCanvas extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.featherColors;
+    final platform = ref.watch(featherPlatformProvider);
     final host = ref.watch(hostsProvider.select((s) => s.activeHost));
     final runtime = ref.watch(runtimeStatusProvider);
     final (connPhase, isConnected) = ref.watch(
@@ -70,15 +72,24 @@ class EmptyChatCanvas extends ConsumerWidget {
     );
 
     final hasInstalledFiles = runtime.phase.isInstalled || runtime.runtimeVersion != null;
-    final showInstallCard = host.isLocal &&
+    final showAndroidInstallCard = platform.supportsAndroidLocalRuntime &&
+        host.isLocal &&
         !hasInstalledFiles &&
         (runtime.phase == RuntimePhase.notInstalled ||
             runtime.phase == RuntimePhase.downloading ||
             runtime.phase == RuntimePhase.extracting ||
             runtime.phase == RuntimePhase.error);
     final isInstalledError = host.isLocal && runtime.phase == RuntimePhase.error && hasInstalledFiles;
-    final showStartButton = host.isLocal && (runtime.phase == RuntimePhase.installed || isInstalledError);
-    final showStarting = host.isLocal && runtime.phase == RuntimePhase.starting;
+    final showDesktopLocalCard = platform.supportsDesktopLocalEngine &&
+        host.isLocal &&
+        !isConnected &&
+        runtime.phase != RuntimePhase.starting &&
+        runtime.phase != RuntimePhase.running;
+    final showRemoteOnboardingCard = !platform.supportsLocalRuntime && host.isLocal && !isConnected;
+    final showAndroidStartButton = platform.supportsAndroidLocalRuntime &&
+        host.isLocal &&
+        (runtime.phase == RuntimePhase.installed || isInstalledError);
+    final showStarting = platform.supportsLocalRuntime && host.isLocal && runtime.phase == RuntimePhase.starting;
     final showRemoteReconnect = !host.isLocal && !isConnected;
     final showAddKeyHint = isConnected && !deepseekKeyConfigured && !hasCustomProviders;
 
@@ -116,7 +127,7 @@ class EmptyChatCanvas extends ConsumerWidget {
                     textAlign: TextAlign.center,
                     style: TextStyle(fontSize: 13.5, color: c.inkMuted),
                   ),
-                  if (showInstallCard) ...[
+                  if (showAndroidInstallCard) ...[
                     const SizedBox(height: 24),
                     Container(
                       padding: const EdgeInsets.all(16),
@@ -134,7 +145,8 @@ class EmptyChatCanvas extends ConsumerWidget {
                           ),
                           const SizedBox(height: 6),
                           Text(
-                            'Download the ~163 MB Linux + Node + DSH runtime once (~73 MB future '
+                            'Download the ${FeatherRuntimeRelease.approxInstallLabel} Linux + Node + DSH '
+                            'runtime once (${FeatherRuntimeRelease.approxEngineDeltaLabel} future '
                             'engine updates) to run agents directly on this phone, or connect a '
                             'remote/SSH host.',
                             style: TextStyle(fontSize: 13, height: 1.5, color: c.inkSecondary),
@@ -172,7 +184,9 @@ class EmptyChatCanvas extends ConsumerWidget {
                           FilledButton(
                             onPressed: runtime.phase.isBusy ? null : onInstallLocal,
                             child: Text(
-                              runtime.phase.isBusy ? 'Installing...' : 'Install Local Engine (~163 MB)',
+                              runtime.phase.isBusy
+                                  ? 'Installing...'
+                                  : 'Install Local Engine (${FeatherRuntimeRelease.approxInstallLabel})',
                             ),
                           ),
                           const SizedBox(height: 4),
@@ -183,7 +197,92 @@ class EmptyChatCanvas extends ConsumerWidget {
                         ],
                       ),
                     ),
-                  ] else if (showStartButton) ...[
+                  ] else if (showDesktopLocalCard) ...[
+                    const SizedBox(height: 24),
+                    Container(
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: c.surface,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: c.border, width: 1),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            'Local DSH Engine',
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            'Start your local dsh engine directly on this computer, or connect a '
+                            'remote/SSH host.',
+                            style: TextStyle(fontSize: 13, height: 1.5, color: c.inkSecondary),
+                          ),
+                          if (runtime.phase == RuntimePhase.error &&
+                              runtime.errorMessage != null &&
+                              runtime.errorMessage!.isNotEmpty) ...[
+                            const SizedBox(height: 10),
+                            Text(
+                              runtime.errorMessage!,
+                              style: TextStyle(fontSize: 12.5, color: c.danger),
+                            ),
+                          ],
+                          const SizedBox(height: 14),
+                          FilledButton(
+                            onPressed: runtime.phase.isBusy ? null : onStartLocal,
+                            child: Text(
+                              runtime.phase.isBusy
+                                  ? 'Starting...'
+                                  : (hibernated && runtime.phase == RuntimePhase.installed
+                                      ? 'Wake Local dsh'
+                                      : 'Start Local dsh'),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          TextButton(
+                            onPressed: () => unawaited(onConnectRemote()),
+                            child: const Text('Connect Remote / SSH Host'),
+                          ),
+                          if (runtime.phase == RuntimePhase.error)
+                            TextButton(
+                              onPressed: () => unawaited(onViewLogs()),
+                              child: const Text('View Logs'),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ] else if (showRemoteOnboardingCard) ...[
+                    const SizedBox(height: 24),
+                    Container(
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: c.surface,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: c.border, width: 1),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            'Connect a Remote or SSH Host',
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            'Connect DSH Feather to a DSH host over HTTPS or SSH tunnel to start '
+                            'chatting from this device.',
+                            style: TextStyle(fontSize: 13, height: 1.5, color: c.inkSecondary),
+                          ),
+                          const SizedBox(height: 14),
+                          FilledButton(
+                            onPressed: () => unawaited(onConnectRemote()),
+                            child: const Text('Connect Remote / SSH Host'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ] else if (showAndroidStartButton) ...[
                     const SizedBox(height: 22),
                     FilledButton(
                       onPressed: onStartLocal,
@@ -214,7 +313,12 @@ class EmptyChatCanvas extends ConsumerWidget {
                           child: CircularProgressIndicator(strokeWidth: 1.8, color: c.accent),
                         ),
                         const SizedBox(width: 10),
-                        Text('Starting local engine...', style: TextStyle(fontSize: 13.5, color: c.inkSecondary)),
+                        Text(
+                          platform.supportsDesktopLocalEngine
+                              ? 'Starting local dsh...'
+                              : 'Starting local engine...',
+                          style: TextStyle(fontSize: 13.5, color: c.inkSecondary),
+                        ),
                       ],
                     ),
                   ] else if (showRemoteReconnect) ...[

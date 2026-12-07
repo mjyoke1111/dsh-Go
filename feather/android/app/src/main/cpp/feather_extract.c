@@ -34,9 +34,7 @@
 #define FEATHER_ARM64_CRYPTO_CAPABLE 0
 #endif
 
-/* =========================================================================
- * Minimal Zstandard Streaming Decoder ABI (implemented in zstddeclib.c)
- * ========================================================================= */
+/* Minimal Zstandard streaming decoder ABI (implemented in zstddeclib.c) */
 
 typedef struct ZSTD_DCtx_s ZSTD_DStream;
 
@@ -61,9 +59,7 @@ extern const char *ZSTD_getErrorName(size_t code);
 extern size_t ZSTD_DStreamInSize(void);
 extern size_t ZSTD_DStreamOutSize(void);
 
-/* =========================================================================
- * Constants
- * ========================================================================= */
+/* Constants */
 
 #define TAR_BLOCK_SIZE            512u
 #define SPARSE_PAGE_SIZE          4096u
@@ -96,9 +92,7 @@ static const size_t kBucketSizes[NUM_BUF_BUCKETS] = {
     SMALL_FILE_THRESHOLD
 };
 
-/* =========================================================================
- * Error Formatting & POSIX Retry Helpers
- * ========================================================================= */
+/* Error formatting and POSIX retry helpers */
 
 static void set_error(char *err_buf, size_t err_buf_len, const char *fmt, ...) {
     if (err_buf == NULL || err_buf_len == 0) {
@@ -200,9 +194,7 @@ static uint64_t monotonic_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
-/* =========================================================================
- * Zero-Dependency FIPS 180-4 Streaming SHA-256
- * ========================================================================= */
+/* Zero-dependency FIPS 180-4 streaming SHA-256 */
 
 static const uint32_t kSha256K[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
@@ -520,9 +512,7 @@ static int sha256_digest_equal_ct(const uint8_t a[32], const uint8_t b[32]) {
     return diff == 0u;
 }
 
-/* =========================================================================
- * Open-Addressing String Hash Set (verified_parents / created_dirs / written)
- * ========================================================================= */
+/* Open-addressing string hash set (verified_parents / created_dirs / written) */
 
 #define STRSET_TOMBSTONE ((char *)(uintptr_t)1)
 
@@ -718,9 +708,7 @@ static void strset_evict_prefix(strset_t *set, const char *prefix, size_t prefix
     }
 }
 
-/* =========================================================================
- * Refcounted Directory FD LRU Cache (openat/mkdirat/symlinkat/fstatat/unlinkat)
- * ========================================================================= */
+/* Refcounted directory FD LRU cache (openat/mkdirat/symlinkat/fstatat/unlinkat) */
 
 typedef struct dirfd_entry {
     int fd;
@@ -973,9 +961,7 @@ static int split_parent_leaf(
     return 0;
 }
 
-/* =========================================================================
- * Deferred Directory Mode Queue
- * ========================================================================= */
+/* Deferred directory mode queue */
 
 typedef struct {
     char *path;
@@ -1027,9 +1013,7 @@ static void deferred_dir_free(deferred_dir_list_t *list) {
     list->cap = 0;
 }
 
-/* =========================================================================
- * Bounded Multi-Threaded POSIX Small-File Writer Pool
- * ========================================================================= */
+/* Bounded multi-threaded POSIX small-file writer pool */
 
 typedef struct pooled_buf {
     struct pooled_buf *next;
@@ -1509,9 +1493,7 @@ static void writer_pool_destroy(writer_pool_t *pool, int abort_now) {
     pool->started_threads = 0;
 }
 
-/* =========================================================================
- * Tar State Machine Context & Helpers
- * ========================================================================= */
+/* Tar state machine context and helpers */
 
 typedef enum {
     TAR_STATE_HEADER = 0,
@@ -1830,9 +1812,7 @@ static int parse_pax_records(extract_ctx_t *ctx, const uint8_t *data, size_t siz
     return FEATHER_EXTRACT_OK;
 }
 
-/* =========================================================================
- * P0 Security: Safe Recursive Delete, Cache Eviction, Path Canonicalizer
- * ========================================================================= */
+/* Safe recursive delete, cache eviction, and path canonicalizer */
 
 static void evict_path_prefix(extract_ctx_t *ctx, const char *path, size_t len) {
     strset_evict_prefix(&ctx->verified_parents, path, len);
@@ -2400,9 +2380,7 @@ static int ensure_parent_dir(extract_ctx_t *ctx, const char *target_path, size_t
     return ensure_dir(ctx, parent, parent_len);
 }
 
-/* =========================================================================
- * Large File Streaming with 4 KiB Sparse Zero-Hole Skipping
- * ========================================================================= */
+/* Large file streaming with 4 KiB sparse zero-hole skipping */
 
 static int large_file_write_aligned_pages(extract_ctx_t *ctx, const uint8_t *data, size_t len) {
     if (len == 0u) {
@@ -2522,9 +2500,7 @@ static int large_file_finish(extract_ctx_t *ctx) {
     return FEATHER_EXTRACT_OK;
 }
 
-/* =========================================================================
- * Tar Header Dispatch
- * ========================================================================= */
+/* Tar header dispatch */
 
 static int copy_hardlink_file(
     extract_ctx_t *ctx,
@@ -3248,9 +3224,7 @@ static int tar_feed_chunk(extract_ctx_t *ctx, const uint8_t *data, size_t len) {
     return FEATHER_EXTRACT_OK;
 }
 
-/* =========================================================================
- * Deferred Directory Mode Application (Post-Extraction)
- * ========================================================================= */
+/* Deferred directory mode application (post-extraction) */
 
 static void apply_deferred_dir_modes(extract_ctx_t *ctx) {
     strset_t applied;
@@ -3294,9 +3268,7 @@ static int check_dir_is_empty(const char *path) {
     return is_empty;
 }
 
-/* =========================================================================
- * Public Entrypoint: feather_extract_zstd_tar
- * ========================================================================= */
+/* Public entrypoint: feather_extract_zstd_tar */
 
 int feather_extract_zstd_tar(
     const char *archive_path,

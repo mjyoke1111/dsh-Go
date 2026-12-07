@@ -339,7 +339,7 @@ void main() {
 
         final intro = List<String>.generate(
           6,
-          (i) => 'Settled paragraph $i with enough prose to cross the block threshold cleanly.',
+          (i) => 'Settled paragraph $i with `inline` prose to cross the block threshold cleanly.',
         ).join('\n\n');
         final shortOpenFence = '$intro\n\n```dart\nfinal x = 42;';
         final shortClosedFence = '$shortOpenFence\n```';

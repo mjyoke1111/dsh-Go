@@ -24,8 +24,8 @@ import 'package:dartssh2/src/ssh_kex_utils.dart';
 import 'package:dartssh2/src/ssh_packet.dart';
 import 'package:dartssh2/src/utils/int.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
-import 'package:dartssh2/src/utils/fast_aes_gcm.dart';
 import 'package:dartssh2/src/utils/list.dart';
+import 'package:dartssh2/src/utils/native_crypto.dart';
 import 'package:dartssh2/src/utils/openssh_chacha20_poly1305.dart';
 import 'package:dartssh2/src/message/msg_ext_info.dart';
 import 'package:dartssh2/src/message/msg_kex.dart';
@@ -564,10 +564,20 @@ class SSHTransport {
 
       // Calculate MAC on the packet length and encrypted payload
       final mac = _localMac!;
-      mac.updateAll(_localPacketSN.value.toUint32());
-      mac.updateAll(packetLengthBytes);
-      mac.updateAll(encryptedPayload);
-      final macBytes = mac.finish();
+      final seqBytes = _localPacketSN.value.toUint32();
+      final Uint8List macBytes;
+      if (mac is NativeHmacSha256) {
+        macBytes = mac.computeWithTwoPrefixes(
+          seqBytes,
+          packetLengthBytes,
+          encryptedPayload,
+        );
+      } else {
+        mac.updateAll(seqBytes);
+        mac.updateAll(packetLengthBytes);
+        mac.updateAll(encryptedPayload);
+        macBytes = mac.finish();
+      }
 
       // Build the final packet: length + encrypted payload + MAC
       final buffer = BytesBuilder(copy: false);
@@ -595,9 +605,14 @@ class SSHTransport {
         buffer.add(encryptedPacket);
 
         // Calculate MAC on the unencrypted packet
-        mac.updateAll(_localPacketSN.value.toUint32());
-        mac.updateAll(packet);
-        buffer.add(mac.finish());
+        final seqBytes = _localPacketSN.value.toUint32();
+        if (mac is NativeHmacSha256) {
+          buffer.add(mac.computeWithPrefix(seqBytes, packet));
+        } else {
+          mac.updateAll(seqBytes);
+          mac.updateAll(packet);
+          buffer.add(mac.finish());
+        }
 
         _writeSocket(buffer.takeBytes());
       }
@@ -684,6 +699,7 @@ class SSHTransport {
     if (existing != null && identical(_localAeadCipherKey, key)) {
       return existing;
     }
+    existing?.dispose();
     _localAeadCipherKey = key;
     return _localAeadCipher = FastAesGcmCipher(key);
   }
@@ -693,8 +709,23 @@ class SSHTransport {
     if (existing != null && identical(_remoteAeadCipherKey, key)) {
       return existing;
     }
+    existing?.dispose();
     _remoteAeadCipherKey = key;
     return _remoteAeadCipher = FastAesGcmCipher(key);
+  }
+
+  void _disposeLocalCiphers() {
+    _localAeadCipher?.dispose();
+    _localChaChaCipher?.dispose();
+    NativeSshCrypto.disposeIfNative(_encryptCipher);
+    NativeSshCrypto.disposeIfNative(_localMac);
+  }
+
+  void _disposeRemoteCiphers() {
+    _remoteAeadCipher?.dispose();
+    _remoteChaChaCipher?.dispose();
+    NativeSshCrypto.disposeIfNative(_decryptCipher);
+    NativeSshCrypto.disposeIfNative(_remoteMac);
   }
 
   void _writeNonceForSequence(
@@ -736,6 +767,16 @@ class SSHTransport {
     _pendingChaChaPacketSN = null;
     _rekeyPendingPackets.clear();
     _rekeyPendingBytes = 0;
+    _disposeLocalCiphers();
+    _disposeRemoteCiphers();
+    _localAeadCipher = null;
+    _remoteAeadCipher = null;
+    _localChaChaCipher = null;
+    _remoteChaChaCipher = null;
+    _encryptCipher = null;
+    _decryptCipher = null;
+    _localMac = null;
+    _remoteMac = null;
     _closeCompression();
     _doneCompleter.complete();
     _failPendingRekey(
@@ -760,6 +801,16 @@ class SSHTransport {
     _pendingChaChaPacketSN = null;
     _rekeyPendingPackets.clear();
     _rekeyPendingBytes = 0;
+    _disposeLocalCiphers();
+    _disposeRemoteCiphers();
+    _localAeadCipher = null;
+    _remoteAeadCipher = null;
+    _localChaChaCipher = null;
+    _remoteChaChaCipher = null;
+    _encryptCipher = null;
+    _decryptCipher = null;
+    _localMac = null;
+    _remoteMac = null;
     _closeCompression();
     _doneCompleter.completeError(error, stackTrace ?? StackTrace.current);
     _failPendingRekey(error, stackTrace ?? StackTrace.current);
@@ -1339,22 +1390,22 @@ class SSHTransport {
 
     final macType = isClient ? _serverMacType! : _clientMacType!;
     final isEtm = macType.isEtm;
-
-    _remoteMac!.updateAll(_remotePacketSN.value.toUint32());
-
-    // For ETM algorithms, the MAC is calculated on the packet length and encrypted payload
-    // For standard MAC algorithms, the MAC is calculated on the unencrypted packet
-    if (isEtm && isEncrypted) {
-      _remoteMac!.updateAll(payload);
-    } else if (!isEtm && !isEncrypted) {
-      _remoteMac!.updateAll(payload);
-    } else {
+    if (isEtm != isEncrypted) {
       throw SSHPacketError(
         'MAC algorithm mismatch: isEtm=$isEtm, isEncrypted=$isEncrypted',
       );
     }
 
-    final expectedMac = _remoteMac!.finish();
+    final remoteMac = _remoteMac!;
+    final seqBytes = _remotePacketSN.value.toUint32();
+    final Uint8List expectedMac;
+    if (remoteMac is NativeHmacSha256) {
+      expectedMac = remoteMac.computeWithPrefix(seqBytes, payload);
+    } else {
+      remoteMac.updateAll(seqBytes);
+      remoteMac.updateAll(payload);
+      expectedMac = remoteMac.finish();
+    }
 
     if (!constantTimeEquals(expectedMac, actualMac)) {
       // Deliberately does not include the expected or actual MAC bytes: for
@@ -1385,6 +1436,7 @@ class SSHTransport {
       );
       final chachaCipher = OpenSSHChaCha20Poly1305(key);
 
+      _disposeLocalCiphers();
       _localCipherType = cipherType;
       _localMacType = null;
       _localChaChaCipher = chachaCipher;
@@ -1408,10 +1460,12 @@ class SSHTransport {
     );
 
     if (cipherType.isAead) {
+      final aeadCipher = FastAesGcmCipher(cipherKey);
+      _disposeLocalCiphers();
       _localCipherType = cipherType;
       _localMacType = null;
       _localChaChaCipher = null;
-      _localAeadCipher = FastAesGcmCipher(cipherKey);
+      _localAeadCipher = aeadCipher;
       _localAeadCipherKey = cipherKey;
       _localCipherKey = cipherKey;
       _localIV = iv;
@@ -1421,21 +1475,26 @@ class SSHTransport {
       return;
     }
 
-    final encryptCipher = cipherType.createCipher(
+    final encryptCipher = _createBlockCipher(
+      cipherType,
       cipherKey,
       iv,
       forEncryption: true,
     );
 
     final macType = isClient ? _clientMacType : _serverMacType;
-    if (macType == null) throw StateError('No MAC type selected');
+    if (macType == null) {
+      NativeSshCrypto.disposeIfNative(encryptCipher);
+      throw StateError('No MAC type selected');
+    }
 
     final macKey = _deriveKey(
       isClient ? SSHDeriveKeyType.clientMacKey : SSHDeriveKeyType.serverMacKey,
       macType.keySize,
     );
-    final mac = macType.createMac(macKey);
+    final mac = _createMac(macType, macKey);
 
+    _disposeLocalCiphers();
     _localCipherType = cipherType;
     _localMacType = macType;
     _localChaChaCipher = null;
@@ -1463,6 +1522,7 @@ class SSHTransport {
       );
       final chachaCipher = OpenSSHChaCha20Poly1305(key);
 
+      _disposeRemoteCiphers();
       _remoteCipherType = cipherType;
       _remoteMacType = null;
       _remoteChaChaCipher = chachaCipher;
@@ -1486,10 +1546,12 @@ class SSHTransport {
     );
 
     if (cipherType.isAead) {
+      final aeadCipher = FastAesGcmCipher(cipherKey);
+      _disposeRemoteCiphers();
       _remoteCipherType = cipherType;
       _remoteMacType = null;
       _remoteChaChaCipher = null;
-      _remoteAeadCipher = FastAesGcmCipher(cipherKey);
+      _remoteAeadCipher = aeadCipher;
       _remoteAeadCipherKey = cipherKey;
       _remoteCipherKey = cipherKey;
       _remoteIV = iv;
@@ -1499,21 +1561,26 @@ class SSHTransport {
       return;
     }
 
-    final decryptCipher = cipherType.createCipher(
+    final decryptCipher = _createBlockCipher(
+      cipherType,
       cipherKey,
       iv,
       forEncryption: false,
     );
 
     final macType = isClient ? _serverMacType : _clientMacType;
-    if (macType == null) throw StateError('No MAC type selected');
+    if (macType == null) {
+      NativeSshCrypto.disposeIfNative(decryptCipher);
+      throw StateError('No MAC type selected');
+    }
 
     final macKey = _deriveKey(
       isClient ? SSHDeriveKeyType.serverMacKey : SSHDeriveKeyType.clientMacKey,
       macType.keySize,
     );
-    final mac = macType.createMac(macKey);
+    final mac = _createMac(macType, macKey);
 
+    _disposeRemoteCiphers();
     _remoteCipherType = cipherType;
     _remoteMacType = macType;
     _remoteChaChaCipher = null;
@@ -1524,6 +1591,30 @@ class SSHTransport {
     _decryptCipher = decryptCipher;
     _remoteMac = mac;
     _remoteAeadPacketCount = 0;
+  }
+
+  static BlockCipher _createBlockCipher(
+    SSHCipherType cipherType,
+    Uint8List key,
+    Uint8List iv, {
+    required bool forEncryption,
+  }) {
+    if (cipherType == SSHCipherType.aes128ctr ||
+        cipherType == SSHCipherType.aes192ctr ||
+        cipherType == SSHCipherType.aes256ctr) {
+      final native = NativeSshCrypto.createAesCtrCipher(key, iv);
+      if (native != null) return native;
+    }
+    return cipherType.createCipher(key, iv, forEncryption: forEncryption);
+  }
+
+  static Mac _createMac(SSHMacType macType, Uint8List key) {
+    if (macType == SSHMacType.hmacSha256 ||
+        macType == SSHMacType.hmacSha256Etm) {
+      final native = NativeSshCrypto.createHmacSha256(key);
+      if (native != null) return native;
+    }
+    return macType.createMac(key);
   }
 
   /// Derives a cryptographic key/IV of [keySize] bytes using KDF rules for the given [keyType].

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
@@ -14,6 +15,17 @@ import 'markdown_view.dart';
 import 'thinking_block.dart';
 import 'tool_card.dart';
 
+bool _hasNonWhitespace(String s) {
+  final len = s.length;
+  for (var i = 0; i < len; i++) {
+    final cu = s.codeUnitAt(i);
+    if (cu != 0x20 && cu != 0x09 && cu != 0x0A && cu != 0x0D && cu != 0x0B && cu != 0x0C) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// Dispatches a [ChatItem] to its corresponding message bubble or turn widget,
 /// with optional in-chat search highlight border.
 class ChatItemView extends StatelessWidget {
@@ -21,7 +33,7 @@ class ChatItemView extends StatelessWidget {
     super.key,
     required this.item,
     this.isLastAssistant = false,
-    this.running = false,
+    this.running,
     this.isSearchMatch = false,
     this.isActiveSearchMatch = false,
     this.onEditUserMessage,
@@ -31,7 +43,7 @@ class ChatItemView extends StatelessWidget {
 
   final ChatItem item;
   final bool isLastAssistant;
-  final bool running;
+  final bool? running;
   final bool isSearchMatch;
   final bool isActiveSearchMatch;
   final ValueChanged<UserChatItem>? onEditUserMessage;
@@ -95,108 +107,115 @@ class PendingUserMessageBubble extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.featherColors;
-    final maxWidth = MediaQuery.sizeOf(context).width * 0.82;
-    final hasError = message.error != null && message.error!.trim().isNotEmpty;
+    final hasError = message.error != null && _hasNonWhitespace(message.error!);
     final trimmedText = message.text.trim();
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
-      child: Align(
-        alignment: Alignment.centerRight,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: maxWidth),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              if (message.imageCount > 0 || message.fileCount > 0)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    alignment: WrapAlignment.end,
-                    children: [
-                      if (message.imageCount > 0)
-                        _SentAttachmentTag(
-                          icon: Icons.image_outlined,
-                          label:
-                              '${message.imageCount} ${message.imageCount == 1 ? 'image' : 'images'}',
-                        ),
-                      if (message.fileCount > 0)
-                        _SentAttachmentTag(
-                          icon: Icons.description_outlined,
-                          label: '${message.fileCount} ${message.fileCount == 1 ? 'file' : 'files'}',
-                        ),
-                    ],
-                  ),
-                ),
-              if (trimmedText.isNotEmpty)
-                Container(
-                  decoration: BoxDecoration(
-                    color: c.userBubble.withValues(alpha: hasError ? 1.0 : 0.82),
-                    borderRadius: BorderRadius.circular(18),
-                    border: hasError
-                        ? Border.all(color: c.danger.withValues(alpha: 0.55), width: 1)
-                        : null,
-                  ),
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                  child: Text(
-                    trimmedText,
-                    style: TextStyle(fontSize: 15, height: 1.55, color: c.ink),
-                  ),
-                ),
-              const SizedBox(height: 5),
-              if (!hasError)
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    SizedBox.square(
-                      dimension: 10,
-                      child: CircularProgressIndicator(strokeWidth: 1.5, color: c.inkMuted),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final availWidth = constraints.hasBoundedWidth
+              ? constraints.maxWidth
+              : MediaQuery.sizeOf(context).width;
+          final maxWidth = math.min(availWidth * 0.78, 640.0);
+          return Align(
+            alignment: Alignment.centerRight,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: maxWidth),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  if (message.imageCount > 0 || message.fileCount > 0)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        alignment: WrapAlignment.end,
+                        children: [
+                          if (message.imageCount > 0)
+                            _SentAttachmentTag(
+                              icon: Icons.image_outlined,
+                              label:
+                                  '${message.imageCount} ${message.imageCount == 1 ? 'image' : 'images'}',
+                            ),
+                          if (message.fileCount > 0)
+                            _SentAttachmentTag(
+                              icon: Icons.description_outlined,
+                              label: '${message.fileCount} ${message.fileCount == 1 ? 'file' : 'files'}',
+                            ),
+                        ],
+                      ),
                     ),
-                    const SizedBox(width: 6),
-                    Text('Sending...', style: TextStyle(fontSize: 11.5, color: c.inkMuted)),
-                  ],
-                )
-              else
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Text(
-                      message.error!.trim(),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.end,
-                      style: TextStyle(fontSize: 11.5, color: c.danger),
+                  if (trimmedText.isNotEmpty)
+                    Container(
+                      decoration: BoxDecoration(
+                        color: c.userBubble.withValues(alpha: hasError ? 1.0 : 0.82),
+                        borderRadius: BorderRadius.circular(18),
+                        border: hasError
+                            ? Border.all(color: c.danger.withValues(alpha: 0.55), width: 1)
+                            : null,
+                      ),
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                      child: Text(
+                        trimmedText,
+                        style: TextStyle(fontSize: 15, height: 1.55, color: c.ink),
+                      ),
                     ),
-                    const SizedBox(height: 5),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 4,
-                      alignment: WrapAlignment.end,
+                  const SizedBox(height: 5),
+                  if (!hasError)
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        _InlineChipAction(
-                          label: 'Retry',
-                          icon: Icons.refresh_rounded,
-                          color: c.accent,
-                          onTap: () => unawaited(
-                            ref.read(chatProvider.notifier).retryPendingMessage(message.requestId),
-                          ),
+                        SizedBox.square(
+                          dimension: 10,
+                          child: CircularProgressIndicator(strokeWidth: 1.5, color: c.inkMuted),
                         ),
-                        _InlineChipAction(
-                          label: 'Dismiss',
-                          icon: Icons.close_rounded,
-                          color: c.inkSecondary,
-                          onTap: () =>
-                              ref.read(chatProvider.notifier).dismissPendingMessage(message.requestId),
+                        const SizedBox(width: 6),
+                        Text('Sending...', style: TextStyle(fontSize: 11.5, color: c.inkMuted)),
+                      ],
+                    )
+                  else
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(
+                          message.error!.trim(),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.end,
+                          style: TextStyle(fontSize: 11.5, color: c.danger),
+                        ),
+                        const SizedBox(height: 5),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          alignment: WrapAlignment.end,
+                          children: [
+                            _InlineChipAction(
+                              label: 'Retry',
+                              icon: Icons.refresh_rounded,
+                              color: c.accent,
+                              onTap: () => unawaited(
+                                ref.read(chatProvider.notifier).retryPendingMessage(message.requestId),
+                              ),
+                            ),
+                            _InlineChipAction(
+                              label: 'Dismiss',
+                              icon: Icons.close_rounded,
+                              color: c.inkSecondary,
+                              onTap: () =>
+                                  ref.read(chatProvider.notifier).dismissPendingMessage(message.requestId),
+                            ),
+                          ],
                         ),
                       ],
                     ),
-                  ],
-                ),
-            ],
-          ),
-        ),
+                ],
+              ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -244,34 +263,58 @@ class _InlineChipAction extends StatelessWidget {
   }
 }
 
-/// Right-aligned user message bubble with long-press action sheet (`Copy`,
-/// `Edit & Resend`, and `Branch from here`).
+/// Right-aligned user message bubble with long-press action sheet and desktop
+/// right-click context menu (`Copy`, `Edit & Resend`, and `Branch from here`).
 class UserBubble extends StatelessWidget {
   const UserBubble({
     super.key,
     required this.item,
-    this.running = false,
+    this.running,
     this.onEdit,
     this.onBranch,
   });
 
   final UserChatItem item;
-  final bool running;
+  final bool? running;
   final VoidCallback? onEdit;
   final VoidCallback? onBranch;
 
-  Future<void> _showActions(BuildContext context) async {
+  ({bool hapticsEnabled, bool isRunning}) _readActionState(BuildContext context) {
     var hapticsEnabled = true;
+    var isRunning = running ?? false;
     try {
-      hapticsEnabled =
-          ProviderScope.containerOf(context, listen: false).read(settingsProvider).hapticsEnabled;
+      final container = ProviderScope.containerOf(context, listen: false);
+      hapticsEnabled = container.read(settingsProvider).hapticsEnabled;
+      if (running == null) {
+        isRunning = container.read(chatProvider).running;
+      }
     } on Object {
       // Standalone widget tests may mount without ProviderScope.
     }
-    FeatherHaptics.selection(hapticsEnabled);
+    return (hapticsEnabled: hapticsEnabled, isRunning: isRunning);
+  }
+
+  void _applyAction(BuildContext context, String? action, String text) {
+    if (!context.mounted || action == null) return;
+    if (action == 'copy') {
+      unawaited(Clipboard.setData(ClipboardData(text: text)));
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(content: Text('Copied')));
+    } else if (action == 'edit') {
+      onEdit?.call();
+    } else if (action == 'branch') {
+      onBranch?.call();
+    }
+  }
+
+  Future<void> _showActions(BuildContext context) async {
+    final state = _readActionState(context);
+    FeatherHaptics.selection(state.hapticsEnabled);
 
     final c = context.featherColors;
     final text = item.text.trim();
+    final isRunning = state.isRunning;
     final action = await showModalBottomSheet<String>(
       context: context,
       useSafeArea: true,
@@ -289,105 +332,181 @@ class UserBubble extends StatelessWidget {
               ),
             if (onEdit != null && text.isNotEmpty)
               ListTile(
-                enabled: !running,
+                enabled: !isRunning,
                 leading: Icon(
                   Icons.edit_outlined,
                   size: 20,
-                  color: running ? c.inkMuted : c.ink,
+                  color: isRunning ? c.inkMuted : c.ink,
                 ),
                 title: Text(
                   'Edit & Resend',
-                  style: TextStyle(fontSize: 14.5, color: running ? c.inkMuted : c.ink),
+                  style: TextStyle(fontSize: 14.5, color: isRunning ? c.inkMuted : c.ink),
                 ),
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                onTap: running ? null : () => Navigator.of(sheetContext).pop('edit'),
+                onTap: isRunning ? null : () => Navigator.of(sheetContext).pop('edit'),
               ),
             if (onBranch != null)
               ListTile(
-                enabled: !running,
+                enabled: !isRunning,
                 leading: Icon(
                   Icons.call_split_rounded,
                   size: 20,
-                  color: running ? c.inkMuted : c.ink,
+                  color: isRunning ? c.inkMuted : c.ink,
                 ),
                 title: Text(
                   'Branch from here',
-                  style: TextStyle(fontSize: 14.5, color: running ? c.inkMuted : c.ink),
+                  style: TextStyle(fontSize: 14.5, color: isRunning ? c.inkMuted : c.ink),
                 ),
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                onTap: running ? null : () => Navigator.of(sheetContext).pop('branch'),
+                onTap: isRunning ? null : () => Navigator.of(sheetContext).pop('branch'),
               ),
           ],
         ),
       ),
     );
-    if (!context.mounted || action == null) return;
-    if (action == 'copy') {
-      unawaited(Clipboard.setData(ClipboardData(text: text)));
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(content: Text('Copied')));
-    } else if (action == 'edit') {
-      onEdit?.call();
-    } else if (action == 'branch') {
-      onBranch?.call();
-    }
+    if (!context.mounted) return;
+    _applyAction(context, action, text);
+  }
+
+  Future<void> _showContextMenu(BuildContext context, Offset globalPosition) async {
+    final state = _readActionState(context);
+    final c = context.featherColors;
+    final text = item.text.trim();
+    final isRunning = state.isRunning;
+    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox?;
+    final size = overlay?.size ?? MediaQuery.sizeOf(context);
+    final entries = <PopupMenuEntry<String>>[
+      if (text.isNotEmpty)
+        PopupMenuItem<String>(
+          value: 'copy',
+          child: Row(
+            children: [
+              Icon(Icons.copy_rounded, size: 17, color: c.inkSecondary),
+              const SizedBox(width: 10),
+              Text('Copy', style: TextStyle(fontSize: 13.5, color: c.ink)),
+            ],
+          ),
+        ),
+      if (onEdit != null && text.isNotEmpty)
+        PopupMenuItem<String>(
+          value: 'edit',
+          enabled: !isRunning,
+          child: Row(
+            children: [
+              Icon(Icons.edit_outlined, size: 17, color: isRunning ? c.inkMuted : c.inkSecondary),
+              const SizedBox(width: 10),
+              Text(
+                'Edit & Resend',
+                style: TextStyle(fontSize: 13.5, color: isRunning ? c.inkMuted : c.ink),
+              ),
+            ],
+          ),
+        ),
+      if (onBranch != null)
+        PopupMenuItem<String>(
+          value: 'branch',
+          enabled: !isRunning,
+          child: Row(
+            children: [
+              Icon(Icons.call_split_rounded, size: 17, color: isRunning ? c.inkMuted : c.inkSecondary),
+              const SizedBox(width: 10),
+              Text(
+                'Branch from here',
+                style: TextStyle(fontSize: 13.5, color: isRunning ? c.inkMuted : c.ink),
+              ),
+            ],
+          ),
+        ),
+    ];
+    if (entries.isEmpty) return;
+
+    final action = await showMenu<String>(
+      context: context,
+      color: c.bg,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: c.border, width: 1),
+      ),
+      position: RelativeRect.fromLTRB(
+        globalPosition.dx,
+        globalPosition.dy,
+        math.max(0.0, size.width - globalPosition.dx),
+        math.max(0.0, size.height - globalPosition.dy),
+      ),
+      items: entries,
+    );
+    if (!context.mounted) return;
+    _applyAction(context, action, text);
   }
 
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
-    final maxWidth = MediaQuery.sizeOf(context).width * 0.82;
+    final hasText = _hasNonWhitespace(item.text);
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
-      child: Align(
-        alignment: Alignment.centerRight,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: maxWidth),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              if (item.images.isNotEmpty || item.files.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    alignment: WrapAlignment.end,
-                    children: [
-                      for (final img in item.images)
-                        _SentAttachmentTag(
-                          icon: Icons.image_outlined,
-                          label: img.name ?? 'image',
-                        ),
-                      for (final file in item.files)
-                        _SentAttachmentTag(
-                          icon: Icons.description_outlined,
-                          label: file.name ?? 'file',
-                        ),
-                    ],
-                  ),
-                ),
-              if (item.text.trim().isNotEmpty)
-                Material(
-                  color: c.userBubble,
-                  borderRadius: BorderRadius.circular(18),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(18),
-                    onLongPress: () => unawaited(_showActions(context)),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                      child: Text(
-                        item.text.trim(),
-                        style: TextStyle(fontSize: 15, height: 1.55, color: c.ink),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final availWidth = constraints.hasBoundedWidth
+              ? constraints.maxWidth
+              : MediaQuery.sizeOf(context).width;
+          final maxWidth = math.min(availWidth * 0.78, 640.0);
+          return Align(
+            alignment: Alignment.centerRight,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: maxWidth),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  if (item.images.isNotEmpty || item.files.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        alignment: WrapAlignment.end,
+                        children: [
+                          for (final img in item.images)
+                            _SentAttachmentTag(
+                              icon: Icons.image_outlined,
+                              label: img.name ?? 'image',
+                            ),
+                          for (final file in item.files)
+                            _SentAttachmentTag(
+                              icon: Icons.description_outlined,
+                              label: file.name ?? 'file',
+                            ),
+                        ],
                       ),
                     ),
-                  ),
-                ),
-            ],
-          ),
-        ),
+                  if (hasText)
+                    GestureDetector(
+                      onSecondaryTapUp: (details) => unawaited(
+                        _showContextMenu(context, details.globalPosition),
+                      ),
+                      child: Material(
+                        color: c.userBubble,
+                        borderRadius: BorderRadius.circular(18),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(18),
+                          onLongPress: () => unawaited(_showActions(context)),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                            child: Text(
+                              item.text.trim(),
+                              style: TextStyle(fontSize: 15, height: 1.55, color: c.ink),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -436,22 +555,22 @@ class AssistantTurn extends StatelessWidget {
     super.key,
     required this.item,
     this.isLastAssistant = false,
-    this.running = false,
+    this.running,
     this.onRegenerate,
     this.onBranch,
   });
 
   final AssistantChatItem item;
   final bool isLastAssistant;
-  final bool running;
+  final bool? running;
   final VoidCallback? onRegenerate;
   final VoidCallback? onBranch;
 
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
-    final hasReasoning = item.reasoning.trim().isNotEmpty;
-    final hasText = item.text.trim().isNotEmpty;
+    final hasReasoning = _hasNonWhitespace(item.reasoning);
+    final hasText = _hasNonWhitespace(item.text);
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
@@ -488,30 +607,72 @@ class AssistantTurn extends StatelessWidget {
               ),
             )
           else if (hasText || item.interrupted)
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  if (hasText) _CopyReplyButton(text: item.text),
-                  if (isLastAssistant && onRegenerate != null)
-                    _TurnActionButton(
-                      icon: Icons.refresh_rounded,
-                      label: 'Regenerate',
-                      onTap: running ? null : onRegenerate,
-                    ),
-                  if (onBranch != null)
-                    _TurnActionButton(
-                      icon: Icons.call_split_rounded,
-                      label: 'Branch',
-                      onTap: running ? null : onBranch,
-                    ),
-                  if (isLastAssistant) const _AssistantTelemetryPill(),
-                ],
-              ),
+            _AssistantActionStrip(
+              text: item.text,
+              hasText: hasText,
+              isLastAssistant: isLastAssistant,
+              runningOverride: running,
+              onRegenerate: onRegenerate,
+              onBranch: onBranch,
             ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AssistantActionStrip extends ConsumerWidget {
+  const _AssistantActionStrip({
+    required this.text,
+    required this.hasText,
+    required this.isLastAssistant,
+    this.runningOverride,
+    this.onRegenerate,
+    this.onBranch,
+  });
+
+  final String text;
+  final bool hasText;
+  final bool isLastAssistant;
+  final bool? runningOverride;
+  final VoidCallback? onRegenerate;
+  final VoidCallback? onBranch;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final bool running;
+    final bool hasLiveTail;
+    if (runningOverride != null) {
+      running = runningOverride!;
+      hasLiveTail = false;
+    } else {
+      final state = ref.watch(chatProvider.select((s) => (s.running, s.liveTailItems.isNotEmpty)));
+      running = state.$1;
+      hasLiveTail = state.$2;
+    }
+    final effectiveLastAssistant = isLastAssistant && !hasLiveTail;
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          if (hasText) _CopyReplyButton(text: text),
+          if (effectiveLastAssistant && onRegenerate != null)
+            _TurnActionButton(
+              icon: Icons.refresh_rounded,
+              label: 'Regenerate',
+              onTap: running ? null : onRegenerate,
+            ),
+          if (onBranch != null)
+            _TurnActionButton(
+              icon: Icons.call_split_rounded,
+              label: 'Branch',
+              onTap: running ? null : onBranch,
+            ),
+          if (effectiveLastAssistant) const _AssistantTelemetryPill(),
         ],
       ),
     );

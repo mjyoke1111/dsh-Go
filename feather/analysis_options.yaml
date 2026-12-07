@@ -1,10 +1,21 @@
 include: package:flutter_lints/flutter.yaml
 
 analyzer:
+  language:
+    strict-casts: true
+    strict-raw-types: true
   exclude:
     - build/**
     - android/**
     - ios/**
+    - linux/**
+    - macos/**
+    - windows/**
+
+linter:
+  rules:
+    - prefer_final_locals
+    - unawaited_futures
 
 formatter:
   page_width: 120

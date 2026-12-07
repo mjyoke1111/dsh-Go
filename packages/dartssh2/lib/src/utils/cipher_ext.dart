@@ -2,14 +2,19 @@ import 'dart:typed_data';
 
 import 'package:pointycastle/pointycastle.dart';
 
+import 'native_crypto.dart';
+
 extension BlockCipherX on BlockCipher {
   Uint8List processAll(Uint8List data) {
-    final result = Uint8List(data.length);
-
     if (data.length % blockSize != 0) {
       throw FormatException('input ${data.length} not multiple of $blockSize');
     }
 
+    if (this is NativeAesCtrCipher) {
+      return (this as NativeAesCtrCipher).processBytes(data);
+    }
+
+    final result = Uint8List(data.length);
     for (var offset = 0; offset < data.length; offset += blockSize) {
       processBlock(data, offset, result, offset);
     }

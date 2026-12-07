@@ -415,7 +415,7 @@ class TerminalAttachment {
   // ---------------------------------------------------------------------------
 
   bool _enqueue(Map<String, Object?> command) {
-    final frameBytes = utf8.encode(jsonEncode(command)).length + (_window?.frameOverheadBytes ?? 0);
+    final frameBytes = utf8ByteLength(jsonEncode(command)) + (_window?.frameOverheadBytes ?? 0);
     final window = _window;
     if (_bufferedBytes + frameBytes > _environment.maxBufferedBytes ||
         (window != null && frameBytes > window.maxBytes)) {
@@ -770,10 +770,10 @@ class _FollowLink {
           case 'write':
             final firstData = asString(first['data']) ?? '';
             final data = StringBuffer(firstData);
-            var bytes = utf8.encode(firstData).length;
+            var bytes = utf8ByteLength(firstData);
             while (_queue.isNotEmpty && _queue.first['type'] == 'write') {
               final more = asString(_queue.first['data']) ?? '';
-              final moreBytes = utf8.encode(more).length;
+              final moreBytes = utf8ByteLength(more);
               if (data.length + more.length > maxWriteChars || bytes + moreBytes > maxInputBytes) break;
               data.write(more);
               bytes += moreBytes;

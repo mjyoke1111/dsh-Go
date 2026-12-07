@@ -34,7 +34,7 @@ Set<String> _readPinnedSessions(SharedPreferences? prefs, String hostId) {
     if (raw.isEmpty) return const <String>{};
     try {
       final decoded = jsonDecode(raw);
-      if (decoded is List) {
+      if (decoded is List<Object?>) {
         for (final entry in decoded) {
           if (entry is String && entry.trim().isNotEmpty) {
             result.add(entry.trim());
@@ -44,7 +44,7 @@ Set<String> _readPinnedSessions(SharedPreferences? prefs, String hostId) {
     } on Object {
       return const <String>{};
     }
-  } else if (raw is List) {
+  } else if (raw is List<Object?>) {
     for (final entry in raw) {
       if (entry is String && entry.trim().isNotEmpty) {
         result.add(entry.trim());
@@ -84,17 +84,17 @@ String _tryReadActiveHostId(Ref ref) {
   }
   try {
     final decoded = jsonDecode(raw);
-    if (decoded is! Map) {
+    if (decoded is! Map<Object?, Object?>) {
       return (sessions: const <SessionSummary>[], lastActiveSessionId: null);
     }
     final rawLast = decoded['lastActiveSessionId'];
     final lastActive = rawLast is String && rawLast.trim().isNotEmpty ? rawLast.trim() : null;
     final rawList = decoded['sessions'];
     final sessions = <SessionSummary>[];
-    if (rawList is List) {
+    if (rawList is List<Object?>) {
       for (final item in rawList) {
         if (sessions.length >= _kMaxCachedSessions) break;
-        if (item is! Map) continue;
+        if (item is! Map<Object?, Object?>) continue;
         final id = item['sessionId'];
         if (id is! String || id.isEmpty) continue;
         final updatedMs = item['updatedAt'];
@@ -465,6 +465,7 @@ final activeSessionIdProvider = NotifierProvider<ActiveSessionIdController, Stri
 class SessionsController extends Notifier<SessionsState> {
   int _generation = 0;
   String _boundHostId = HostProfile.localId;
+  String? _snippetsHydratedHostId;
   DshClient? _boundClient;
   SharedPreferences? _prefs;
   String? _lastActiveSessionId;
@@ -534,6 +535,7 @@ class SessionsController extends Notifier<SessionsState> {
         ? null
         : initialConnection.client;
     final cachedSnippets = loadCachedPreviewSnippets(_prefs, _boundHostId);
+    _snippetsHydratedHostId = _boundHostId;
     final initialPinned = _loadPinnedIdsForHost(_prefs, _boundHostId);
     if (initialClient != null) {
       _boundClient = initialClient;
@@ -579,6 +581,11 @@ class SessionsController extends Notifier<SessionsState> {
     final hydratedSnippets = hostChanged
         ? loadCachedPreviewSnippets(prefs, hostId)
         : (clearForUnauthorized ? const <String, String>{} : state.previewSnippets);
+    if (hostChanged) {
+      _snippetsHydratedHostId = hostId;
+    } else if (clearForUnauthorized) {
+      _snippetsHydratedHostId = null;
+    }
     final hydratedPinned = hostChanged
         ? _loadPinnedIdsForHost(prefs, hostId)
         : state.pinnedIds;
@@ -746,13 +753,19 @@ class SessionsController extends Notifier<SessionsState> {
           if (!session.isSubagent && !_archivedIds.contains(session.sessionId)) session,
       ]..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
 
-      final diskSnippets = loadCachedPreviewSnippets(_prefs, _boundHostId);
-      final mergedSnippets = diskSnippets.isEmpty && state.previewSnippets.isEmpty
-          ? const <String, String>{}
-          : Map<String, String>.unmodifiable(<String, String>{
-              ...diskSnippets,
-              ...state.previewSnippets,
-            });
+      final Map<String, String> mergedSnippets;
+      if (_snippetsHydratedHostId == _boundHostId) {
+        mergedSnippets = state.previewSnippets;
+      } else {
+        final diskSnippets = loadCachedPreviewSnippets(_prefs, _boundHostId);
+        _snippetsHydratedHostId = _boundHostId;
+        mergedSnippets = diskSnippets.isEmpty && state.previewSnippets.isEmpty
+            ? const <String, String>{}
+            : Map<String, String>.unmodifiable(<String, String>{
+                ...diskSnippets,
+                ...state.previewSnippets,
+              });
+      }
       final visibleIds = <String>{for (final session in visible) session.sessionId};
       final hasStalePins = state.pinnedIds.any((id) => !visibleIds.contains(id));
       final nextPinned = hasStalePins
@@ -861,6 +874,7 @@ class SessionsController extends Notifier<SessionsState> {
   /// Reloads cached preview snippets for the active host from [SharedPreferences].
   void refreshPreviewSnippets() {
     final loaded = loadCachedPreviewSnippets(_prefs ?? _tryReadSharedPrefs(ref), _boundHostId);
+    _snippetsHydratedHostId = _boundHostId;
     state = state.copyWith(previewSnippets: loaded);
   }
 
@@ -918,9 +932,6 @@ class SessionsController extends Notifier<SessionsState> {
       }
     }
   }
-
-  /// Alias for [deleteOrArchiveSession].
-  Future<void> deleteSession(String id) => deleteOrArchiveSession(id);
 
   Future<void> deleteOrArchiveSession(String id) async {
     final client = ref.read(connectionProvider).client;

@@ -5,9 +5,10 @@ import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/feather_platform.dart';
 import 'shared_prefs_provider.dart';
 
-const String kFeatherAppVersion = '2.7.0';
+const String kFeatherAppVersion = '3.0.0';
 const String kFeatherReleasesApiUrl =
     'https://api.github.com/repos/mjyoke1111/dsh-Go/releases?per_page=30';
 const String kFeatherReleasesWebUrl =
@@ -30,6 +31,9 @@ class FeatherUpdateInfo {
     required this.releaseUrl,
     this.apkDownloadUrl,
     this.apkSizeBytes,
+    this.downloadUrl,
+    this.downloadSizeBytes,
+    this.downloadLabel,
   });
 
   final String currentVersion;
@@ -39,6 +43,9 @@ class FeatherUpdateInfo {
   final String releaseUrl;
   final String? apkDownloadUrl;
   final int? apkSizeBytes;
+  final String? downloadUrl;
+  final int? downloadSizeBytes;
+  final String? downloadLabel;
 
   Map<String, Object?> toJson() => {
     'currentVersion': currentVersion,
@@ -48,13 +55,16 @@ class FeatherUpdateInfo {
     'releaseUrl': releaseUrl,
     if (apkDownloadUrl != null) 'apkDownloadUrl': apkDownloadUrl,
     if (apkSizeBytes != null) 'apkSizeBytes': apkSizeBytes,
+    if (downloadUrl != null) 'downloadUrl': downloadUrl,
+    if (downloadSizeBytes != null) 'downloadSizeBytes': downloadSizeBytes,
+    if (downloadLabel != null) 'downloadLabel': downloadLabel,
   };
 
   static FeatherUpdateInfo? fromJson(
     Object? raw, {
     String currentVersion = kFeatherAppVersion,
   }) {
-    if (raw is! Map) return null;
+    if (raw is! Map<Object?, Object?>) return null;
     final latestTag = raw['latestTag'];
     final latestVersion = raw['latestVersion'];
     final releaseUrl = raw['releaseUrl'];
@@ -68,6 +78,9 @@ class FeatherUpdateInfo {
     }
     final apkUrl = raw['apkDownloadUrl'];
     final apkSize = raw['apkSizeBytes'];
+    final dlUrl = raw['downloadUrl'];
+    final dlSize = raw['downloadSizeBytes'];
+    final dlLabel = raw['downloadLabel'];
     return FeatherUpdateInfo(
       currentVersion: currentVersion,
       latestTag: latestTag,
@@ -76,6 +89,9 @@ class FeatherUpdateInfo {
       releaseUrl: releaseUrl,
       apkDownloadUrl: apkUrl is String && apkUrl.isNotEmpty ? apkUrl : null,
       apkSizeBytes: apkSize is num && apkSize >= 0 ? apkSize.toInt() : null,
+      downloadUrl: dlUrl is String && dlUrl.isNotEmpty ? dlUrl : null,
+      downloadSizeBytes: dlSize is num && dlSize >= 0 ? dlSize.toInt() : null,
+      downloadLabel: dlLabel is String && dlLabel.isNotEmpty ? dlLabel : null,
     );
   }
 }
@@ -273,7 +289,7 @@ class UpdateCheckerController extends Notifier<UpdateCheckerState> {
       }
 
       final decoded = jsonDecode(body);
-      if (decoded is! List) {
+      if (decoded is! List<Object?>) {
         state = state.copyWith(
           checking: false,
           error: 'Unexpected GitHub releases response format.',
@@ -282,8 +298,9 @@ class UpdateCheckerController extends Notifier<UpdateCheckerState> {
       }
 
       final latest = parseLatestFeatherRelease(
-        decoded.cast<Object?>(),
+        decoded,
         currentVersion: kFeatherAppVersion,
+        platform: ref.read(featherPlatformProvider),
       );
       if (latest == null) {
         state = state.copyWith(
@@ -337,7 +354,7 @@ class UpdateCheckerController extends Notifier<UpdateCheckerState> {
     }
     try {
       final decoded = jsonDecode(raw);
-      if (decoded is! Map) {
+      if (decoded is! Map<Object?, Object?>) {
         return (info: null, etag: null, checkedAt: null, rateLimitResetAt: null);
       }
       final info = FeatherUpdateInfo.fromJson(decoded['info'], currentVersion: kFeatherAppVersion);
@@ -465,12 +482,14 @@ FeatherUpdateInfo? parseLatestFeatherRelease(
   List<Object?> releasesJson, {
   String currentVersion = kFeatherAppVersion,
   bool? includePrereleases,
+  FeatherPlatform? platform,
 }) {
   final allowPrereleases = includePrereleases ?? currentVersion.contains('-');
+  final targetPlatform = platform ?? FeatherPlatform.detect();
   FeatherUpdateInfo? best;
 
   for (final entry in releasesJson) {
-    if (entry is! Map) continue;
+    if (entry is! Map<Object?, Object?>) continue;
     if (entry['draft'] == true) continue;
 
     final rawTag = entry['tag_name'];
@@ -495,7 +514,9 @@ FeatherUpdateInfo? parseLatestFeatherRelease(
     final releaseUrl = rawHtmlUrl is String && rawHtmlUrl.trim().isNotEmpty
         ? rawHtmlUrl.trim()
         : kFeatherReleasesWebUrl;
-    final apk = _selectApkAsset(entry['assets']);
+    final assets = entry['assets'];
+    final apk = _selectApkAsset(assets);
+    final platformAsset = _selectPlatformAsset(assets, targetPlatform);
 
     best = FeatherUpdateInfo(
       currentVersion: currentVersion,
@@ -505,6 +526,9 @@ FeatherUpdateInfo? parseLatestFeatherRelease(
       releaseUrl: releaseUrl,
       apkDownloadUrl: apk?.downloadUrl,
       apkSizeBytes: apk?.sizeBytes,
+      downloadUrl: platformAsset?.downloadUrl,
+      downloadSizeBytes: platformAsset?.sizeBytes,
+      downloadLabel: platformAsset?.label,
     );
   }
 
@@ -515,6 +539,7 @@ FeatherUpdateInfo? parseLatestFeatherRelease(
 Future<FeatherUpdateInfo> checkForFeatherUpdates({
   String currentVersion = kFeatherAppVersion,
   Duration timeout = const Duration(seconds: 10),
+  FeatherPlatform? platform,
 }) async {
   final client = HttpClient()
     ..connectionTimeout = timeout
@@ -556,13 +581,14 @@ Future<FeatherUpdateInfo> checkForFeatherUpdates({
     }
 
     final decoded = jsonDecode(body);
-    if (decoded is! List) {
+    if (decoded is! List<Object?>) {
       throw const FormatException('Unexpected GitHub releases response format.');
     }
 
     final latest = parseLatestFeatherRelease(
-      decoded.cast<Object?>(),
+      decoded,
       currentVersion: currentVersion,
+      platform: platform,
     );
     if (latest == null) {
       throw const FormatException('No DSH Feather releases found.');
@@ -573,12 +599,6 @@ Future<FeatherUpdateInfo> checkForFeatherUpdates({
     client.close(force: true);
   }
 }
-
-/// Singular alias for [checkForFeatherUpdates].
-Future<FeatherUpdateInfo> checkForFeatherUpdate({
-  String currentVersion = kFeatherAppVersion,
-  Duration timeout = const Duration(seconds: 10),
-}) => checkForFeatherUpdates(currentVersion: currentVersion, timeout: timeout);
 
 ({List<int> core, List<String> prerelease}) _parseSemver(String raw) {
   var value = raw.trim();
@@ -610,13 +630,13 @@ Future<FeatherUpdateInfo> checkForFeatherUpdate({
 }
 
 ({String downloadUrl, int? sizeBytes})? _selectApkAsset(Object? rawAssets) {
-  if (rawAssets is! List) return null;
+  if (rawAssets is! List<Object?>) return null;
 
   ({String downloadUrl, int? sizeBytes})? fallbackApk;
   ({String downloadUrl, int? sizeBytes})? arm64Apk;
 
   for (final asset in rawAssets) {
-    if (asset is! Map) continue;
+    if (asset is! Map<Object?, Object?>) continue;
     final rawName = asset['name'];
     final rawUrl = asset['browser_download_url'];
     if (rawUrl is! String || rawUrl.trim().isEmpty) continue;
@@ -640,4 +660,113 @@ Future<FeatherUpdateInfo> checkForFeatherUpdate({
   }
 
   return arm64Apk ?? fallbackApk;
+}
+
+({String downloadUrl, int? sizeBytes, String label})? _selectPlatformAsset(
+  Object? rawAssets,
+  FeatherPlatform platform,
+) {
+  switch (platform.os) {
+    case FeatherHostOs.android:
+      final apk = _selectApkAsset(rawAssets);
+      if (apk == null) return null;
+      return (
+        downloadUrl: apk.downloadUrl,
+        sizeBytes: apk.sizeBytes,
+        label: 'Download Android APK',
+      );
+    case FeatherHostOs.linux:
+      return _selectAssetByMatcher(
+        rawAssets,
+        label: 'Download Linux Archive',
+        score: (name, url) {
+          final isTarGz = name.endsWith('.tar.gz') || url.endsWith('.tar.gz');
+          final isAppImage = name.endsWith('.appimage') || url.endsWith('.appimage');
+          if (!isTarGz && !isAppImage) return 0;
+          if (name.contains('macos') || name.contains('darwin') || name.contains('windows')) return 0;
+          if (name.contains('linux') && name.contains('feather') && isTarGz) return 4;
+          if (name.contains('linux') && isTarGz) return 3;
+          if (name.contains('linux') && isAppImage) return 2;
+          if (name.contains('feather') && isTarGz) return 1;
+          return 0;
+        },
+      );
+    case FeatherHostOs.macos:
+      return _selectAssetByMatcher(
+        rawAssets,
+        score: (name, url) {
+          final isDmg = name.endsWith('.dmg') || url.endsWith('.dmg');
+          final isZip = name.endsWith('.zip') || url.endsWith('.zip');
+          if (!isDmg && !isZip) return 0;
+          if (name.contains('windows') || name.contains('linux') || name.contains('ios') || name.contains('android')) {
+            return 0;
+          }
+          final isMacNamed = name.contains('macos') || name.contains('darwin') || name.contains('mac');
+          if (isDmg && isMacNamed) return 4;
+          if (isDmg) return 3;
+          if (isZip && isMacNamed && name.contains('feather')) return 2;
+          if (isZip && isMacNamed) return 1;
+          return 0;
+        },
+        labelFor: (name) => name.endsWith('.dmg') ? 'Download macOS Installer' : 'Download macOS Archive',
+      );
+    case FeatherHostOs.windows:
+      return _selectAssetByMatcher(
+        rawAssets,
+        label: 'Download Windows Archive',
+        score: (name, url) {
+          final isZip = name.endsWith('.zip') || url.endsWith('.zip');
+          final isExe = name.endsWith('.exe') || url.endsWith('.exe');
+          final isMsix = name.endsWith('.msix') || url.endsWith('.msix');
+          if (!isZip && !isExe && !isMsix) return 0;
+          if (name.contains('macos') ||
+              name.contains('darwin') ||
+              name.contains('linux') ||
+              name.contains('ios') ||
+              name.contains('android')) {
+            return 0;
+          }
+          final isWinNamed = name.contains('windows') || name.contains('win64') || name.contains('win-');
+          if (isZip && isWinNamed && name.contains('feather')) return 4;
+          if (isZip && isWinNamed) return 3;
+          if ((isMsix || isExe) && isWinNamed) return 2;
+          if (isZip && name.contains('feather')) return 1;
+          return 0;
+        },
+      );
+    case FeatherHostOs.ios:
+    case FeatherHostOs.other:
+      return null;
+  }
+}
+
+({String downloadUrl, int? sizeBytes, String label})? _selectAssetByMatcher(
+  Object? rawAssets, {
+  required int Function(String lowerName, String lowerUrl) score,
+  String? label,
+  String Function(String lowerName)? labelFor,
+}) {
+  if (rawAssets is! List<Object?>) return null;
+  var bestScore = 0;
+  ({String downloadUrl, int? sizeBytes, String label})? best;
+
+  for (final asset in rawAssets) {
+    if (asset is! Map<Object?, Object?>) continue;
+    final rawName = asset['name'];
+    final rawUrl = asset['browser_download_url'];
+    if (rawUrl is! String || rawUrl.trim().isEmpty) continue;
+    final name = rawName is String ? rawName.trim().toLowerCase() : '';
+    final url = rawUrl.trim();
+    final assetScore = score(name, url.toLowerCase());
+    if (assetScore <= bestScore) continue;
+    final rawSize = asset['size'];
+    final sizeBytes = rawSize is num && rawSize >= 0 ? rawSize.toInt() : null;
+    bestScore = assetScore;
+    best = (
+      downloadUrl: url,
+      sizeBytes: sizeBytes,
+      label: labelFor != null ? labelFor(name) : (label ?? 'Download Update'),
+    );
+  }
+  return best;
 }

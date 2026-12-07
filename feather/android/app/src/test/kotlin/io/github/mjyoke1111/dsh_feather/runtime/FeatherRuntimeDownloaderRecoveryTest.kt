@@ -426,7 +426,8 @@ class FeatherRuntimeDownloaderRecoveryTest {
         val nativeLibDir = File(tempDir, "libs").apply { mkdirs() }
         File(nativeLibDir, FeatherLaunch.TAWCROOT_LIBRARY).writeBytes(byteArrayOf(1, 2, 3))
         val devViewFile = File(runtimeBase, "dev-view")
-        Files.createSymbolicLink(devViewFile.toPath(), Paths.get("/tmp"))
+        val devViewTarget = File(tempDir, "dev-view-outside").apply { mkdirs() }
+        Files.createSymbolicLink(devViewFile.toPath(), devViewTarget.toPath())
 
         val manifest = FeatherManifest.parse(
             """

@@ -286,8 +286,7 @@ void main() {
         );
         expect(errors, isEmpty);
 
-        // Probe 2 times out at 30s -> 20s (= 2 * timeout) from first probe,
-        // 30s from start (vs 40s = 4 * timeout under the old Timer.periodic).
+        // Probe 2 times out at 30s (2 * timeout from first probe, 30s from start).
         await clock.elapse(const Duration(seconds: 10));
         expect(errors, hasLength(1));
         expect(errors.single.duration, equals(const Duration(seconds: 10)));
@@ -336,8 +335,7 @@ void main() {
         expect(pingCount, equals(2));
         expect(firstPingAt, isNotNull);
         expect(timedOutAt, isNotNull);
-        // 2 * 50ms = 100ms from first probe (old skipped-tick code took >= 150ms
-        // from first probe and >= 200ms from start).
+        // 2 * 50ms = 100ms from first probe to timeout.
         final sinceFirstPing = timedOutAt! - firstPingAt!;
         expect(sinceFirstPing, greaterThanOrEqualTo(const Duration(milliseconds: 85)));
         expect(sinceFirstPing, lessThan(const Duration(milliseconds: 145)));

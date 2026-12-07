@@ -8,8 +8,8 @@
 
 | 版本 | 安全更新支持 |
 | --- | --- |
-| `v2.7.x`（最新正式版） | ✅ 支持 |
-| `v2.0.x` – `v2.6.x` | ⚠️ 请升级至最新 `v2.7.x`（持久化签名可无缝覆盖安装） |
+| `v3.0.x`（最新正式版） | ✅ 支持 |
+| `v2.0.x` – `v2.7.x` | ⚠️ 请升级至最新 `v3.0.x`（持久化签名可无缝覆盖安装） |
 | 传统 `v1.x` / `app/` | ❌ 不再维护 |
 
 ## 如何私密报告漏洞
@@ -21,15 +21,15 @@
 
 ## 报告建议包含的信息
 
-- DSH Feather 版本号（见 **Settings › About**）及涉及的提交或组件（`feather/`、`packages/dsh_client/`、`packages/dartssh2/`、`libfeather_extract.so` 或 `runtime/`）。
-- Android 版本、设备架构（`arm64-v8a`）与连接模式（`Local Engine`、`SSH Tunnel` 或 `Direct HTTP`）。
+- DSH Feather 版本号（见 **Settings › About**）及涉及的提交或组件（`feather/`、`packages/dsh_client/`、`packages/dartssh2/`、`libfeather_extract.so` / `libfeather_crypto.{so,dll}` 或 `runtime/`）。
+- 平台与系统版本（Android `arm64-v8a` / Linux / macOS / Windows / iOS）与连接模式（`Local Engine`、`SSH Tunnel` 或 `Direct HTTP`）。
 - 安全影响、前置条件与最小复现步骤（请使用虚构测试凭据与脱敏日志）。
 - 如怀疑自己的真实 API Key、Token 或 SSH 私钥已泄露，请优先在对应服务商处吊销并轮换。
 
 ## DSH Feather 安全边界说明
 
 - **6 项最小权限**：合并后的 Android 清单严格限制在 6 项必要权限，彻底剥离无障碍、悬浮窗、录屏、相机、麦克风、位置及全盘存储权限（由构建门禁自动审计）。
-- **凭据加密**：主机 Token 与 SSH 凭据通过 Android Keystore **AES-256-GCM** 在后台线程加密存储（失败关闭，绝不静默回退明文）；加密 PEM 私钥口令仅用于本地解钥，永不发送到远程密码认证回调。
+- **跨平台凭据加密**：Android 经 Keystore **AES-256-GCM** 在后台线程加密存储；iOS 经 **Apple CryptoKit + Keychain** 加密存储；Linux / macOS / Windows 经 Fail-Closed **AES-256-GCM 密钥文件（POSIX `0600` 权限与父目录符号链接强校验）**加密存储，绝不静默回退明文；加密 PEM 私钥口令仅用于本地解钥，永不发送到远程密码认证回调。
 - **传输与完整性校验**：SSH 连接启用 **TOFU 主机指纹钉扎与 MITM 拦截**；按需下载的 Schema-2 运行时包强制 HTTPS（阻断降级）并经原生 C **单遍融合 FIPS 180-4 SHA-256** 与 `O_NOFOLLOW` 防 Tar-Slip / 符号链接越界校验。
 - **使用范围**：请仅在自有设备与获授权环境中复现问题；本机运行 Agent 引擎仍会将模型请求发送至你配置的第三方 LLM API 服务商。
 

@@ -62,8 +62,12 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
   List<({int start, int end, int firstLine, int lineCount})> _chunks = const [];
 
   final Map<int, TextSpan> _chunkTokenCache = <int, TextSpan>{};
+  final Map<int, TextSpan> _chunkStyledCache = <int, TextSpan>{};
   final Map<int, String> _chunkLineNumbersCache = <int, String>{};
   Brightness? _cachedChunkBrightness;
+  TextStyle? _cachedStyledBaseStyle;
+  TextSpan? _cachedSinglePlainSpan;
+  TextStyle? _cachedSinglePlainStyle;
 
   double? _cachedGutterWidth;
   double? _cachedGutterFontSize;
@@ -82,8 +86,12 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
     if (oldWidget.code != widget.code || oldWidget.language != widget.language) {
       _prepareCodeMetadata();
       _chunkTokenCache.clear();
+      _chunkStyledCache.clear();
       _chunkLineNumbersCache.clear();
       _cachedChunkBrightness = null;
+      _cachedStyledBaseStyle = null;
+      _cachedSinglePlainSpan = null;
+      _cachedSinglePlainStyle = null;
       _horizontalSync.resetOffset();
     }
   }
@@ -186,10 +194,13 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
     final resolvedLang = _resolvedLang;
     final canHighlight = resolvedLang != null && _trimmedCode.length <= FeatherSyntaxCache.maxHighlightChars;
 
-    // Single-chunk files share FeatherSyntaxCache directly with inline blocks.
     if (_chunks.length == 1) {
       if (!canHighlight) {
-        return TextSpan(text: _trimmedCode, style: baseStyle);
+        if (_cachedSinglePlainSpan != null && _cachedSinglePlainStyle == baseStyle) {
+          return _cachedSinglePlainSpan!;
+        }
+        _cachedSinglePlainStyle = baseStyle;
+        return _cachedSinglePlainSpan = TextSpan(text: _trimmedCode, style: baseStyle);
       }
       return FeatherSyntaxCache.highlightWithStyle(
         lang: resolvedLang,
@@ -201,7 +212,22 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
 
     if (_cachedChunkBrightness != brightness) {
       _chunkTokenCache.clear();
+      _chunkStyledCache.clear();
       _cachedChunkBrightness = brightness;
+      _cachedStyledBaseStyle = baseStyle;
+    } else if (_cachedStyledBaseStyle != baseStyle) {
+      _chunkStyledCache.clear();
+      _cachedStyledBaseStyle = baseStyle;
+    }
+
+    final cachedStyled = _chunkStyledCache.remove(chunkIndex);
+    if (cachedStyled != null) {
+      _chunkStyledCache[chunkIndex] = cachedStyled;
+      final tokenHit = _chunkTokenCache.remove(chunkIndex);
+      if (tokenHit != null) {
+        _chunkTokenCache[chunkIndex] = tokenHit;
+      }
+      return cachedStyled;
     }
 
     TextSpan? tokenSpan = _chunkTokenCache.remove(chunkIndex);
@@ -218,13 +244,21 @@ class _CodeFullscreenSheetState extends State<CodeFullscreenSheet> {
     }
     _chunkTokenCache[chunkIndex] = tokenSpan;
     if (_chunkTokenCache.length > _kChunkCacheCapacity) {
-      _chunkTokenCache.remove(_chunkTokenCache.keys.first);
+      final evicted = _chunkTokenCache.keys.first;
+      _chunkTokenCache.remove(evicted);
+      _chunkStyledCache.remove(evicted);
     }
-    return TextSpan(
+
+    final styled = TextSpan(
       text: tokenSpan.text,
       children: tokenSpan.children,
       style: baseStyle,
     );
+    _chunkStyledCache[chunkIndex] = styled;
+    if (_chunkStyledCache.length > _kChunkCacheCapacity) {
+      _chunkStyledCache.remove(_chunkStyledCache.keys.first);
+    }
+    return styled;
   }
 
   void _zoomOut() {

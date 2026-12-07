@@ -467,10 +467,17 @@ class ChatTranscript {
     return _items = _ConcatListView(durable, draftItems);
   }
 
+  static SessionLogEvent _compactEvent(SessionLogEvent event) => switch (event) {
+    final AssistantMessageEvent e => e.compactForTranscript(),
+    final AssistantAttemptEvent e => e.compactForTranscript(),
+    _ => event,
+  };
+
   /// Applies one event; returns `true` when [items] may have changed.
   bool apply(DshEvent event) {
     switch (event) {
       case SessionSnapshotEvent():
+        final previousLast = event.isResync ? _log.lastKey() : null;
         if (!event.isResync) _log.clear();
         header = event.header;
         projections = event.projections;
@@ -479,10 +486,19 @@ class ChatTranscript {
         if (!event.isResync) hasMoreHistory = event.hasMore;
         _drafts.clear();
         _runningOverride = null;
-        for (final e in event.events) {
-          _log[e.seq] = e;
+
+        var incrementalTail = event.isResync;
+        if (incrementalTail) {
+          var expectedMin = previousLast;
+          for (final e in event.events) {
+            if (expectedMin != null && e.seq <= expectedMin) {
+              incrementalTail = false;
+              break;
+            }
+            expectedMin = e.seq;
+          }
         }
-        _recomputeTitle();
+
         final active = event.activeAttempt;
         if (active != null) {
           final draft = _Draft(active.attemptId, active.turn, active.step, active.startedAfterSeq);
@@ -492,22 +508,58 @@ class ChatTranscript {
           draft.nextIndex = active.nextIndex;
           _drafts[active.attemptId] = draft;
         }
+
+        if (incrementalTail) {
+          var anyFolded = false;
+          for (final raw in event.events) {
+            final e = _compactEvent(raw);
+            _log[e.seq] = e;
+            if (e is TitleChangedEvent && (_titleSeq == null || e.seq >= _titleSeq!)) {
+              _title = e.title;
+              _titleSeq = e.seq;
+            }
+            if (_durableFold != null) _durableTail.add(e);
+            if (_openTurnEvents != null) _openTurnEvents!.add(e);
+            if (_derivedRunning != null) {
+              if (e is TurnStartedEvent) _derivedRunning = true;
+              if (e is TurnEndedEvent) _derivedRunning = false;
+            }
+            if (_DurableFold.folds(e, showSyntheticUserMessages)) {
+              anyFolded = true;
+            }
+          }
+          if (anyFolded) _durable = null;
+          _liveDraftItems = null;
+          _items = null;
+          if (_traces case final traces?) _previousTraces = traces;
+          _traces = null;
+          _todos = null;
+          _goal = null;
+          return true;
+        }
+
+        for (final raw in event.events) {
+          final e = _compactEvent(raw);
+          _log[e.seq] = e;
+        }
+        _recomputeTitle();
         _logChanged();
         return true;
       case SessionLogEvent():
         // The follow cursor may exceed (or trail) the loaded log after snapshots.
+        final compacted = _compactEvent(event);
         final previousLast = _log.lastKey();
-        final appended = previousLast == null || event.seq > previousLast;
-        final fresh = event.seq > cursor;
-        _log[event.seq] = event;
-        if (fresh) cursor = event.seq;
-        switch (event) {
+        final appended = previousLast == null || compacted.seq > previousLast;
+        final fresh = compacted.seq > cursor;
+        _log[compacted.seq] = compacted;
+        if (fresh) cursor = compacted.seq;
+        switch (compacted) {
           case InboxSplicedEvent() when fresh:
-            _spliceInbox(event);
+            _spliceInbox(compacted);
           case TitleChangedEvent():
-            if (_titleSeq == null || event.seq >= _titleSeq!) {
-              _title = event.title;
-              _titleSeq = event.seq;
+            if (_titleSeq == null || compacted.seq >= _titleSeq!) {
+              _title = compacted.title;
+              _titleSeq = compacted.seq;
             } else if (_log[_titleSeq!] is! TitleChangedEvent) {
               _recomputeTitle();
             }
@@ -516,13 +568,13 @@ class ChatTranscript {
           case TurnEndedEvent():
             _runningOverride = false;
           case AssistantMessageEvent(:final turn, :final step) || AssistantAttemptEvent(:final turn, :final step):
-            _drafts.removeWhere((_, d) => d.turn == turn && d.step == step && d.startedAfterSeq < event.seq);
+            _drafts.removeWhere((_, d) => d.turn == turn && d.step == step && d.startedAfterSeq < compacted.seq);
             _liveDraftItems = null;
             _items = null;
           default:
             break;
         }
-        _logChanged(appended: appended ? event : null);
+        _logChanged(appended: appended ? compacted : null);
         return true;
       case AssistantStreamStarted():
         _drafts[event.attemptId] = _Draft(event.attemptId, event.turn, event.step, event.startedAfterSeq);
@@ -587,7 +639,8 @@ class ChatTranscript {
   void prependHistory(HistoryPage page) {
     hasMoreHistory = page.hasMore;
     if (page.events.isEmpty) return;
-    for (final e in page.events) {
+    for (final raw in page.events) {
+      final e = _compactEvent(raw);
       _log[e.seq] = e;
     }
     _recomputeTitle();
@@ -598,11 +651,15 @@ class ChatTranscript {
   void _recomputeTitle() {
     _title = null;
     _titleSeq = null;
-    for (final e in _log.values) {
+    var seq = _log.lastKey();
+    while (seq != null) {
+      final e = _log[seq];
       if (e is TitleChangedEvent) {
         _title = e.title;
         _titleSeq = e.seq;
+        return;
       }
+      seq = _log.lastKeyBefore(seq);
     }
   }
 
@@ -647,7 +704,7 @@ class _DurableFold {
   static const ChatItem _toolSlotPlaceholder = NoticeChatItem(seq: -1, kind: '', text: '');
 
   final bool showSyntheticUserMessages;
-  final List<ChatItem> _built = [];
+  final _ChunkedChatItemBuffer _built = _ChunkedChatItemBuffer();
   final tools = <String, _ToolBuilder>{};
   final phoneCallsBySeq = <int, _ToolBuilder>{};
   final splitCallIds = <String>{};
@@ -838,7 +895,7 @@ class _DurableFold {
       _dirtyTools.clear();
     }
     if (_dirty || _cachedSnapshot == null) {
-      _cachedSnapshot = _built.isEmpty ? const <ChatItem>[] : List<ChatItem>.unmodifiable(_built);
+      _cachedSnapshot = _built.snapshot();
       _dirty = false;
     }
     return _cachedSnapshot!;
@@ -906,6 +963,87 @@ class _ToolBuilder {
       metaSource: result,
     );
   }
+}
+
+/// Copy-on-write 64-element chunked buffer backing [_DurableFold].
+///
+/// Published snapshots share unmodified 64-item chunks so tail appends and tool
+/// status updates copy at most one 64-element chunk instead of O(N) items.
+final class _ChunkedChatItemBuffer {
+  static const int _shift = 6;
+  static const int _chunkSize = 1 << _shift;
+  static const int _mask = _chunkSize - 1;
+
+  final List<List<ChatItem>> _chunks = <List<ChatItem>>[];
+  final List<bool> _shared = <bool>[];
+  final List<int> _dirtyChunks = <int>[];
+  int _length = 0;
+
+  int get length => _length;
+
+  ChatItem operator [](int index) => _chunks[index >> _shift][index & _mask];
+
+  void operator []=(int index, ChatItem value) {
+    final chunkIndex = index >> _shift;
+    if (_shared[chunkIndex]) {
+      _chunks[chunkIndex] = List<ChatItem>.of(_chunks[chunkIndex], growable: chunkIndex == _chunks.length - 1);
+      _shared[chunkIndex] = false;
+      _dirtyChunks.add(chunkIndex);
+    }
+    _chunks[chunkIndex][index & _mask] = value;
+  }
+
+  void add(ChatItem item) {
+    if (_chunks.isEmpty || _chunks.last.length == _chunkSize) {
+      final chunkIndex = _chunks.length;
+      _chunks.add(<ChatItem>[item]);
+      _shared.add(false);
+      _dirtyChunks.add(chunkIndex);
+    } else {
+      final chunkIndex = _chunks.length - 1;
+      if (_shared[chunkIndex]) {
+        _chunks[chunkIndex] = <ChatItem>[..._chunks[chunkIndex], item];
+        _shared[chunkIndex] = false;
+        _dirtyChunks.add(chunkIndex);
+      } else {
+        _chunks[chunkIndex].add(item);
+      }
+    }
+    _length++;
+  }
+
+  List<ChatItem> snapshot() {
+    if (_length == 0) return const <ChatItem>[];
+    for (final chunkIndex in _dirtyChunks) {
+      _shared[chunkIndex] = true;
+    }
+    _dirtyChunks.clear();
+    return _ChunkedChatItemList(List<List<ChatItem>>.of(_chunks, growable: false), _length);
+  }
+}
+
+final class _ChunkedChatItemList extends ListBase<ChatItem> {
+  _ChunkedChatItemList(this._chunks, this._length);
+
+  final List<List<ChatItem>> _chunks;
+  final int _length;
+
+  @override
+  int get length => _length;
+
+  @override
+  set length(int newLength) => throw UnsupportedError('Cannot change the length of an unmodifiable list');
+
+  @override
+  ChatItem operator [](int index) {
+    if (index < 0 || index >= _length) {
+      throw RangeError.index(index, this);
+    }
+    return _chunks[index >> _ChunkedChatItemBuffer._shift][index & _ChunkedChatItemBuffer._mask];
+  }
+
+  @override
+  void operator []=(int index, ChatItem value) => throw UnsupportedError('Cannot modify an unmodifiable list');
 }
 
 /// Immutable O(1) concatenation view over a durable prefix and live draft suffix.
@@ -1496,7 +1634,7 @@ class _TurnTracer {
         stepStarts[step] = event.time;
         if (step > lastStep) lastStep = step;
       case AssistantAttemptEvent(:final step):
-        final first = _streamBounds(event.data['stream']).first;
+        final first = event.streamBounds.first;
         if (first != null) {
           final known = attemptFirstToken[step];
           if (known == null || first.isBefore(known)) attemptFirstToken[step] = first;
@@ -1505,7 +1643,7 @@ class _TurnTracer {
         (retries[step] ??= []).add(failure?.message ?? '');
       case AssistantMessageEvent(:final step, :final message):
         if (step > lastStep) lastStep = step;
-        final bounds = _streamBounds(event.data['stream']);
+        final bounds = event.streamBounds;
         var first = bounds.first;
         final attempt = attemptFirstToken.remove(step);
         if (attempt != null && (first == null || attempt.isBefore(first))) first = attempt;
@@ -1664,39 +1802,4 @@ class _TurnTracer {
       });
     return List.unmodifiable(sorted);
   }
-}
-
-/// First and last token times of a stored assistant stream (the compact
-/// `AssistantStreamRecord[]` of `assistant/message` / `assistant/attempt`),
-/// without expanding every chunk.
-({DateTime? first, DateTime? last}) _streamBounds(Object? records) {
-  int? first;
-  int? last;
-  void see(int time) {
-    if (first == null || time < first!) first = time;
-    if (last == null || time > last!) last = time;
-  }
-
-  for (final record in asListOrEmpty(records)) {
-    final map = asMapOrEmpty(record);
-    switch (asString(map['type'])) {
-      case 'chunk':
-        final type = asString(asMapOrEmpty(map['chunk'])['type']);
-        if (type == 'text-delta' || type == 'reasoning-delta' || type == 'tool-call-delta') {
-          final time = asInt(map['time']);
-          if (time != null) see(time);
-        }
-      case 'text-chunks' || 'reasoning-chunks' || 'tool-call-chunks':
-        final time0 = asInt(map['time0']);
-        if (time0 == null) break;
-        see(time0);
-        var time = time0;
-        for (final dt in asListOrEmpty(map['dt'])) {
-          time += asInt(dt) ?? 0;
-        }
-        see(time);
-    }
-  }
-  DateTime? at(int? ms) => ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms);
-  return (first: at(first), last: at(last));
 }

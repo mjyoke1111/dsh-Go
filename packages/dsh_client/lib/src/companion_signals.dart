@@ -3,6 +3,8 @@ library;
 
 import 'dart:convert';
 
+import 'json.dart';
+
 const companionSignalKinds = <String>{
   'task.terminal',
   'task.approval_waiting',
@@ -36,7 +38,7 @@ bool companionScalarText(String value, {bool controls = false}) {
 }
 
 bool companionSignalId(Object? value, {int maxBytes = 256}) =>
-    value is String && value.isNotEmpty && companionScalarText(value) && utf8.encode(value).length <= maxBytes;
+    value is String && value.isNotEmpty && companionScalarText(value) && utf8ByteLength(value) <= maxBytes;
 bool companionSignalInteger(Object? value, {int min = 0, int max = _safeMax}) =>
     value is int && value >= min && value <= max;
 bool companionSignalUuid(Object? value) => value is String && _uuid.hasMatch(value);
@@ -86,7 +88,7 @@ final class CompanionSignalV1 {
     if (at == null || !at.isUtc || stamp != at.toIso8601String()) _bad();
     final s = _map(m['source']);
     final p = _map(m['payload']);
-    if (utf8.encode(jsonEncode(p)).length > 1024) _bad();
+    if (utf8ByteLength(jsonEncode(p)) > 1024) _bad();
     final kind = m['kind'] as String;
     if (kind.startsWith('task.') || kind == 'run.result') {
       final extra = kind == 'task.terminal'
@@ -216,7 +218,7 @@ final class CompanionRunEnvelope {
     if (!_keys(m, const ['v', 'id', 'generation', 'source', 'payload']) ||
         m['v'] != 1 ||
         !companionSignalUuid(m['generation']) ||
-        utf8.encode(jsonEncode(m)).length > 1024) {
+        utf8ByteLength(jsonEncode(m)) > 1024) {
       _bad();
     }
     final s = _map(m['source']);

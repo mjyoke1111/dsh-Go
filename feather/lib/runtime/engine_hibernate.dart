@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../core/feather_platform.dart';
 import '../state/hosts_state.dart';
 import '../state/settings_state.dart';
 import 'runtime_controller.dart';
@@ -228,17 +229,21 @@ class EngineHibernateController extends Notifier<bool> {
 
   @override
   bool build() {
-    var initialEnabled = true;
+    final platform = ref.watch(featherPlatformProvider);
+    final supportsAutoHibernate = platform.supportsAndroidLocalRuntime;
+    var initialEnabled = supportsAutoHibernate;
     var initialIsLocal = true;
 
-    try {
-      initialEnabled = ref.read(autoHibernatePreferenceProvider);
-      ref.listen<bool>(
-        autoHibernatePreferenceProvider,
-        (_, next) => _scheduler.setEnabled(next),
-      );
-    } on Object {
-      // Allows isolated tests without overriding SharedPreferences.
+    if (supportsAutoHibernate) {
+      try {
+        initialEnabled = ref.read(autoHibernatePreferenceProvider);
+        ref.listen<bool>(
+          autoHibernatePreferenceProvider,
+          (_, next) => _scheduler.setEnabled(next),
+        );
+      } on Object {
+        // Allows isolated tests without overriding SharedPreferences.
+      }
     }
 
     try {
@@ -296,7 +301,10 @@ class EngineHibernateController extends Notifier<bool> {
 
   Future<void> wakeIfHibernated() => _scheduler.wakeIfHibernated();
 
-  void setEnabled(bool enabled) => _scheduler.setEnabled(enabled);
+  void setEnabled(bool enabled) {
+    if (!ref.read(featherPlatformProvider).supportsAndroidLocalRuntime) return;
+    _scheduler.setEnabled(enabled);
+  }
 }
 
 final engineHibernatedProvider = NotifierProvider<EngineHibernateController, bool>(

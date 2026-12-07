@@ -20,7 +20,6 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'binary_response.dart';
@@ -30,6 +29,7 @@ import 'json.dart';
 import 'mux.dart';
 import 'rpc.dart';
 import 'rpc_envelope.dart';
+import 'worker_isolate.dart';
 
 /// Transport for one Host. Implementations must be safe to call
 /// concurrently; [DshMux] calls [openLink] again after every link loss.
@@ -345,27 +345,18 @@ FutureOr<Object?> _decodeMuxFrame(Object? data) {
   return _decodeJsonText(data);
 }
 
-const _largeJson = 96 * 1024;
-final _utf8Json = const Utf8Decoder(allowMalformed: true).fuse(json.decoder);
-
-Object? _parseJsonBody(List<int> bytes) {
-  try {
-    return _utf8Json.convert(bytes);
-  } on FormatException {
-    return null;
-  }
-}
+const _largeJson = 48 * 1024;
 
 /// Decodes an HTTP JSON body directly from UTF-8 bytes without an intermediate
-/// UI-thread String; large payloads run in a worker isolate.
+/// UI-thread String; large payloads run on the persistent decoder worker.
 FutureOr<Object?> _decodeJsonBody(Uint8List bytes) {
-  if (bytes.length < _largeJson) return _parseJsonBody(bytes);
-  return Isolate.run(() => _parseJsonBody(bytes), debugName: 'dsh-large-json');
+  if (bytes.length < _largeJson) return tryDecodeUtf8Json(bytes);
+  return DshDecoderWorker.shared.decodeJsonBytes(bytes);
 }
 
 /// Large JSON (follow snapshots, HTTP results with images) must not block
 /// input while decoding; small texts stay synchronous.
 FutureOr<Object?> _decodeJsonText(String text) {
   if (text.length < _largeJson) return tryDecodeJson(text);
-  return Isolate.run(() => tryDecodeJson(text), debugName: 'dsh-large-json');
+  return DshDecoderWorker.shared.decodeJsonText(text);
 }

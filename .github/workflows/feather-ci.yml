@@ -1,4 +1,4 @@
-# Fast parallel CI & SemVer 2.0.0 release workflow for DSH Feather v2 (`feather/`).
+# Fast parallel CI & SemVer 2.0.0 release workflow for DSH Feather (`feather/`).
 name: DSH Feather CI & Release
 
 on:
@@ -9,6 +9,14 @@ on:
       - 'packages/dsh_client/**'
       - 'packages/dartssh2/**'
       - 'tooling/build-feather.sh'
+      - 'tooling/build_number.py'
+      - 'tooling/check_feather_contract.py'
+      - 'tooling/ensure-android-ndk.sh'
+      - 'tooling/recompress_apk_zopfli.py'
+      - 'runtime/boot/**'
+      - 'runtime/direct/**'
+      - 'runtime/patches/**'
+      - 'runtime/tests/**'
       - '.github/workflows/feather-ci.yml'
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+*'
@@ -18,6 +26,14 @@ on:
       - 'packages/dsh_client/**'
       - 'packages/dartssh2/**'
       - 'tooling/build-feather.sh'
+      - 'tooling/build_number.py'
+      - 'tooling/check_feather_contract.py'
+      - 'tooling/ensure-android-ndk.sh'
+      - 'tooling/recompress_apk_zopfli.py'
+      - 'runtime/boot/**'
+      - 'runtime/direct/**'
+      - 'runtime/patches/**'
+      - 'runtime/tests/**'
       - '.github/workflows/feather-ci.yml'
   workflow_dispatch:
     inputs:
@@ -68,75 +84,15 @@ jobs:
             feather-pub-cache-v2-${{ env.FLUTTER_VERSION }}-
 
       - name: Verify Feather version & Dart/Kotlin runtime contract sync
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import pathlib, re, sys
-
-          root = pathlib.Path(".")
-          pubspec = (root / "feather/pubspec.yaml").read_text(encoding="utf-8")
-          m_pub = re.search(r"^version:\s*([^+\s]+)", pubspec, re.MULTILINE)
-          assert m_pub, "Failed to parse version from feather/pubspec.yaml"
-          pub_ver = m_pub.group(1)
-
-          updater = (root / "feather/lib/state/update_checker.dart").read_text(encoding="utf-8")
-          m_app = re.search(r"const\s+String\s+kFeatherAppVersion\s*=\s*'([^']+)'", updater)
-          assert m_app, "Failed to parse kFeatherAppVersion from feather/lib/state/update_checker.dart"
-          app_ver = m_app.group(1)
-          assert app_ver == pub_ver, (
-              f"Version mismatch: kFeatherAppVersion={app_ver!r} != feather/pubspec.yaml version={pub_ver!r}"
-          )
-          print(f"VERSION_SYNC=PASS (v{pub_ver})")
-
-          dart_src = (root / "feather/lib/core/runtime_contract.dart").read_text(encoding="utf-8")
-          kt_src = (
-              root
-              / "feather/android/app/src/main/kotlin/io/github/mjyoke1111/dsh_feather/runtime/FeatherRuntimeDownloader.kt"
-          ).read_text(encoding="utf-8")
-
-          pairs = [
-              ("releaseTag", "RELEASE_TAG", "str"),
-              ("runtimeVersion", "RUNTIME_VERSION", "str"),
-              ("dshVersion", "DSH_VERSION", "str"),
-              ("nodeVersion", "NODE_VERSION", "str"),
-              ("manifestUrl", "MANIFEST_URL", "str"),
-              ("manifestSha256", "MANIFEST_SHA256", "str"),
-              ("rootfsUrl", "ROOTFS_URL", "str"),
-              ("rootfsSha256", "ROOTFS_SHA256", "str"),
-              ("rootfsSizeBytes", "ROOTFS_SIZE_BYTES", "int"),
-              ("baseSizeBytes", "BASE_SIZE_BYTES", "int"),
-              ("engineUrl", "ENGINE_URL", "str"),
-              ("engineSha256", "ENGINE_SHA256", "str"),
-              ("engineSizeBytes", "ENGINE_SIZE_BYTES", "int"),
-          ]
-          values = {}
-          for dart_name, kt_name, kind in pairs:
-              if kind == "str":
-                  md = re.search(rf"static\s+const\s+String\s+{dart_name}\s*=\s*'([^']+)'", dart_src)
-                  mk = re.search(rf'const\s+val\s+{kt_name}\s*=\s*"([^"]+)"', kt_src)
-              else:
-                  md = re.search(rf"static\s+const\s+int\s+{dart_name}\s*=\s*([0-9_]+)", dart_src)
-                  mk = re.search(rf"const\s+val\s+{kt_name}\s*=\s*([0-9_]+)L?", kt_src)
-              assert md, f"Missing {dart_name} in feather/lib/core/runtime_contract.dart"
-              assert mk, f"Missing {kt_name} in FeatherRuntimeDownloader.kt"
-              dv = md.group(1).replace("_", "")
-              kv = mk.group(1).replace("_", "")
-              assert dv == kv, (
-                  f"Runtime contract mismatch for {dart_name}/{kt_name}: Dart={dv!r} != Kotlin={kv!r}"
-              )
-              values[dart_name] = dv
-          assert int(values["rootfsSizeBytes"]) == int(values["baseSizeBytes"]) + int(values["engineSizeBytes"]), (
-              f"Schema-2 size invariant failed: rootfsSizeBytes={values['rootfsSizeBytes']} != "
-              f"baseSizeBytes ({values['baseSizeBytes']}) + engineSizeBytes ({values['engineSizeBytes']})"
-          )
-          print(f"RUNTIME_CONTRACT_SYNC=PASS ({len(pairs)} Schema-2 constants verified)")
-          PY
+        run: python3 tooling/check_feather_contract.py
 
       - name: Flutter pub get, analyze & unit/widget tests (feather/)
         working-directory: feather
         run: |
           set -euo pipefail
           flutter pub get
+          # TODO: enable strict format gate (`dart format --output=none --set-exit-if-changed lib`)
+          # once all v3.0.0 Dart tracks finish formatting.
           flutter analyze
           flutter test --reporter expanded
 
@@ -189,8 +145,106 @@ jobs:
         run: |
           set -euo pipefail
           dart pub get
-          dart analyze lib/src/ssh_keepalive.dart lib/src/ssh_client.dart lib/src/ssh_transport.dart lib/src/ssh_channel.dart lib/src/forward/ssh_forward.dart lib/src/utils/chunk_buffer.dart lib/src/utils/fast_aes_gcm.dart lib/src/utils/openssh_chacha20_poly1305.dart lib/src/utils/list.dart test/src/ssh_keepalive_test.dart test/src/fast_aead_and_buffer_test.dart
+          analyze_files=(
+            lib/src/ssh_keepalive.dart
+            lib/src/ssh_client.dart
+            lib/src/ssh_transport.dart
+            lib/src/ssh_channel.dart
+            lib/src/forward/ssh_forward.dart
+            lib/src/socket/ssh_socket_io.dart
+            lib/src/utils/chunk_buffer.dart
+            lib/src/utils/fast_aes_gcm.dart
+            lib/src/utils/openssh_chacha20_poly1305.dart
+            lib/src/utils/list.dart
+            lib/src/utils/stream.dart
+            test/src/ssh_keepalive_test.dart
+            test/src/ssh_channel_test.dart
+            test/src/fast_aead_and_buffer_test.dart
+          )
+          shopt -s nullglob
+          for f in lib/src/utils/native_crypto*.dart test/src/*native_crypto*.dart; do
+            analyze_files+=("$f")
+          done
+          shopt -u nullglob
+          dart analyze "${analyze_files[@]}"
           dart test --reporter compact
+
+  node-runtime-verify:
+    if: github.repository != 'ccch1mneyyy/dsh-Go'
+    name: Node Runtime, Patch Pins & Native Crypto Verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Verify runtime patch pins & tooling Python tests
+        run: |
+          set -euo pipefail
+          python3 -m unittest \
+            tooling/test_build_apk_runtime.py \
+            tooling/test_check_apk_jni.py \
+            tooling/test_recompress_apk_zopfli.py \
+            tooling/test_prune_flutter_assets.py \
+            runtime/tests/test_direct_inventory.py
+          python3 - <<'PY'
+          import importlib.util, json
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location("rtbuild", Path("runtime/lib/rtbuild.py"))
+          rtbuild = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(rtbuild)
+
+          patches_dir = Path("runtime/patches")
+          pins = json.loads((patches_dir / "pins.json").read_text(encoding="utf-8"))
+          for target in ("android", "ohos"):
+              names, _ = rtbuild.select_dsh_patches(pins, str(patches_dir), target)
+              chain = {}
+              for name in names:
+                  want = pins["patches"].get(name, {}).get("0.2.2-rc.1")
+                  assert want is not None, f"{name} missing 0.2.2-rc.1 pin for {target}"
+                  parsed = rtbuild.parse_unified_diff((patches_dir / name).read_text(encoding="utf-8"))
+                  assert sorted(want) == sorted(rel for rel, _ in parsed), f"{name}: diff/pin file path mismatch"
+                  for rel, pin in want.items():
+                      if rel in chain:
+                          assert chain[rel][-1] == pin["before"], f"{name}: broken hash chain for {rel} ({target})"
+                      chain.setdefault(rel, [pin["before"]]).append(pin["after"])
+              print(f"PATCH_PINS_AUDIT=PASS (target={target}, {len(names)} patches)")
+          PY
+
+      - name: Run standalone Node runtime tests
+        run: |
+          set -euo pipefail
+          node --test \
+            runtime/tests/boot-cache.test.mjs \
+            runtime/tests/direct-dns-addrconfig.test.mjs \
+            runtime/tests/direct/dns.test.mjs \
+            runtime/tests/direct/modules.test.mjs \
+            runtime/tests/direct/process-environment.test.mjs
+
+      - name: Run native C crypto tests (ASan + UBSan + LSan)
+        working-directory: feather/android/app/src/main/cpp
+        run: |
+          set -euo pipefail
+          if [ -f feather_crypto.c ] && [ -f feather_crypto_test.c ]; then
+            gcc -std=c11 -O1 -g -fsanitize=address,undefined,leak -fno-omit-frame-pointer \
+              -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DZSTD_DISABLE_ASM=1 \
+              -c zstddeclib.c -o "$RUNNER_TEMP/zstddeclib.o"
+            gcc -std=c11 -O1 -g -fsanitize=address,undefined,leak -fno-omit-frame-pointer \
+              -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DZSTD_DISABLE_ASM=1 \
+              -Wall -Wextra -Werror \
+              feather_extract.c feather_crypto.c feather_crypto_test.c "$RUNNER_TEMP/zstddeclib.o" \
+              -lpthread -o "$RUNNER_TEMP/feather_crypto_test"
+            ASAN_OPTIONS=detect_leaks=1 "$RUNNER_TEMP/feather_crypto_test"
+            rm -f "$RUNNER_TEMP/zstddeclib.o" "$RUNNER_TEMP/feather_crypto_test"
+          else
+            echo "feather_crypto_test.c not present yet; skipping."
+          fi
 
   kotlin-verify:
     if: github.repository != 'ccch1mneyyy/dsh-Go'
@@ -227,33 +281,7 @@ jobs:
           cache-read-only: false
 
       - name: Ensure Android NDK & CMake are installed for Gradle configuration
-        run: |
-          set -euo pipefail
-          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER="$(command -v sdkmanager)"
-          fi
-          GRADLE_EXT=$(find "$FLUTTER_ROOT/packages/flutter_tools/gradle/src/main" -name 'FlutterExtension.*' -print -quit || true)
-          FLUTTER_NDK=""
-          if [ -n "$GRADLE_EXT" ]; then
-            FLUTTER_NDK=$(grep -oE 'ndkVersion[^"]*"[0-9.]+"' "$GRADLE_EXT" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
-          fi
-          PINNED_NDK=$(grep -oE 'ndkVersion[[:space:]]*=[[:space:]]*"[0-9.]+"' feather/android/app/build.gradle.kts | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
-          TARGET_NDK="${PINNED_NDK:-${FLUTTER_NDK:-${ANDROID_NDK_VERSION}}}"
-          echo "Resolved Android NDK version: ${TARGET_NDK} (CMake ${ANDROID_CMAKE_VERSION})"
-          pkgs=()
-          if [ ! -f "${ANDROID_HOME}/ndk/${TARGET_NDK}/source.properties" ]; then
-            pkgs+=("ndk;${TARGET_NDK}")
-          fi
-          if [ ! -x "${ANDROID_HOME}/cmake/${ANDROID_CMAKE_VERSION}/bin/cmake" ]; then
-            pkgs+=("cmake;${ANDROID_CMAKE_VERSION}")
-          fi
-          if [ "${#pkgs[@]}" -gt 0 ]; then
-            yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
-            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "${pkgs[@]}"
-          else
-            echo "Android NDK ${TARGET_NDK} and CMake ${ANDROID_CMAKE_VERSION} already present."
-          fi
+        run: bash tooling/ensure-android-ndk.sh
 
       - name: Prepare Flutter plugin metadata & local.properties
         working-directory: feather
@@ -413,34 +441,15 @@ jobs:
             echo "No release signing secrets configured for non-release CI build; using debug signing fallback."
           fi
 
-      - name: Ensure Android NDK & CMake are installed for native libfeather_extract.so
+      - name: Install advancecomp (advzip) for Zopfli APK recompression
+        if: steps.signing.outputs.mode == 'persistent-release-keystore'
         run: |
           set -euo pipefail
-          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER="$(command -v sdkmanager)"
-          fi
-          GRADLE_EXT=$(find "$FLUTTER_ROOT/packages/flutter_tools/gradle/src/main" -name 'FlutterExtension.*' -print -quit || true)
-          FLUTTER_NDK=""
-          if [ -n "$GRADLE_EXT" ]; then
-            FLUTTER_NDK=$(grep -oE 'ndkVersion[^"]*"[0-9.]+"' "$GRADLE_EXT" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
-          fi
-          PINNED_NDK=$(grep -oE 'ndkVersion[[:space:]]*=[[:space:]]*"[0-9.]+"' feather/android/app/build.gradle.kts | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
-          TARGET_NDK="${PINNED_NDK:-${FLUTTER_NDK:-${ANDROID_NDK_VERSION}}}"
-          echo "Resolved Android NDK version: ${TARGET_NDK} (CMake ${ANDROID_CMAKE_VERSION})"
-          pkgs=()
-          if [ ! -f "${ANDROID_HOME}/ndk/${TARGET_NDK}/source.properties" ]; then
-            pkgs+=("ndk;${TARGET_NDK}")
-          fi
-          if [ ! -x "${ANDROID_HOME}/cmake/${ANDROID_CMAKE_VERSION}/bin/cmake" ]; then
-            pkgs+=("cmake;${ANDROID_CMAKE_VERSION}")
-          fi
-          if [ "${#pkgs[@]}" -gt 0 ]; then
-            yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
-            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "${pkgs[@]}"
-          else
-            echo "Android NDK ${TARGET_NDK} and CMake ${ANDROID_CMAKE_VERSION} already present."
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends advancecomp
+
+      - name: Ensure Android NDK & CMake are installed for native libfeather_extract.so
+        run: bash tooling/ensure-android-ndk.sh
 
       - name: Prepare Gradle wrapper for Flutter release build
         working-directory: feather/android
@@ -496,8 +505,241 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  build-linux:
+    if: github.repository == 'mjyoke1111/dsh-Go'
+    name: Build & Smoke-Test Linux x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux desktop GTK & Xvfb dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev \
+            libsecret-1-dev libjsoncpp-dev xvfb
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Cache Dart & Flutter pub packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pub-cache
+          key: feather-pub-cache-linux-${{ env.FLUTTER_VERSION }}-${{ hashFiles('feather/pubspec.yaml', 'packages/dsh_client/pubspec.yaml', 'packages/dartssh2/pubspec.yaml') }}
+          restore-keys: |
+            feather-pub-cache-linux-${{ env.FLUTTER_VERSION }}-
+
+      - name: Build Linux release bundle, verify ldd & Xvfb smoke test
+        working-directory: feather
+        run: |
+          set -euo pipefail
+          test -d linux || { echo "::error::feather/linux platform runner is missing" >&2; exit 1; }
+          flutter config --enable-linux-desktop
+          flutter pub get
+          flutter build linux --release
+          bundle="build/linux/x64/release/bundle"
+          bin="$bundle/dsh_feather"
+          test -x "$bin"
+          ldd_out="$(ldd "$bin")"
+          echo "$ldd_out"
+          if printf '%s\n' "$ldd_out" | grep -q "not found"; then
+            echo "::error::Missing shared library dependency in Linux bundle" >&2
+            exit 1
+          fi
+          set +e
+          xvfb-run -a timeout 5s "$bin" >/tmp/feather-linux-smoke.log 2>&1
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
+            cat /tmp/feather-linux-smoke.log || true
+            echo "::error::Linux Xvfb smoke launch failed with exit code $rc" >&2
+            exit 1
+          fi
+          echo "LINUX_SMOKE=PASS (exit=$rc)"
+
+      - name: Package Linux release archive
+        run: |
+          set -euo pipefail
+          pub_ver=$(sed -n 's/^version:[[:space:]]*\([^+[:space:]]*\).*/\1/p' feather/pubspec.yaml | head -n1)
+          mkdir -p dist-linux
+          archive="dsh-feather-v${pub_ver}-linux-x64.tar.gz"
+          tar -C feather/build/linux/x64/release/bundle -czf "dist-linux/$archive" .
+          (cd dist-linux && sha256sum "$archive" > SHA256SUMS.txt)
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-feather-linux-x64
+          path: |
+            dist-linux/dsh-feather-v*-linux-x64.tar.gz
+            dist-linux/SHA256SUMS.txt
+          retention-days: 14
+          if-no-files-found: error
+
+  build-macos:
+    if: github.repository == 'mjyoke1111/dsh-Go'
+    name: Build macOS Release
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Cache Dart & Flutter pub packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pub-cache
+          key: feather-pub-cache-macos-${{ env.FLUTTER_VERSION }}-${{ hashFiles('feather/pubspec.yaml', 'packages/dsh_client/pubspec.yaml', 'packages/dartssh2/pubspec.yaml') }}
+          restore-keys: |
+            feather-pub-cache-macos-${{ env.FLUTTER_VERSION }}-
+
+      - name: Build macOS release app
+        working-directory: feather
+        run: |
+          set -euo pipefail
+          test -d macos || { echo "::error::feather/macos platform runner is missing" >&2; exit 1; }
+          flutter config --enable-macos-desktop
+          flutter pub get
+          flutter build macos --release
+
+      - name: Package macOS release archive
+        run: |
+          set -euo pipefail
+          pub_ver=$(sed -n 's/^version:[[:space:]]*\([^+[:space:]]*\).*/\1/p' feather/pubspec.yaml | head -n1)
+          mkdir -p dist-macos
+          archive="dsh-feather-v${pub_ver}-macos.zip"
+          app_dir="$(find feather/build/macos/Build/Products/Release -maxdepth 1 -name '*.app' -print -quit)"
+          test -d "$app_dir"
+          ditto -c -k --sequesterRsrc --keepParent "$app_dir" "dist-macos/$archive"
+          (cd dist-macos && shasum -a 256 "$archive" > SHA256SUMS.txt)
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-feather-macos
+          path: |
+            dist-macos/dsh-feather-v*-macos.zip
+            dist-macos/SHA256SUMS.txt
+          retention-days: 14
+          if-no-files-found: error
+
+  build-windows:
+    if: github.repository == 'mjyoke1111/dsh-Go'
+    name: Build Windows x64 Release
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Build Windows release bundle
+        working-directory: feather
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path windows)) { throw 'feather/windows platform runner is missing' }
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter build windows --release
+
+      - name: Package Windows release archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pubVer = (Select-String -Path feather/pubspec.yaml -Pattern '^version:\s*([^+\s]+)').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
+          $archive = "dsh-feather-v$pubVer-windows-x64.zip"
+          Compress-Archive -Path "feather/build/windows/x64/runner/Release/*" -DestinationPath "dist-windows/$archive" -Force
+          $hash = (Get-FileHash -Path "dist-windows/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Out-File -FilePath "dist-windows/SHA256SUMS.txt" -Encoding ascii
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-feather-windows-x64
+          path: |
+            dist-windows/dsh-feather-v*-windows-x64.zip
+            dist-windows/SHA256SUMS.txt
+          retention-days: 14
+          if-no-files-found: error
+
+  build-ios-unsigned:
+    if: github.repository == 'mjyoke1111/dsh-Go'
+    name: Build iOS Release (Unsigned)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Cache Dart & Flutter pub packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pub-cache
+          key: feather-pub-cache-ios-${{ env.FLUTTER_VERSION }}-${{ hashFiles('feather/pubspec.yaml', 'packages/dsh_client/pubspec.yaml', 'packages/dartssh2/pubspec.yaml') }}
+          restore-keys: |
+            feather-pub-cache-ios-${{ env.FLUTTER_VERSION }}-
+
+      - name: Build unsigned iOS release app
+        working-directory: feather
+        run: |
+          set -euo pipefail
+          test -d ios || { echo "::error::feather/ios platform runner is missing" >&2; exit 1; }
+          flutter pub get
+          flutter build ios --release --no-codesign
+
+      - name: Package unsigned iOS archive
+        run: |
+          set -euo pipefail
+          pub_ver=$(sed -n 's/^version:[[:space:]]*\([^+[:space:]]*\).*/\1/p' feather/pubspec.yaml | head -n1)
+          mkdir -p dist-ios
+          archive="dsh-feather-v${pub_ver}-ios-unsigned.zip"
+          app_dir="feather/build/ios/iphoneos/Runner.app"
+          test -d "$app_dir"
+          ditto -c -k --sequesterRsrc --keepParent "$app_dir" "dist-ios/$archive"
+          (cd dist-ios && shasum -a 256 "$archive" > SHA256SUMS.txt)
+
+      - name: Upload unsigned iOS artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-feather-ios-unsigned
+          path: |
+            dist-ios/dsh-feather-v*-ios-unsigned.zip
+            dist-ios/SHA256SUMS.txt
+          retention-days: 14
+          if-no-files-found: error
+
   release:
-    needs: [dart-verify, kotlin-verify, build-apk]
+    needs: [dart-verify, kotlin-verify, node-runtime-verify, build-apk]
     if: >-
       github.repository != 'ccch1mneyyy/dsh-Go' &&
       (startsWith(github.ref, 'refs/tags/v') ||

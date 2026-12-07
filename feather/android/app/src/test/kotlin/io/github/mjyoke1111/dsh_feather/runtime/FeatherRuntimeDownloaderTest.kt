@@ -47,7 +47,7 @@ class FeatherRuntimeDownloaderTest {
 
     @After
     fun tearDown() {
-        tempDir.deleteRecursively()
+        FeatherRuntimeDownloader.deleteRecursivelySafely(tempDir)
     }
 
     @Test

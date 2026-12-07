@@ -10,6 +10,7 @@ import 'dart:typed_data';
 import 'carrier.dart';
 import 'connection.dart';
 import 'errors.dart';
+import 'json.dart';
 import 'models.dart';
 import 'session_api.dart';
 
@@ -271,7 +272,7 @@ extension CompanionAuxiliaryApi on DshClient {
     Map<String, Object?>? map;
     if (response.contentType == 'application/json') {
       try {
-        map = _map(jsonDecode(utf8.decode(response.body)));
+        map = _map(strictUtf8JsonDecoder.convert(response.body));
       } on FormatException {
         throw const DshProtocolException('invalid auxiliary capability JSON');
       }
@@ -359,7 +360,7 @@ extension CompanionAuxiliaryApi on DshClient {
     Map<String, Object?>? map;
     if (response.contentType == 'application/json') {
       try {
-        map = _map(jsonDecode(utf8.decode(response.body)));
+        map = _map(strictUtf8JsonDecoder.convert(response.body));
       } on FormatException {
         throw const DshProtocolException('invalid screen capability JSON');
       }
@@ -542,7 +543,7 @@ extension CompanionAuxiliaryApi on DshClient {
     if (!_id(requestId) ||
         !_text(system) ||
         !_text(input) ||
-        utf8.encode(system).length + utf8.encode(input).length > _maxInputBytes ||
+        utf8ByteLength(system) + utf8ByteLength(input) > _maxInputBytes ||
         maxTokens < 1 ||
         maxTokens > 3000 ||
         headerTimeout <= Duration.zero ||
@@ -621,7 +622,7 @@ Future<CompanionAuxiliaryResult> _postAuxiliary(
     if (response.statusCode != 200) {
       final bytes = await _boundedBytes(response.body, 16384);
       if (response.contentType == 'application/json') {
-        final map = _map(jsonDecode(utf8.decode(bytes)));
+        final map = _map(strictUtf8JsonDecoder.convert(bytes));
         final error = _map(map?['error']);
         final code = error?['code'];
         // These refer to an earlier request/generation. Even a malformed
@@ -654,9 +655,7 @@ Future<CompanionAuxiliaryResult> _postAuxiliary(
       );
     }
     if (response.contentType != 'application/x-ndjson') _protocol();
-    await for (final line in _lines(response.body)) {
-      final frame = _map(jsonDecode(line));
-      if (frame == null) _protocol();
+    await for (final frame in _frames(response.body)) {
       final result = receipt.add(frame);
       if (result != null) return result;
     }
@@ -720,7 +719,7 @@ class _Receipt {
     } else if (type == 'text') {
       final text = frame['text'];
       if (text is! String) _protocol();
-      _outputBytes += utf8.encode(text).length;
+      _outputBytes += utf8ByteLength(text);
       if (_outputBytes > _maxInputBytes) _protocol();
       _textOutput.write(text);
     } else if (type == 'usage') {
@@ -738,7 +737,7 @@ class _Receipt {
     } else if (type == 'runtime-usage') {
       final value = _map(frame['usage']);
       if (frame['semantics'] != 'runtime-normalized' || value == null) _protocol();
-      _normalizedBytes += utf8.encode(jsonEncode(value)).length;
+      _normalizedBytes += utf8ByteLength(jsonEncode(value));
       if (_normalizedBytes > _maxInputBytes) _protocol();
       _normalizedUsage.add(value);
     } else if (type == 'finish') {
@@ -941,7 +940,7 @@ Map<String, Object?>? _agentMessage(Object? value, String provider, String model
       !_agentSource(message['source']) ||
       !const {'end_turn', 'tool_use'}.contains(message['stopReason']) ||
       !_agentBlocks(message['content'], 'assistant') ||
-      utf8.encode(jsonEncode(message)).length > _maxInputBytes) {
+      utf8ByteLength(jsonEncode(message)) > _maxInputBytes) {
     return null;
   }
   final source = _map(message['source'])!;
@@ -964,7 +963,7 @@ Future<Uint8List> _boundedBytes(Stream<Uint8List> body, int limit) async {
   return result.takeBytes();
 }
 
-Stream<String> _lines(Stream<Uint8List> body) async* {
+Stream<Map<String, Object?>> _frames(Stream<Uint8List> body) async* {
   final pending = BytesBuilder(copy: false);
   var total = 0;
   await for (final chunk in body) {
@@ -973,18 +972,36 @@ Stream<String> _lines(Stream<Uint8List> body) async* {
     var start = 0;
     for (var i = 0; i < chunk.length; i++) {
       if (chunk[i] != 10) continue;
-      if (pending.length + i - start > _maxLineBytes) _protocol();
-      pending.add(chunk.sublist(start, i));
-      final line = utf8.decode(pending.takeBytes());
-      if (line.trim().isNotEmpty) yield line;
+      if (pending.isEmpty) {
+        if (i - start > _maxLineBytes) _protocol();
+        if (!isAsciiBlankBytes(chunk, start, i)) {
+          final frame = _map(strictUtf8JsonDecoder.convert(Uint8List.sublistView(chunk, start, i)));
+          if (frame == null) _protocol();
+          yield frame;
+        }
+      } else {
+        if (pending.length + i - start > _maxLineBytes) _protocol();
+        if (i > start) pending.add(Uint8List.sublistView(chunk, start, i));
+        final bytes = pending.takeBytes();
+        if (!isAsciiBlankBytes(bytes)) {
+          final frame = _map(strictUtf8JsonDecoder.convert(bytes));
+          if (frame == null) _protocol();
+          yield frame;
+        }
+      }
       start = i + 1;
     }
-    if (pending.length + chunk.length - start > _maxLineBytes) _protocol();
-    pending.add(chunk.sublist(start));
+    if (start < chunk.length) {
+      if (pending.length + chunk.length - start > _maxLineBytes) _protocol();
+      pending.add(Uint8List.sublistView(chunk, start));
+    }
   }
   // A cut-off final JSON object is not a terminal NDJSON receipt.
   if (pending.isNotEmpty) _protocol();
 }
+
+final RegExp _auxIdControlPattern = RegExp(r'[\x00-\x1f\x7f]');
+final RegExp _auxTextControlPattern = RegExp(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]');
 
 Map<String, Object?>? _map(Object? value) => value is Map<String, Object?> ? value : null;
 bool _count(Object? value) => value is int && value >= 0 && value <= _maxSafe;
@@ -993,10 +1010,10 @@ bool _id(Object? value) =>
     value is String &&
     value.isNotEmpty &&
     value.runes.length <= 128 &&
-    !RegExp(r'[\x00-\x1f\x7f]').hasMatch(value) &&
+    !_auxIdControlPattern.hasMatch(value) &&
     _unicode(value);
 bool _text(String value) =>
-    value.trim().isNotEmpty && !RegExp(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]').hasMatch(value) && _unicode(value);
+    value.trim().isNotEmpty && !_auxTextControlPattern.hasMatch(value) && _unicode(value);
 
 bool _unicode(String value) {
   for (var i = 0; i < value.length; i++) {

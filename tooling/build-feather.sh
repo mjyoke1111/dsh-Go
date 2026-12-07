@@ -9,6 +9,7 @@
 #   bash tooling/build-feather.sh --max-apk-mb 13.0    # override release APK size budget in MiB (default: 13.0)
 #   bash tooling/build-feather.sh --summary-md out.md  # write Markdown APK breakdown table for CI step summaries
 #   bash tooling/build-feather.sh --no-split-debug-info # disable --obfuscate and --split-debug-info
+#   bash tooling/build-feather.sh --no-zopfli           # skip optional advzip Zopfli APK recompression
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,6 +20,7 @@ SKIP_ANALYZE=0
 SKIP_TESTS=0
 STRICT=0
 SPLIT_DEBUG=1
+ZOPFLI=1
 MAX_APK_MB="13.0"
 OUT_DIR=""
 SUMMARY_MD=""
@@ -34,9 +36,10 @@ Options:
   --skip-pub-get          Skip `flutter pub get` (passes `--no-pub` to build)
   --skip-analyze          Skip `flutter analyze`
   --skip-tests            Skip Flutter and Kotlin unit/widget test suites
-  --strict                Hard-fail if `aapt2`, `apksigner`, or Gradle is missing
+  --strict                Hard-fail if `aapt2`, `apksigner`, Gradle, or Linux host-JNI is missing
   --max-apk-mb <N>        Maximum allowed APK size in MiB (default: 13.0)
   --no-split-debug-info   Disable `--obfuscate` and `--split-debug-info`
+  --no-zopfli             Skip optional Zopfli (`advzip`) APK recompression
   --out <dir>             Copy release APK + SHA256SUMS.txt into <dir>
   --summary-md <path>     Write Markdown APK size breakdown table to <path>
   -h, --help              Show this help message
@@ -50,6 +53,7 @@ while [[ $# -gt 0 ]]; do
     --skip-tests) SKIP_TESTS=1; shift ;;
     --strict) STRICT=1; shift ;;
     --no-split-debug-info) SPLIT_DEBUG=0; shift ;;
+    --no-zopfli) ZOPFLI=0; shift ;;
     --max-apk-mb)
       if [[ $# -lt 2 || -z "${2:-}" ]]; then
         echo "Error: --max-apk-mb requires a positive numeric argument" >&2
@@ -92,76 +96,10 @@ if [[ -z "$PUB_VER" ]]; then
   exit 1
 fi
 
-BUILD_NUMBER="$(python3 -c '
-from datetime import datetime, timedelta, timezone
-t = datetime.now(timezone(timedelta(hours=8)))
-print((t.year - 2026) * 100_000_000 + t.month * 1_000_000 + t.day * 10_000 + t.hour * 100 + t.minute)
-')"
+BUILD_NUMBER="$(python3 "$ROOT/tooling/build_number.py")"
 
 # Verify Dart/Kotlin version and runtime contract constants stay in sync.
-python3 - "$ROOT" "$PUB_VER" <<'PY'
-import pathlib, re, sys
-
-root = pathlib.Path(sys.argv[1])
-pub_ver = sys.argv[2]
-
-updater_path = root / "feather/lib/state/update_checker.dart"
-updater_src = updater_path.read_text(encoding="utf-8")
-m_app = re.search(r"const\s+String\s+kFeatherAppVersion\s*=\s*'([^']+)'", updater_src)
-if not m_app:
-    sys.exit(f"Failed to parse kFeatherAppVersion from {updater_path}")
-if m_app.group(1) != pub_ver:
-    sys.exit(
-        f"Version mismatch: kFeatherAppVersion={m_app.group(1)!r} != feather/pubspec.yaml version={pub_ver!r}"
-    )
-
-dart_contract = (root / "feather/lib/core/runtime_contract.dart").read_text(encoding="utf-8")
-kt_downloader = (
-    root
-    / "feather/android/app/src/main/kotlin/io/github/mjyoke1111/dsh_feather/runtime/FeatherRuntimeDownloader.kt"
-).read_text(encoding="utf-8")
-
-pairs = [
-    ("releaseTag", "RELEASE_TAG", "str"),
-    ("runtimeVersion", "RUNTIME_VERSION", "str"),
-    ("dshVersion", "DSH_VERSION", "str"),
-    ("nodeVersion", "NODE_VERSION", "str"),
-    ("manifestUrl", "MANIFEST_URL", "str"),
-    ("manifestSha256", "MANIFEST_SHA256", "str"),
-    ("rootfsUrl", "ROOTFS_URL", "str"),
-    ("rootfsSha256", "ROOTFS_SHA256", "str"),
-    ("rootfsSizeBytes", "ROOTFS_SIZE_BYTES", "int"),
-    ("baseSizeBytes", "BASE_SIZE_BYTES", "int"),
-    ("engineUrl", "ENGINE_URL", "str"),
-    ("engineSha256", "ENGINE_SHA256", "str"),
-    ("engineSizeBytes", "ENGINE_SIZE_BYTES", "int"),
-]
-values = {}
-for dart_name, kt_name, kind in pairs:
-    if kind == "str":
-        md = re.search(rf"static\s+const\s+String\s+{dart_name}\s*=\s*'([^']+)'", dart_contract)
-        mk = re.search(rf'const\s+val\s+{kt_name}\s*=\s*"([^"]+)"', kt_downloader)
-    else:
-        md = re.search(rf"static\s+const\s+int\s+{dart_name}\s*=\s*([0-9_]+)", dart_contract)
-        mk = re.search(rf"const\s+val\s+{kt_name}\s*=\s*([0-9_]+)L?", kt_downloader)
-    if not md:
-        sys.exit(f"Missing {dart_name} in feather/lib/core/runtime_contract.dart")
-    if not mk:
-        sys.exit(f"Missing {kt_name} in FeatherRuntimeDownloader.kt")
-    dv = md.group(1).replace("_", "")
-    kv = mk.group(1).replace("_", "")
-    if dv != kv:
-        sys.exit(f"Runtime contract mismatch for {dart_name}/{kt_name}: Dart={dv!r} != Kotlin={kv!r}")
-    values[dart_name] = dv
-
-if int(values["rootfsSizeBytes"]) != int(values["baseSizeBytes"]) + int(values["engineSizeBytes"]):
-    sys.exit(
-        f"Schema-2 size invariant failed: rootfsSizeBytes={values['rootfsSizeBytes']} != "
-        f"baseSizeBytes ({values['baseSizeBytes']}) + engineSizeBytes ({values['engineSizeBytes']})"
-    )
-
-print(f"CONTRACT_AUDIT=PASS (v{pub_ver}, {len(pairs)} Schema-2 runtime constants in sync)")
-PY
+python3 "$ROOT/tooling/check_feather_contract.py" --root "$ROOT"
 
 # Verify the 5 tiny arm64 native helpers (~0.25 MB compressed) exist before building.
 REQUIRED_SO=(
@@ -212,17 +150,22 @@ if [[ "$SKIP_TESTS" -eq 0 ]]; then
   ) > "$LOG_DIR/dart.log" 2>&1 &
   DART_PID=$!
 
+  GRADLE_TEST_ARGS=(:app:testDebugUnitTest -x :app:compileFlutterBuildDebug --no-daemon)
+  if [[ "$STRICT" -eq 1 && "$(uname -s)" == "Linux" ]]; then
+    GRADLE_TEST_ARGS+=(-Dfeather.requireHostJni=true)
+  fi
+
   KOTLIN_PID=""
   if [[ -x "$FEATHER/android/gradlew" ]]; then
     (
       cd "$FEATHER/android"
-      ./gradlew :app:testDebugUnitTest -x :app:compileFlutterBuildDebug --no-daemon
+      ./gradlew "${GRADLE_TEST_ARGS[@]}"
     ) > "$LOG_DIR/kotlin.log" 2>&1 &
     KOTLIN_PID=$!
   elif command -v gradle >/dev/null 2>&1; then
     (
       cd "$FEATHER/android"
-      gradle :app:testDebugUnitTest -x :app:compileFlutterBuildDebug --no-daemon
+      gradle "${GRADLE_TEST_ARGS[@]}"
     ) > "$LOG_DIR/kotlin.log" 2>&1 &
     KOTLIN_PID=$!
   elif [[ "$STRICT" -eq 1 ]]; then
@@ -274,6 +217,16 @@ APK_PATH="$FEATHER/build/app/outputs/flutter-apk/app-release.apk"
 if [[ ! -f "$APK_PATH" ]]; then
   echo "Expected APK not found at $APK_PATH" >&2
   exit 1
+fi
+
+if [[ "$ZOPFLI" -eq 1 ]]; then
+  echo "==> [4.5/5] Optional Zopfli APK recompression + zipalign + apksigner re-sign"
+  python3 "$ROOT/tooling/recompress_apk_zopfli.py" \
+    "$APK_PATH" \
+    --key-properties "$FEATHER/android/key.properties" \
+    --if-available
+else
+  echo "==> [4.5/5] Skipping Zopfli APK recompression (--no-zopfli)"
 fi
 
 echo "==> [5/5] Auditing APK permissions, signature, native libs, and size budget (<= ${MAX_APK_MB} MB)"

@@ -7,6 +7,12 @@ import 'dart:io';
 
 import 'connection.dart';
 import 'errors.dart';
+import 'json.dart';
+
+final RegExp _uuidV4Pattern = RegExp(r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$');
+final RegExp _loopbackUrlPattern = RegExp(r'^http://127\.0\.0\.1:[1-9][0-9]{0,4}/?$');
+final RegExp _ownerHexPattern = RegExp(r'^[a-f0-9]{64}$');
+final RegExp _phoneCodePattern = RegExp(r'^[a-z][a-z0-9_]{0,63}$');
 
 const _wireBytes = 4 * 1024 * 1024;
 const _safeInteger = 9007199254740991;
@@ -38,8 +44,7 @@ int _positive(Object? value) {
 }
 
 String _uuid(Object? value) {
-  if (value is! String ||
-      !RegExp(r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$').hasMatch(value)) {
+  if (value is! String || !_uuidV4Pattern.hasMatch(value)) {
     _invalid();
   }
   return value;
@@ -75,9 +80,9 @@ final class DshPhoneOwner {
     final owner = map['owner'];
     if (map['v'] != 1 ||
         url is! String ||
-        !RegExp(r'^http://127\.0\.0\.1:[1-9][0-9]{0,4}/?$').hasMatch(url) ||
+        !_loopbackUrlPattern.hasMatch(url) ||
         owner is! String ||
-        !RegExp(r'^[a-f0-9]{64}$').hasMatch(owner)) {
+        !_ownerHexPattern.hasMatch(owner)) {
       _invalid();
     }
     final uri = Uri.parse(url);
@@ -247,9 +252,9 @@ final class DshPhoneResult {
     final message = map['message'];
     if (map['dispatched'] is! bool ||
         code is! String ||
-        !RegExp(r'^[a-z][a-z0-9_]{0,63}$').hasMatch(code) ||
+        !_phoneCodePattern.hasMatch(code) ||
         message is! String ||
-        utf8.encode(message).length > 8192) {
+        utf8ByteLength(message) > 8192) {
       _invalid();
     }
     return DshPhoneResult(
@@ -392,9 +397,9 @@ final class DshPhoneClient {
     if (response.statusCode != 200) {
       var code = 'http_rejected';
       try {
-        final raw = jsonDecode(utf8.decode(response.body));
+        final raw = strictUtf8JsonDecoder.convert(response.body);
         final value = raw is Map && raw['error'] is Map ? raw['error']['code'] : null;
-        if (value is String && RegExp(r'^[a-z][a-z0-9_]{0,63}$').hasMatch(value)) code = value;
+        if (value is String && _phoneCodePattern.hasMatch(value)) code = value;
       } catch (_) {
         /* An error body never becomes user-visible raw data. */
       }
@@ -403,7 +408,7 @@ final class DshPhoneClient {
     if (response.contentType != 'application/json') _invalid();
     Object? raw;
     try {
-      raw = jsonDecode(utf8.decode(response.body));
+      raw = strictUtf8JsonDecoder.convert(response.body);
     } catch (_) {
       _invalid();
     }

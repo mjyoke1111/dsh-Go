@@ -1,9 +1,11 @@
 import 'dart:async';
 
+import 'package:dartssh2/dartssh2.dart' show NativeSshCrypto;
 import 'package:flutter/painting.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/feather_platform.dart';
 import '../runtime/runtime_bridge.dart';
 import '../ui/chat/markdown_view.dart' show FeatherSyntaxCache;
 import 'chat_state.dart';
@@ -28,10 +30,13 @@ String formatDiagnosticsBytes(int bytes) {
   return '${gb.toStringAsFixed(2)} GB';
 }
 
-/// Native Android runtime & storage metrics returned by `FeatherDiagnosticsBridge`.
+/// Local runtime & storage metrics returned by [FeatherRuntimeDiagnostics].
 class RuntimeDiagnostics {
   const RuntimeDiagnostics({
     required this.nativeExtractorAvailable,
+    this.platformName,
+    this.binaryPath,
+    this.processPid,
     this.launchMethod,
     this.runtimeVersion,
     this.v8HeapCapMb,
@@ -54,6 +59,9 @@ class RuntimeDiagnostics {
     final rawSchema = toInt(map['runtimeSchemaVersion'], 1);
     return RuntimeDiagnostics(
       nativeExtractorAvailable: map['nativeExtractorAvailable'] == true,
+      platformName: toStr(map['platformName']),
+      binaryPath: toStr(map['binaryPath']),
+      processPid: toNullableInt(map['processPid']),
       launchMethod: toStr(map['launchMethod']),
       runtimeVersion: toStr(map['runtimeVersion']),
       v8HeapCapMb: toNullableInt(map['v8HeapCapMb']),
@@ -70,6 +78,9 @@ class RuntimeDiagnostics {
   }
 
   final bool nativeExtractorAvailable;
+  final String? platformName;
+  final String? binaryPath;
+  final int? processPid;
   final String? launchMethod;
   final String? runtimeVersion;
   final int? v8HeapCapMb;
@@ -89,6 +100,9 @@ class RuntimeDiagnostics {
 
   RuntimeDiagnostics copyWith({
     bool? nativeExtractorAvailable,
+    String? platformName,
+    String? binaryPath,
+    int? processPid,
     String? launchMethod,
     String? runtimeVersion,
     int? v8HeapCapMb,
@@ -104,6 +118,9 @@ class RuntimeDiagnostics {
   }) {
     return RuntimeDiagnostics(
       nativeExtractorAvailable: nativeExtractorAvailable ?? this.nativeExtractorAvailable,
+      platformName: platformName ?? this.platformName,
+      binaryPath: binaryPath ?? this.binaryPath,
+      processPid: processPid ?? this.processPid,
       launchMethod: launchMethod ?? this.launchMethod,
       runtimeVersion: runtimeVersion ?? this.runtimeVersion,
       v8HeapCapMb: v8HeapCapMb ?? this.v8HeapCapMb,
@@ -123,6 +140,9 @@ class RuntimeDiagnostics {
   bool operator ==(Object other) =>
       other is RuntimeDiagnostics &&
       other.nativeExtractorAvailable == nativeExtractorAvailable &&
+      other.platformName == platformName &&
+      other.binaryPath == binaryPath &&
+      other.processPid == processPid &&
       other.launchMethod == launchMethod &&
       other.runtimeVersion == runtimeVersion &&
       other.v8HeapCapMb == v8HeapCapMb &&
@@ -139,6 +159,9 @@ class RuntimeDiagnostics {
   @override
   int get hashCode => Object.hash(
     nativeExtractorAvailable,
+    platformName,
+    binaryPath,
+    processPid,
     launchMethod,
     runtimeVersion,
     v8HeapCapMb,
@@ -154,12 +177,17 @@ class RuntimeDiagnostics {
   );
 }
 
-/// Combined native runtime metrics, in-memory cache telemetry, frame metrics,
-/// redacted crash log, and SSH TOFU known-hosts inventory exposed by [diagnosticsProvider].
+/// Combined runtime metrics, platform & crypto capabilities, in-memory cache
+/// telemetry, frame metrics, redacted crash log, and SSH TOFU known-hosts
+/// inventory exposed by [diagnosticsProvider].
 class FeatherDiagnosticsState {
   const FeatherDiagnosticsState({
     this.loading = false,
     this.native,
+    this.platformName,
+    this.binaryPath,
+    this.processPid,
+    this.cryptoAcceleration = 'Pure Dart AES-GCM',
     this.memoryTranscriptCount = 0,
     this.syntaxCacheEntries = 0,
     this.syntaxCacheHits = 0,
@@ -179,6 +207,10 @@ class FeatherDiagnosticsState {
 
   final bool loading;
   final RuntimeDiagnostics? native;
+  final String? platformName;
+  final String? binaryPath;
+  final int? processPid;
+  final String cryptoAcceleration;
   final int memoryTranscriptCount;
   final int syntaxCacheEntries;
   final int syntaxCacheHits;
@@ -206,6 +238,12 @@ class FeatherDiagnosticsState {
     bool? loading,
     RuntimeDiagnostics? native,
     bool clearNative = false,
+    String? platformName,
+    String? binaryPath,
+    bool clearBinaryPath = false,
+    int? processPid,
+    bool clearProcessPid = false,
+    String? cryptoAcceleration,
     int? memoryTranscriptCount,
     int? syntaxCacheEntries,
     int? syntaxCacheHits,
@@ -228,6 +266,10 @@ class FeatherDiagnosticsState {
     return FeatherDiagnosticsState(
       loading: loading ?? this.loading,
       native: clearNative ? null : (native ?? this.native),
+      platformName: platformName ?? this.platformName,
+      binaryPath: clearBinaryPath ? null : (binaryPath ?? this.binaryPath),
+      processPid: clearProcessPid ? null : (processPid ?? this.processPid),
+      cryptoAcceleration: cryptoAcceleration ?? this.cryptoAcceleration,
       memoryTranscriptCount: memoryTranscriptCount ?? this.memoryTranscriptCount,
       syntaxCacheEntries: syntaxCacheEntries ?? this.syntaxCacheEntries,
       syntaxCacheHits: syntaxCacheHits ?? this.syntaxCacheHits,
@@ -250,9 +292,6 @@ class FeatherDiagnosticsState {
     );
   }
 }
-
-/// Alias for [FeatherDiagnosticsState] for concise references.
-typedef DiagnosticsState = FeatherDiagnosticsState;
 
 /// Riverpod controller powering `DiagnosticsPage` and `/perf` maintenance actions.
 class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
@@ -373,6 +412,8 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
     final buf = StringBuffer()
       ..writeln('# DSH Feather Diagnostics Report')
       ..writeln('- App Version: $kFeatherAppVersion')
+      ..writeln('- Platform: ${snapshot.platformName ?? 'unknown'}')
+      ..writeln('- SSH Crypto: ${snapshot.cryptoAcceleration}')
       ..writeln('- Generated At: ${DateTime.now().toUtc().toIso8601String()}')
       ..writeln()
       ..writeln('## Runtime & Extraction');
@@ -389,7 +430,14 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
           '- Runtime Schema: v${native.runtimeSchemaVersion} '
           '(baseLayerCached: ${native.baseLayerCached})',
         )
-        ..writeln('- Launch Method: ${native.launchMethod ?? 'unknown'}')
+        ..writeln('- Launch Method: ${native.launchMethod ?? 'unknown'}');
+      if (snapshot.binaryPath != null) {
+        buf.writeln('- DSH Binary: ${FeatherCrashLog.redact(snapshot.binaryPath!)}');
+      }
+      if (snapshot.processPid != null) {
+        buf.writeln('- Process PID: ${snapshot.processPid}');
+      }
+      buf
         ..writeln('- Native Extractor: ${native.nativeExtractorAvailable ? 'available' : 'unavailable'}')
         ..writeln('- Extractor Throughput: $throughput')
         ..writeln('- V8 Heap Cap: ${native.v8HeapCapMb != null ? '${native.v8HeapCapMb} MB' : 'default'}')
@@ -402,9 +450,10 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
         buf.writeln('- Native Load Error: ${FeatherCrashLog.redact(native.nativeLoadError!.trim())}');
       }
     } else {
-      buf.writeln('- Native Runtime: unavailable');
+      buf.writeln('- Local Runtime: unavailable');
     }
 
+    final thresholdLabel = FeatherFrameMetrics.activeJankThresholdMs.toStringAsFixed(2);
     buf
       ..writeln()
       ..writeln('## Connection & Caches')
@@ -430,7 +479,7 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
         '${snapshot.frameP95Ms != null ? '${snapshot.frameP95Ms!.toStringAsFixed(2)} ms' : 'n/a'}',
       )
       ..writeln(
-        '- Jank Frames (>16.67 ms): '
+        '- Jank Frames (>$thresholdLabel ms): '
         '${snapshot.jankFrameCount} / ${FeatherFrameMetrics.totalFrames} total',
       )
       ..writeln()
@@ -472,10 +521,16 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
 
       _purgingCompileCache = false;
       if (freed == null) {
+        final platform = _readPlatform();
+        final unavailableMessage = platform.supportsDesktopLocalEngine
+            ? 'No NODE_COMPILE_CACHE directory is configured.'
+            : platform.supportsAndroidLocalRuntime
+            ? 'Compile cache is currently unavailable on this runtime.'
+            : 'Compile cache is not available on ${platform.platformName}.';
         state = _snapshotLocal(
           loading: _isBusy,
           native: state.native,
-          lastActionMessage: 'Compile cache is only available on the Android runtime.',
+          lastActionMessage: unavailableMessage,
         );
         return;
       }
@@ -537,12 +592,17 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
     bool allowInitChat = true,
   }) {
     final prefs = _tryReadPrefs();
+    final platform = _readPlatform();
     final knownHosts = prefs == null ? const <KnownSshHost>[] : listKnownSshHosts(prefs);
     final imageCache = _readImageCacheStats();
     final recentErrors = FeatherCrashLog.entries;
     return FeatherDiagnosticsState(
       loading: loading,
       native: native,
+      platformName: native?.platformName ?? platform.platformName,
+      binaryPath: native?.binaryPath,
+      processPid: native?.processPid,
+      cryptoAcceleration: _readCryptoAcceleration(),
       memoryTranscriptCount: _readMemoryTranscriptCount(allowInitChat: allowInitChat),
       syntaxCacheEntries: FeatherSyntaxCache.length,
       syntaxCacheHits: FeatherSyntaxCache.hits,
@@ -559,6 +619,22 @@ class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
       crashCount: recentErrors.length,
       recentErrors: recentErrors,
     );
+  }
+
+  FeatherPlatform _readPlatform() {
+    try {
+      return ref.read(featherPlatformProvider);
+    } on Object {
+      return FeatherPlatform.detect();
+    }
+  }
+
+  static String _readCryptoAcceleration() {
+    try {
+      return NativeSshCrypto.capabilitySummary;
+    } on Object {
+      return 'Pure Dart AES-GCM';
+    }
   }
 
   static ({int bytes, int count}) _readImageCacheStats() {

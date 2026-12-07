@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'app.dart';
+import 'core/feather_platform.dart';
 import 'state/crash_log.dart';
 import 'state/shared_prefs_provider.dart';
 import 'theme/feather_theme.dart';
@@ -201,9 +202,10 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   installFeatherErrorBoundaries();
 
-  // Keep decoded image cache bounded for low-RAM mobile devices.
-  PaintingBinding.instance.imageCache.maximumSize = 40;
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 24 << 20;
+  // Scale decoded image cache limits for desktop vs mobile RAM budgets.
+  final platform = FeatherPlatform.detect();
+  PaintingBinding.instance.imageCache.maximumSize = platform.isDesktop ? 100 : 40;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = platform.isDesktop ? (64 << 20) : (24 << 20);
 
   // Render Frame 1 immediately without blocking on a 2s native runtime IPC gate;
   // RuntimeController hydrates runtime status asynchronously after mount.

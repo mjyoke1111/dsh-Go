@@ -8,9 +8,12 @@ import 'dart:typed_data';
 import 'carrier.dart';
 import 'connection.dart';
 import 'errors.dart';
+import 'json.dart';
 import 'session_api.dart';
 
 const _path = '/dsh-go/v1/companion/lookup';
+final JsonUtf8Encoder _lookupJsonUtf8Encoder = JsonUtf8Encoder();
+final RegExp _lookupIdControlPattern = RegExp(r'[\x00-\x1f\x7f]');
 typedef _Row = Map<String, Object?>;
 
 class CompanionLookupCapability {
@@ -141,9 +144,11 @@ extension CompanionPublicLookupApi on DshClient {
       'task': task,
       'payload': payload,
     };
-    if (utf8.encode(jsonEncode(body)).length > 65536) {
+    final rawEncoded = _lookupJsonUtf8Encoder.convert(body);
+    if (rawEncoded.length > 65536) {
       throw const CompanionLookupFailure('request-limit', notSent: true);
     }
+    final encodedBody = rawEncoded is Uint8List ? rawEncoded : Uint8List.fromList(rawEncoded);
     onHandoff();
     DshHttpStreamResponse? response;
     var accepted = false;
@@ -152,7 +157,7 @@ extension CompanionPublicLookupApi on DshClient {
     try {
       response = await transport.connection.postJsonStream(
         _path,
-        body,
+        DshEncodedJson(encodedBody),
         abort: abort,
         headerTimeout: headerTimeout,
         idleTimeout: idleTimeout,
@@ -164,10 +169,8 @@ extension CompanionPublicLookupApi on DshClient {
       if (response.contentType != 'application/x-ndjson') {
         _invalid();
       }
-      await for (final line in _lines(response.body)) {
-        final frame = _map(jsonDecode(line));
-        if (frame == null ||
-            frame['requestId'] != requestId ||
+      await for (final frame in _frames(response.body)) {
+        if (frame['requestId'] != requestId ||
             frame['taskId'] != taskId ||
             frame['taskRev'] != taskRev) {
           _invalid();
@@ -375,7 +378,7 @@ CompanionLookupFailure _failure(_Row map, int status) {
 }
 
 _Row _json(List<int> bytes) {
-  final map = _map(jsonDecode(utf8.decode(bytes)));
+  final map = _map(strictUtf8JsonDecoder.convert(bytes));
   if (map == null) {
     _invalid();
   }
@@ -386,7 +389,7 @@ _Row? _map(Object? value) => value is _Row ? value : null;
 bool _count(Object? value) => value is int && value >= 0 && value <= 9007199254740991;
 bool _status(Object? value) => value is int && value >= 100 && value <= 599;
 bool _id(Object? value) =>
-    value is String && value.isNotEmpty && value.runes.length <= 128 && !RegExp(r'[\x00-\x1f\x7f]').hasMatch(value);
+    value is String && value.isNotEmpty && value.runes.length <= 128 && !_lookupIdControlPattern.hasMatch(value);
 Never _invalid() => throw const CompanionLookupFailure('invalid-response', notSent: false);
 
 Future<Uint8List> _bytes(Stream<Uint8List> body, int limit) async {
@@ -402,7 +405,7 @@ Future<Uint8List> _bytes(Stream<Uint8List> body, int limit) async {
 
 // A Fetch body may exceed the answer window. Read it whole within this
 // explicit transport bound, then let the owner return partial, never a cut page.
-Stream<String> _lines(Stream<Uint8List> body) async* {
+Stream<_Row> _frames(Stream<Uint8List> body) async* {
   final pending = BytesBuilder(copy: false);
   var total = 0;
   await for (final chunk in body) {
@@ -415,20 +418,35 @@ Stream<String> _lines(Stream<Uint8List> body) async* {
       if (chunk[i] != 10) {
         continue;
       }
-      if (pending.length + i - start > 8 * 1024 * 1024) {
-        _invalid();
-      }
-      pending.add(chunk.sublist(start, i));
-      final line = utf8.decode(pending.takeBytes());
-      if (line.trim().isNotEmpty) {
-        yield line;
+      if (pending.isEmpty) {
+        if (i - start > 8 * 1024 * 1024) {
+          _invalid();
+        }
+        if (!isAsciiBlankBytes(chunk, start, i)) {
+          final frame = _map(strictUtf8JsonDecoder.convert(Uint8List.sublistView(chunk, start, i)));
+          if (frame == null) _invalid();
+          yield frame;
+        }
+      } else {
+        if (pending.length + i - start > 8 * 1024 * 1024) {
+          _invalid();
+        }
+        if (i > start) pending.add(Uint8List.sublistView(chunk, start, i));
+        final bytes = pending.takeBytes();
+        if (!isAsciiBlankBytes(bytes)) {
+          final frame = _map(strictUtf8JsonDecoder.convert(bytes));
+          if (frame == null) _invalid();
+          yield frame;
+        }
       }
       start = i + 1;
     }
-    if (pending.length + chunk.length - start > 8 * 1024 * 1024) {
-      _invalid();
+    if (start < chunk.length) {
+      if (pending.length + chunk.length - start > 8 * 1024 * 1024) {
+        _invalid();
+      }
+      pending.add(Uint8List.sublistView(chunk, start));
     }
-    pending.add(chunk.sublist(start));
   }
   if (pending.isNotEmpty) {
     _invalid();

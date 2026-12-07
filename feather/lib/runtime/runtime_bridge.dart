@@ -1,11 +1,17 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../core/feather_platform.dart';
 import '../core/runtime_contract.dart';
+import 'desktop_diagnostics_bridge.dart';
+import 'desktop_runtime_bridge.dart';
+import 'desktop_secret_store.dart';
 
-/// Platform abstraction for controlling the on-device Android DSH runtime.
+/// Platform abstraction for controlling the local DSH runtime.
 abstract interface class FeatherRuntimeBridge {
   Stream<RuntimeStatus> get statusStream;
   Future<RuntimeStatus> getStatus();
@@ -88,14 +94,6 @@ Stream<Object?> _openSafeEventStream(
           if (gen != listenerGen || controller.isClosed) return;
           try {
             await methodChannel.invokeMethod<void>('listen');
-          } on MissingPluginException {
-            if (gen == listenerGen) {
-              messenger.setMessageHandler(channel.name, null);
-            }
-          } on PlatformException {
-            if (gen == listenerGen) {
-              messenger.setMessageHandler(channel.name, null);
-            }
           } on Object {
             if (gen == listenerGen) {
               messenger.setMessageHandler(channel.name, null);
@@ -118,12 +116,8 @@ Stream<Object?> _openSafeEventStream(
           if (gen != listenerGen || controller.hasListener || controller.isClosed) return;
           try {
             await methodChannel.invokeMethod<void>('cancel');
-          } on MissingPluginException {
-            // Ignore when no native plugin is attached (unit tests / non-Android).
-          } on PlatformException {
-            // Best-effort cancel.
           } on Object {
-            // Ignore cleanup errors.
+            // Ignore cleanup errors when no native plugin is attached.
           }
         });
       } on Object {
@@ -271,28 +265,40 @@ class MethodChannelRuntimeBridge implements FeatherRuntimeBridge {
   }
 }
 
+/// Platform abstraction for encrypting and decrypting persisted host credentials.
+abstract interface class FeatherSecretStore {
+  /// Prefix marking persisted values encrypted by [encryptSecret].
+  static const String encryptedPrefix = 'enc:v1:';
+
+  static bool isEncrypted(String? value) => value != null && value.startsWith(encryptedPrefix);
+
+  Future<String> encryptSecret(String plaintext);
+  Future<String?> decryptSecret(String stored);
+  Future<String?> decryptNullable(String? stored);
+}
+
 /// Hardware-backed secret encryption helper backed by Android Keystore via
 /// `MethodChannel(kFeatherRuntimeMethodChannel)` (`encryptSecret` / `decryptSecret`).
 ///
-/// Transparently falls back to plaintext when the native plugin is unavailable
-/// (unit tests and non-Android hosts).
-class FeatherSecureStorage {
+/// Fails closed in production when the native Keystore plugin is unavailable;
+/// falls back to plaintext only under `FLUTTER_TEST` unit test bindings.
+class FeatherSecureStorage implements FeatherSecretStore {
   const FeatherSecureStorage({
     MethodChannel? methodChannel,
   }) : _methodChannel = methodChannel ?? const MethodChannel(kFeatherRuntimeMethodChannel);
 
   /// Prefix marking persisted values encrypted by [encryptSecret].
-  static const String encryptedPrefix = 'enc:v1:';
+  static const String encryptedPrefix = FeatherSecretStore.encryptedPrefix;
 
   final MethodChannel _methodChannel;
 
-  static bool isEncrypted(String? value) => value != null && value.startsWith(encryptedPrefix);
+  static bool isEncrypted(String? value) => FeatherSecretStore.isEncrypted(value);
 
   /// Encrypts [plaintext] using the native Keystore channel.
   ///
-  /// Falls back to [plaintext] ONLY when the native plugin is unavailable
-  /// ([MissingPluginException], e.g. non-Android hosts or unit tests). Fails
-  /// closed by propagating [PlatformException] if Android Keystore fails.
+  /// Fails closed by propagating [PlatformException] if Android Keystore fails
+  /// or if the native plugin is unavailable outside `FLUTTER_TEST`.
+  @override
   Future<String> encryptSecret(String plaintext) async {
     if (plaintext.isEmpty) return plaintext;
     try {
@@ -312,7 +318,13 @@ class FeatherSecureStorage {
       }
       return isEncrypted(encrypted) ? encrypted : '$encryptedPrefix$encrypted';
     } on MissingPluginException {
-      return plaintext;
+      if (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')) {
+        return plaintext;
+      }
+      throw PlatformException(
+        code: 'keystore_unavailable',
+        message: 'Native Keystore plugin is unavailable.',
+      );
     }
   }
 
@@ -322,6 +334,7 @@ class FeatherSecureStorage {
   /// when native decryption fails, throws [PlatformException], or the native
   /// Keystore plugin is unavailable ([MissingPluginException]) for an
   /// `enc:v1:...` blob so callers never mistake ciphertext for plaintext.
+  @override
   Future<String?> decryptSecret(String stored) async {
     if (stored.isEmpty || !isEncrypted(stored)) return stored;
     try {
@@ -340,19 +353,11 @@ class FeatherSecureStorage {
     }
   }
 
-  Future<String?> encryptNullable(String? plaintext) async {
-    if (plaintext == null || plaintext.isEmpty) return plaintext;
-    return encryptSecret(plaintext);
-  }
-
+  @override
   Future<String?> decryptNullable(String? stored) async {
     if (stored == null || stored.isEmpty) return stored;
     return decryptSecret(stored);
   }
-
-  Future<String> encrypt(String plaintext) => encryptSecret(plaintext);
-
-  Future<String?> decrypt(String stored) => decryptSecret(stored);
 }
 
 /// Streams Android network availability transitions (`{'type': 'networkChanged', 'available': bool}`)
@@ -387,10 +392,6 @@ class FeatherNetworkMonitor {
             (Object _, StackTrace _) {},
             test: (error) => error is MissingPluginException || error is PlatformException,
           );
-    } on MissingPluginException {
-      return const Stream<bool>.empty();
-    } on PlatformException {
-      return const Stream<bool>.empty();
     } on Object {
       return const Stream<bool>.empty();
     }
@@ -405,12 +406,16 @@ class FeatherNetworkMonitor {
   }
 }
 
-/// Platform bridge for native runtime diagnostics and Node 24 compile-cache
-/// maintenance via [kFeatherRuntimeMethodChannel].
-///
-/// Kept separate from [FeatherRuntimeBridge] so existing runtime test doubles
-/// remain 100% source-compatible.
-class FeatherDiagnosticsBridge {
+/// Platform abstraction for querying local runtime diagnostics and clearing
+/// Node compile caches.
+abstract interface class FeatherRuntimeDiagnostics {
+  Future<Map<String, Object?>?> fetchDiagnostics();
+  Future<int?> clearCompileCache();
+}
+
+/// Platform bridge for native Android runtime diagnostics and Node 24
+/// compile-cache maintenance via [kFeatherRuntimeMethodChannel].
+class FeatherDiagnosticsBridge implements FeatherRuntimeDiagnostics {
   const FeatherDiagnosticsBridge({
     MethodChannel? methodChannel,
   }) : _methodChannel = methodChannel ?? const MethodChannel(kFeatherRuntimeMethodChannel);
@@ -420,6 +425,7 @@ class FeatherDiagnosticsBridge {
   /// Queries native runtime diagnostics (`diagnostics` method).
   ///
   /// Returns `null` when the native plugin is unavailable or fails.
+  @override
   Future<Map<String, Object?>?> fetchDiagnostics() async {
     try {
       final raw = await _methodChannel.invokeMapMethod<Object?, Object?>(
@@ -430,10 +436,6 @@ class FeatherDiagnosticsBridge {
         for (final entry in raw.entries)
           if (entry.key is String) entry.key as String: entry.value,
       };
-    } on MissingPluginException {
-      return null;
-    } on PlatformException {
-      return null;
     } on Object {
       return null;
     }
@@ -441,6 +443,7 @@ class FeatherDiagnosticsBridge {
 
   /// Clears the on-device Node compile cache (`clearCompileCache` method)
   /// and returns the number of bytes freed, or `null` when unavailable.
+  @override
   Future<int?> clearCompileCache() async {
     try {
       final raw = await _methodChannel.invokeMethod<Object?>(
@@ -452,22 +455,48 @@ class FeatherDiagnosticsBridge {
         if (freed is num) return freed.toInt();
       }
       return null;
-    } on MissingPluginException {
-      return null;
-    } on PlatformException {
-      return null;
     } on Object {
       return null;
     }
   }
 }
 
-final runtimeBridgeProvider = Provider<FeatherRuntimeBridge>((ref) => MethodChannelRuntimeBridge());
+final runtimeBridgeProvider = Provider<FeatherRuntimeBridge>((ref) {
+  final platform = ref.watch(featherPlatformProvider);
+  if (platform.supportsAndroidLocalRuntime) {
+    return MethodChannelRuntimeBridge();
+  }
+  if (platform.supportsDesktopLocalEngine) {
+    final bridge = DesktopProcessRuntimeBridge();
+    ref.onDispose(() => unawaited(bridge.dispose()));
+    return bridge;
+  }
+  return const UnsupportedLocalRuntimeBridge();
+});
 
-final secureStorageProvider = Provider<FeatherSecureStorage>((ref) => const FeatherSecureStorage());
+final secureStorageProvider = Provider<FeatherSecretStore>((ref) {
+  final platform = ref.watch(featherPlatformProvider);
+  if (platform.isDesktop) {
+    final store = DesktopSecretStore();
+    ref.onDispose(store.dispose);
+    return store;
+  }
+  return const FeatherSecureStorage();
+});
 
 final networkMonitorProvider = Provider<FeatherNetworkMonitor>((ref) => FeatherNetworkMonitor());
 
-final diagnosticsBridgeProvider = Provider<FeatherDiagnosticsBridge>(
-  (ref) => const FeatherDiagnosticsBridge(),
-);
+final diagnosticsBridgeProvider = Provider<FeatherRuntimeDiagnostics>((ref) {
+  final platform = ref.watch(featherPlatformProvider);
+  if (platform.supportsAndroidLocalRuntime) {
+    return const FeatherDiagnosticsBridge();
+  }
+  if (platform.supportsDesktopLocalEngine) {
+    final bridge = ref.watch(runtimeBridgeProvider);
+    return DesktopRuntimeDiagnostics(
+      platform: platform,
+      runtimeBridge: bridge is DesktopProcessRuntimeBridge ? bridge : null,
+    );
+  }
+  return const NoopRuntimeDiagnostics();
+});

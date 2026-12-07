@@ -273,6 +273,7 @@ abstract final class FeatherTheme {
         shadowColor: Colors.transparent,
         elevation: 0,
         showDragHandle: false,
+        constraints: const BoxConstraints(maxWidth: 600),
         shape: RoundedRectangleBorder(
           borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
           side: BorderSide(color: c.border, width: 1),

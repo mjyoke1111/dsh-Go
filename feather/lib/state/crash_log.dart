@@ -242,6 +242,46 @@ abstract final class FeatherFrameMetrics {
   static bool _installed = false;
   static double? _cachedP95;
   static bool _p95Dirty = false;
+  static double? _overrideRefreshRateHz;
+
+  /// Active jank threshold in milliseconds derived from the current display's
+  /// refresh rate, falling back to [jankThresholdMs] (`16.67 ms`) when
+  /// unavailable or at 60 Hz.
+  static double get activeJankThresholdMs {
+    final hz = displayRefreshRateHz;
+    if (hz == null || hz.isNaN || hz.isInfinite || hz <= 0) {
+      return jankThresholdMs;
+    }
+    if ((hz - 60.0).abs() < 0.5) return jankThresholdMs;
+    return double.parse((1000.0 / hz).toStringAsFixed(2));
+  }
+
+  /// Active display refresh rate in Hz, or `null` when unavailable.
+  static double? get displayRefreshRateHz => _overrideRefreshRateHz ?? _detectDisplayRefreshRateHz();
+
+  /// Overrides display refresh rate in tests (`null` restores auto-detection).
+  static void setRefreshRateForTest(double? hz) {
+    _overrideRefreshRateHz = hz;
+  }
+
+  static double? _detectDisplayRefreshRateHz() {
+    try {
+      final dispatcher = SchedulerBinding.instance.platformDispatcher;
+      final displays = dispatcher.displays;
+      if (displays.isNotEmpty) {
+        final rate = displays.first.refreshRate;
+        if (rate.isFinite && rate > 0) return rate;
+      }
+      final implicit = dispatcher.implicitView;
+      if (implicit != null) {
+        final rate = implicit.display.refreshRate;
+        if (rate.isFinite && rate > 0) return rate;
+      }
+    } on Object {
+      // Ignore before Flutter binding is initialized.
+    }
+    return null;
+  }
 
   /// Idempotently attaches a `FrameTiming` callback to [SchedulerBinding].
   static void install() {
@@ -269,7 +309,7 @@ abstract final class FeatherFrameMetrics {
       _windowCount++;
     }
     _totalFrames++;
-    if (totalMs > jankThresholdMs) {
+    if (totalMs > activeJankThresholdMs) {
       _jankFrameCount++;
     }
     _p95Dirty = true;
@@ -291,7 +331,7 @@ abstract final class FeatherFrameMetrics {
     return _cachedP95;
   }
 
-  /// Count of recorded frames exceeding [jankThresholdMs] (`16.67 ms`).
+  /// Count of recorded frames exceeding [activeJankThresholdMs].
   static int get jankFrameCount => _jankFrameCount;
 
   /// Total number of recorded frames since startup or last [reset].
@@ -305,5 +345,6 @@ abstract final class FeatherFrameMetrics {
     _jankFrameCount = 0;
     _cachedP95 = null;
     _p95Dirty = false;
+    _overrideRefreshRateHz = null;
   }
 }

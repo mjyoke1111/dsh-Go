@@ -15,8 +15,8 @@ import 'empty_chat_canvas.dart';
 ///
 /// Splits settled transcript history (`SliverList` with O(1) memoized
 /// `findChildIndexCallback`) from the live streaming tail + optimistic pending
-/// messages (`SliverToBoxAdapter`) so 32ms streaming deltas rebuild ZERO
-/// settled message rows.
+/// messages (`SliverToBoxAdapter`) so high-frequency streaming deltas rebuild
+/// zero settled message rows.
 class ChatMessageList extends ConsumerStatefulWidget {
   const ChatMessageList({
     super.key,
@@ -410,28 +410,32 @@ class _ChatMessageListState extends ConsumerState<ChatMessageList> {
 
     return Stack(
       children: [
-        CustomScrollView(
+        Scrollbar(
           controller: _scrollController,
-          scrollCacheExtent: const ScrollCacheExtent.pixels(600),
-          slivers: [
-            const SliverToBoxAdapter(child: SizedBox(height: 12)),
-            const _HistoryHeaderSliver(),
-            _SettledItemsSliver(
-              searchMatchKeys: widget.searchMatchKeys,
-              activeSearchMatchKey: widget.activeSearchMatchKey,
-              searchAnchorKeys: _searchAnchorKeys,
-              visibleIndexTracker: _visibleIndexTracker,
-              onEditUserMessage: widget.onEditUserMessage,
-              onRegenerate: widget.onRegenerate,
-              onBranchFromItem: widget.onBranchFromItem,
-            ),
-            _LiveTailSliver(
-              searchMatchKeys: widget.searchMatchKeys,
-              activeSearchMatchKey: widget.activeSearchMatchKey,
-              searchAnchorKeys: _searchAnchorKeys,
-            ),
-            const SliverToBoxAdapter(child: SizedBox(height: 16)),
-          ],
+          interactive: true,
+          child: CustomScrollView(
+            controller: _scrollController,
+            scrollCacheExtent: const ScrollCacheExtent.pixels(600),
+            slivers: [
+              const SliverToBoxAdapter(child: SizedBox(height: 12)),
+              const _HistoryHeaderSliver(),
+              _SettledItemsSliver(
+                searchMatchKeys: widget.searchMatchKeys,
+                activeSearchMatchKey: widget.activeSearchMatchKey,
+                searchAnchorKeys: _searchAnchorKeys,
+                visibleIndexTracker: _visibleIndexTracker,
+                onEditUserMessage: widget.onEditUserMessage,
+                onRegenerate: widget.onRegenerate,
+                onBranchFromItem: widget.onBranchFromItem,
+              ),
+              _LiveTailSliver(
+                searchMatchKeys: widget.searchMatchKeys,
+                activeSearchMatchKey: widget.activeSearchMatchKey,
+                searchAnchorKeys: _searchAnchorKeys,
+              ),
+              const SliverToBoxAdapter(child: SizedBox(height: 16)),
+            ],
+          ),
         ),
         Positioned(
           bottom: 12,
@@ -551,9 +555,7 @@ class _SettledItemsSliverState extends ConsumerState<_SettledItemsSliver> {
 
   @override
   Widget build(BuildContext context) {
-    final (settledItems, hasLiveStreaming, running) = ref.watch(
-      chatProvider.select((s) => (s.settledItems, s.liveTailItems.isNotEmpty, s.running)),
-    );
+    final settledItems = ref.watch(chatProvider.select((s) => s.settledItems));
     _syncIndexCache(settledItems);
 
     final indexByKey = _indexByKey;
@@ -571,8 +573,7 @@ class _SettledItemsSliverState extends ConsumerState<_SettledItemsSliver> {
           final itemView = ChatItemView(
             key: ValueKey<String>('item-view:$keyStr'),
             item: item,
-            isLastAssistant: !hasLiveStreaming && keyStr == lastAssistantKey,
-            running: running,
+            isLastAssistant: keyStr == lastAssistantKey,
             isSearchMatch: isMatch,
             isActiveSearchMatch: isActiveMatch,
             onEditUserMessage: widget.onEditUserMessage,
@@ -596,6 +597,7 @@ class _SettledItemsSliverState extends ConsumerState<_SettledItemsSliver> {
         },
         childCount: settledItems.length,
         addAutomaticKeepAlives: false,
+        addRepaintBoundaries: false,
         findChildIndexCallback: (Key key) {
           if (key is ValueKey<String>) {
             return indexByKey[key.value];

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
@@ -235,6 +236,7 @@ class _ToolCardState extends State<ToolCard> {
   static const int _kLargePlainTextThreshold = 32 * 1024;
 
   bool _expanded = false;
+  bool _hasEverExpanded = false;
   bool _showRawDiff = false;
   bool _copied = false;
   Timer? _resetTimer;
@@ -613,71 +615,78 @@ class _ToolCardState extends State<ToolCard> {
             width: 1,
           ),
         ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(9),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              InkWell(
-                onTap: hasDetails ? () => setState(() => _expanded = !_expanded) : null,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
-                  child: Row(
-                    children: [
-                      _StatusDot(status: item.status),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            InkWell(
+              borderRadius: _expanded
+                  ? const BorderRadius.vertical(top: Radius.circular(9))
+                  : BorderRadius.circular(9),
+              onTap: hasDetails
+                  ? () => setState(() {
+                      _expanded = !_expanded;
+                      if (_expanded) _hasEverExpanded = true;
+                    })
+                  : null,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+                child: Row(
+                  children: [
+                    _StatusDot(status: item.status),
+                    const SizedBox(width: 8),
+                    if (preview.isNotEmpty) ...[
+                      Flexible(
+                        flex: 3,
+                        child: Text(
+                          item.name.isEmpty ? 'tool' : item.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: FeatherStyle.mono(
+                            fontSize: 12,
+                            height: 1.2,
+                            fontWeight: FontWeight.w600,
+                            color: c.ink,
+                          ),
+                        ),
+                      ),
                       const SizedBox(width: 8),
-                      if (preview.isNotEmpty) ...[
-                        Flexible(
-                          flex: 3,
-                          child: Text(
-                            item.name.isEmpty ? 'tool' : item.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: FeatherStyle.mono(
-                              fontSize: 12,
-                              height: 1.2,
-                              fontWeight: FontWeight.w600,
-                              color: c.ink,
-                            ),
+                      Expanded(
+                        flex: 2,
+                        child: Text(
+                          preview,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: FeatherStyle.mono(fontSize: 11.5, height: 1.2, color: c.inkMuted),
+                        ),
+                      ),
+                    ] else
+                      Expanded(
+                        child: Text(
+                          item.name.isEmpty ? 'tool' : item.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: FeatherStyle.mono(
+                            fontSize: 12,
+                            height: 1.2,
+                            fontWeight: FontWeight.w600,
+                            color: c.ink,
                           ),
                         ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          flex: 2,
-                          child: Text(
-                            preview,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: FeatherStyle.mono(fontSize: 11.5, height: 1.2, color: c.inkMuted),
-                          ),
-                        ),
-                      ] else
-                        Expanded(
-                          child: Text(
-                            item.name.isEmpty ? 'tool' : item.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: FeatherStyle.mono(
-                              fontSize: 12,
-                              height: 1.2,
-                              fontWeight: FontWeight.w600,
-                              color: c.ink,
-                            ),
-                          ),
-                        ),
-                      if (hasDetails) ...[
-                        const SizedBox(width: 6),
-                        AnimatedRotation(
-                          turns: _expanded ? 0.5 : 0.0,
-                          duration: FeatherStyle.animFast,
-                          curve: FeatherStyle.animCurve,
-                          child: Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: c.inkMuted),
-                        ),
-                      ],
+                      ),
+                    if (hasDetails) ...[
+                      const SizedBox(width: 6),
+                      AnimatedRotation(
+                        turns: _expanded ? 0.5 : 0.0,
+                        duration: FeatherStyle.animFast,
+                        curve: FeatherStyle.animCurve,
+                        child: Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: c.inkMuted),
+                      ),
                     ],
-                  ),
+                  ],
                 ),
               ),
+            ),
+            if (_hasEverExpanded)
               AnimatedSize(
                 duration: FeatherStyle.animMedium,
                 curve: FeatherStyle.animCurve,
@@ -687,6 +696,7 @@ class _ToolCardState extends State<ToolCard> {
                         width: double.infinity,
                         decoration: BoxDecoration(
                           color: c.codeBg,
+                          borderRadius: const BorderRadius.vertical(bottom: Radius.circular(9)),
                           border: Border(top: BorderSide(color: c.border, width: 1)),
                         ),
                         padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
@@ -835,8 +845,7 @@ class _ToolCardState extends State<ToolCard> {
                       )
                     : const SizedBox.shrink(),
               ),
-            ],
-          ),
+          ],
         ),
       ),
     );
@@ -907,7 +916,7 @@ class _DiffStatsPill extends StatelessWidget {
   }
 }
 
-class _UnifiedDiffView extends StatelessWidget {
+class _UnifiedDiffView extends StatefulWidget {
   const _UnifiedDiffView({required this.diff});
 
   static const int _kCompactLineThreshold = 12;
@@ -915,20 +924,81 @@ class _UnifiedDiffView extends StatelessWidget {
   final ParsedUnifiedDiff diff;
 
   @override
+  State<_UnifiedDiffView> createState() => _UnifiedDiffViewState();
+}
+
+class _UnifiedDiffViewState extends State<_UnifiedDiffView> {
+  static final TextStyle _measureStyle = FeatherStyle.mono(
+    fontSize: 11.5,
+    height: 1.45,
+    fontWeight: FontWeight.w700,
+  );
+
+  String _longestLine = '';
+  double? _cachedWidth;
+  double? _cachedScale;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncLongestLine();
+  }
+
+  @override
+  void didUpdateWidget(_UnifiedDiffView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.diff, widget.diff)) {
+      _syncLongestLine();
+      _cachedWidth = null;
+      _cachedScale = null;
+    }
+  }
+
+  void _syncLongestLine() {
+    var best = '';
+    var bestUnits = 0;
+    for (final line in widget.diff.lines) {
+      final text = line.text;
+      var units = 0;
+      for (var i = 0; i < text.length; i++) {
+        units += text.codeUnitAt(i) > 0xFF ? 2 : 1;
+      }
+      if (units > bestUnits) {
+        bestUnits = units;
+        best = text;
+      }
+    }
+    _longestLine = best;
+  }
+
+  double _measureContentWidth(TextScaler textScaler) {
+    final scale = textScaler.scale(14.0) / 14.0;
+    if (_cachedWidth != null && _cachedScale == scale) {
+      return _cachedWidth!;
+    }
+    if (_longestLine.isEmpty) {
+      _cachedScale = scale;
+      return _cachedWidth = 0.0;
+    }
+    final painter = TextPainter(
+      text: TextSpan(text: _longestLine, style: _measureStyle),
+      textDirection: TextDirection.ltr,
+      textScaler: textScaler,
+      maxLines: 1,
+    )..layout();
+    final measured = painter.width + 28.0;
+    painter.dispose();
+    _cachedScale = scale;
+    return _cachedWidth = measured;
+  }
+
+  @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
-    final total = diff.lines.length;
-    final compact = total <= _kCompactLineThreshold;
-
-    final listView = SelectionArea(
-      child: ListView.builder(
-        primary: false,
-        shrinkWrap: compact,
-        padding: EdgeInsets.zero,
-        itemCount: total,
-        itemBuilder: (context, index) => _buildLine(c, diff.lines[index]),
-      ),
-    );
+    final total = widget.diff.lines.length;
+    final compact = total <= _UnifiedDiffView._kCompactLineThreshold;
+    final textScaler = MediaQuery.textScalerOf(context);
+    final measuredWidth = _measureContentWidth(textScaler);
 
     return Container(
       decoration: BoxDecoration(
@@ -938,15 +1008,38 @@ class _UnifiedDiffView extends StatelessWidget {
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(7),
-        child: compact
-            ? ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 240),
-                child: listView,
-              )
-            : SizedBox(
-                height: 240,
-                child: listView,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final viewportWidth = constraints.hasBoundedWidth ? constraints.maxWidth : 280.0;
+            final contentWidth = math.max(viewportWidth, measuredWidth);
+            final listView = SelectionArea(
+              child: ListView.builder(
+                primary: false,
+                shrinkWrap: compact,
+                padding: EdgeInsets.zero,
+                itemCount: total,
+                itemBuilder: (context, index) => _buildLine(c, widget.diff.lines[index]),
               ),
+            );
+            return SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: compact
+                  ? ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxHeight: 240,
+                        minWidth: contentWidth,
+                        maxWidth: contentWidth,
+                      ),
+                      child: listView,
+                    )
+                  : SizedBox(
+                      height: 240,
+                      width: contentWidth,
+                      child: listView,
+                    ),
+            );
+          },
+        ),
       ),
     );
   }
@@ -959,29 +1052,26 @@ class _UnifiedDiffView extends StatelessWidget {
           width: double.infinity,
           color: c.success.withValues(alpha: 0.12),
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Text.rich(
-              TextSpan(
-                children: [
-                  TextSpan(
-                    text: '+',
-                    style: FeatherStyle.mono(
-                      fontSize: 11.5,
-                      height: 1.45,
-                      fontWeight: FontWeight.w700,
-                      color: c.success,
-                    ),
+          child: Text.rich(
+            TextSpan(
+              children: [
+                TextSpan(
+                  text: '+',
+                  style: FeatherStyle.mono(
+                    fontSize: 11.5,
+                    height: 1.45,
+                    fontWeight: FontWeight.w700,
+                    color: c.success,
                   ),
-                  TextSpan(
-                    text: body,
-                    style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.ink),
-                  ),
-                ],
-              ),
-              maxLines: 1,
-              softWrap: false,
+                ),
+                TextSpan(
+                  text: body,
+                  style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.ink),
+                ),
+              ],
             ),
+            maxLines: 1,
+            softWrap: false,
           ),
         );
       case DiffLineKind.removed:
@@ -990,29 +1080,26 @@ class _UnifiedDiffView extends StatelessWidget {
           width: double.infinity,
           color: c.danger.withValues(alpha: 0.12),
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Text.rich(
-              TextSpan(
-                children: [
-                  TextSpan(
-                    text: '-',
-                    style: FeatherStyle.mono(
-                      fontSize: 11.5,
-                      height: 1.45,
-                      fontWeight: FontWeight.w700,
-                      color: c.danger,
-                    ),
+          child: Text.rich(
+            TextSpan(
+              children: [
+                TextSpan(
+                  text: '-',
+                  style: FeatherStyle.mono(
+                    fontSize: 11.5,
+                    height: 1.45,
+                    fontWeight: FontWeight.w700,
+                    color: c.danger,
                   ),
-                  TextSpan(
-                    text: body,
-                    style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.ink),
-                  ),
-                ],
-              ),
-              maxLines: 1,
-              softWrap: false,
+                ),
+                TextSpan(
+                  text: body,
+                  style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.ink),
+                ),
+              ],
             ),
+            maxLines: 1,
+            softWrap: false,
           ),
         );
       case DiffLineKind.hunk:
@@ -1020,18 +1107,15 @@ class _UnifiedDiffView extends StatelessWidget {
           width: double.infinity,
           color: c.accent.withValues(alpha: 0.10),
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Text(
-              line.text,
-              maxLines: 1,
-              softWrap: false,
-              style: FeatherStyle.mono(
-                fontSize: 11.5,
-                height: 1.45,
-                fontWeight: FontWeight.w600,
-                color: c.accent,
-              ),
+          child: Text(
+            line.text,
+            maxLines: 1,
+            softWrap: false,
+            style: FeatherStyle.mono(
+              fontSize: 11.5,
+              height: 1.45,
+              fontWeight: FontWeight.w600,
+              color: c.accent,
             ),
           ),
         );
@@ -1040,32 +1124,26 @@ class _UnifiedDiffView extends StatelessWidget {
           width: double.infinity,
           color: c.surface,
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Text(
-              line.text,
-              maxLines: 1,
-              softWrap: false,
-              style: FeatherStyle.mono(
-                fontSize: 11,
-                height: 1.4,
-                fontWeight: FontWeight.w600,
-                color: c.inkMuted,
-              ),
+          child: Text(
+            line.text,
+            maxLines: 1,
+            softWrap: false,
+            style: FeatherStyle.mono(
+              fontSize: 11,
+              height: 1.4,
+              fontWeight: FontWeight.w600,
+              color: c.inkMuted,
             ),
           ),
         );
       case DiffLineKind.context:
         return Padding(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Text(
-              line.text.isEmpty ? ' ' : line.text,
-              maxLines: 1,
-              softWrap: false,
-              style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.inkSecondary),
-            ),
+          child: Text(
+            line.text.isEmpty ? ' ' : line.text,
+            maxLines: 1,
+            softWrap: false,
+            style: FeatherStyle.mono(fontSize: 11.5, height: 1.45, color: c.inkSecondary),
           ),
         );
     }

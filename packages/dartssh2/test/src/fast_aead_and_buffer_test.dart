@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import 'dart:io';
 import 'dart:math';
 import 'dart:mirrors';
 import 'dart:typed_data';
@@ -13,7 +14,7 @@ import 'package:dartssh2/src/ssh_channel.dart';
 import 'package:dartssh2/src/ssh_message.dart';
 import 'package:dartssh2/src/ssh_packet.dart';
 import 'package:dartssh2/src/utils/chunk_buffer.dart';
-import 'package:dartssh2/src/utils/fast_aes_gcm.dart';
+import 'package:dartssh2/src/utils/cipher_ext.dart';
 import 'package:dartssh2/src/utils/list.dart';
 import 'package:dartssh2/src/utils/openssh_chacha20_poly1305.dart';
 import 'package:pointycastle/export.dart';
@@ -875,6 +876,266 @@ void main() {
       });
 
       expect(unhandled, isEmpty);
+    });
+  });
+
+  group('NativeSshCrypto FFI acceleration & pure-Dart parity', () {
+    test('loads native library when FEATHER_CRYPTO_LIB is configured', () {
+      final envLib = Platform.environment['FEATHER_CRYPTO_LIB'];
+      if (envLib != null && envLib.isNotEmpty) {
+        expect(NativeSshCrypto.isAvailable, isTrue);
+        expect(NativeSshCrypto.capabilitySummary, isNot('Pure Dart'));
+      } else {
+        expect(NativeSshCrypto.capabilitySummary, isNotEmpty);
+      }
+      // ignore: avoid_print
+      print(
+        '[NativeSshCrypto] available=${NativeSshCrypto.isAvailable}, '
+        'caps=0x${NativeSshCrypto.capabilitiesBitmask.toRadixString(16)}, '
+        'summary=${NativeSshCrypto.capabilitySummary}',
+      );
+    });
+
+    test('cross-verifies AES-GCM, ChaCha20-Poly1305, AES-CTR, and HMAC-SHA256',
+        () {
+      final rng = Random(20261207);
+
+      // 1. AES-GCM (128/192/256, 12B & 20B nonces, 0..64 KiB including oversized >36 KiB).
+      for (final keyLen in [16, 24, 32]) {
+        final key = Uint8List.fromList(
+          List<int>.generate(keyLen, (_) => rng.nextInt(256)),
+        );
+        final nativeGcm = FastAesGcmCipher(key);
+        final dartGcm = FastAesGcmCipher(key, forcePureDart: true);
+        expect(nativeGcm.isNative, NativeSshCrypto.isAvailable);
+        expect(dartGcm.isNative, isFalse);
+
+        for (final size in [0, 1, 15, 16, 63, 64, 4097, 32768, 65536]) {
+          final nonceLen = size == 4097 ? 20 : 12;
+          final nonce = Uint8List.fromList(
+            List<int>.generate(nonceLen, (_) => rng.nextInt(256)),
+          );
+          final aadLen = size == 4097 ? 40 : 4;
+          final aad = Uint8List.fromList(
+            List<int>.generate(aadLen, (_) => rng.nextInt(256)),
+          );
+          final pt = Uint8List.fromList(
+            List<int>.generate(size, (_) => rng.nextInt(256)),
+          );
+
+          final ctNative =
+              nativeGcm.encrypt(nonce: nonce, plaintext: pt, aad: aad);
+          final ctDart = dartGcm.encrypt(nonce: nonce, plaintext: pt, aad: aad);
+          expect(ctNative, ctDart, reason: 'GCM enc key=$keyLen size=$size');
+
+          final decNative = nativeGcm.decrypt(
+            nonce: nonce,
+            ciphertextAndTag: ctDart,
+            aad: aad,
+          );
+          final decDart = dartGcm.decrypt(
+            nonce: nonce,
+            ciphertextAndTag: ctNative,
+            aad: aad,
+          );
+          expect(decNative, pt);
+          expect(decDart, pt);
+        }
+
+        nativeGcm.dispose();
+        nativeGcm.dispose(); // idempotent
+        dartGcm.dispose();
+      }
+
+      // 2. OpenSSH ChaCha20-Poly1305 native vs pure Dart.
+      final chachaKey = Uint8List.fromList(
+        List<int>.generate(64, (_) => rng.nextInt(256)),
+      );
+      final nativeChaCha = OpenSSHChaCha20Poly1305(chachaKey);
+      final dartChaCha =
+          OpenSSHChaCha20Poly1305(chachaKey, forcePureDart: true);
+      expect(nativeChaCha.isNative, NativeSshCrypto.isAvailable);
+      expect(dartChaCha.isNative, isFalse);
+
+      for (final bodyLen in [8, 64, 264, 32768, 40960]) {
+        final packet = Uint8List(4 + bodyLen);
+        ByteData.sublistView(packet, 0, 4).setUint32(0, bodyLen);
+        for (var i = 0; i < bodyLen; i++) {
+          packet[4 + i] = rng.nextInt(256);
+        }
+        final ctNative = nativeChaCha.encryptPacket(packet, 99);
+        final ctDart = dartChaCha.encryptPacket(packet, 99);
+        expect(ctNative, ctDart, reason: 'ChaCha enc body=$bodyLen');
+        expect(nativeChaCha.decryptPacketLength(ctDart, 99), bodyLen);
+        expect(nativeChaCha.decryptPacket(ctDart, 99), packet);
+        expect(dartChaCha.decryptPacket(ctNative, 99), packet);
+      }
+      nativeChaCha.dispose();
+      dartChaCha.dispose();
+
+      // 3. AES-CTR native vs PointyCastle (128/256-bit, multi-packet continuation).
+      if (NativeSshCrypto.isAvailable) {
+        for (final cipherType in [
+          SSHCipherType.aes128ctr,
+          SSHCipherType.aes256ctr,
+        ]) {
+          final key = Uint8List.fromList(
+            List<int>.generate(cipherType.keySize, (_) => rng.nextInt(256)),
+          );
+          final iv = Uint8List.fromList(
+            List<int>.generate(16, (_) => rng.nextInt(256)),
+          );
+          final nativeCtr = NativeSshCrypto.createAesCtrCipher(key, iv)!;
+          final pcCtr =
+              cipherType.createCipher(key, iv, forEncryption: true);
+
+          for (final len in [16, 48, 32768, 49152]) {
+            final pt = Uint8List.fromList(
+              List<int>.generate(len, (_) => rng.nextInt(256)),
+            );
+            final ctNative = nativeCtr.processAll(pt);
+            final ctPc = pcCtr.processAll(pt);
+            expect(ctNative, ctPc, reason: '${cipherType.name} len=$len');
+          }
+          nativeCtr.dispose();
+        }
+
+        // 4. HMAC-SHA256 native vs PointyCastle (prefix, two-prefix ETM, generic Mac).
+        final macKey = Uint8List.fromList(
+          List<int>.generate(32, (_) => rng.nextInt(256)),
+        );
+        final nativeMac = NativeSshCrypto.createHmacSha256(macKey)!;
+        final pcMac = SSHMacType.hmacSha256.createMac(macKey);
+
+        final seq = Uint8List.fromList([0, 0, 0, 42]);
+        final len4 = Uint8List.fromList([0, 0, 0x80, 0]);
+        final payload = Uint8List.fromList(
+          List<int>.generate(32768, (_) => rng.nextInt(256)),
+        );
+
+        pcMac.updateAll(seq);
+        pcMac.updateAll(payload);
+        final expectedStd = pcMac.finish();
+        expect(nativeMac.computeWithPrefix(seq, payload), expectedStd);
+
+        pcMac.updateAll(seq);
+        pcMac.updateAll(len4);
+        pcMac.updateAll(payload);
+        final expectedEtm = pcMac.finish();
+        expect(
+          nativeMac.computeWithTwoPrefixes(seq, len4, payload),
+          expectedEtm,
+        );
+
+        // Generic Mac interface parity.
+        nativeMac.updateAll(seq);
+        nativeMac.updateAll(payload);
+        expect(nativeMac.finish(), expectedStd);
+
+        nativeMac.dispose();
+      }
+    });
+
+    test('benchmarks native FFI vs pure Dart vs PointyCastle on 4 MiB', () {
+      const packetCount = 128;
+      const packetSize = 32 * 1024;
+      const totalBytes = packetCount * packetSize;
+
+      final key = Uint8List.fromList(List<int>.generate(16, (i) => i));
+      final nonce = Uint8List.fromList(List<int>.generate(12, (i) => i + 1));
+      final aad = Uint8List.fromList([0, 0, 0x80, 0]);
+      final pt = Uint8List.fromList(
+        List<int>.generate(packetSize, (i) => (i * 17 + 3) & 0xff),
+      );
+      final out = Uint8List(packetSize + FastAesGcmCipher.tagSize);
+      final dec = Uint8List(packetSize);
+
+      final nativeGcm = FastAesGcmCipher(key);
+      final dartGcm = FastAesGcmCipher(key, forcePureDart: true);
+
+      for (var i = 0; i < 4; i++) {
+        nativeGcm.encryptInto(nonce: nonce, input: pt, output: out, aad: aad);
+        nativeGcm.decryptInto(nonce: nonce, input: out, output: dec, aad: aad);
+        dartGcm.encryptInto(nonce: nonce, input: pt, output: out, aad: aad);
+        dartGcm.decryptInto(nonce: nonce, input: out, output: dec, aad: aad);
+      }
+
+      final nativeSw = Stopwatch()..start();
+      for (var i = 0; i < packetCount; i++) {
+        nonce[11] = i & 0xff;
+        nativeGcm.encryptInto(nonce: nonce, input: pt, output: out, aad: aad);
+        nativeGcm.decryptInto(nonce: nonce, input: out, output: dec, aad: aad);
+      }
+      nativeSw.stop();
+      expect(dec, pt);
+
+      final dartSw = Stopwatch()..start();
+      for (var i = 0; i < packetCount; i++) {
+        nonce[11] = i & 0xff;
+        dartGcm.encryptInto(nonce: nonce, input: pt, output: out, aad: aad);
+        dartGcm.decryptInto(nonce: nonce, input: out, output: dec, aad: aad);
+      }
+      dartSw.stop();
+      expect(dec, pt);
+
+      final totalMb = (totalBytes * 2) / (1024 * 1024);
+      final nativeMbps = totalMb /
+          (nativeSw.elapsedMicroseconds > 0
+              ? nativeSw.elapsedMicroseconds / 1e6
+              : 1e-9);
+      final dartMbps = totalMb /
+          (dartSw.elapsedMicroseconds > 0
+              ? dartSw.elapsedMicroseconds / 1e6
+              : 1e-9);
+
+      // ignore: avoid_print
+      print(
+        '[NativeSshCrypto AES-128-GCM 4+4 MiB] '
+        'active (${NativeSshCrypto.capabilitySummary}): '
+        '${nativeMbps.toStringAsFixed(1)} MB/s (${nativeSw.elapsedMilliseconds} ms) '
+        'vs pure-Dart FastAesGcmCipher: ${dartMbps.toStringAsFixed(1)} MB/s '
+        '(${dartSw.elapsedMilliseconds} ms) => '
+        '${(nativeMbps / dartMbps).toStringAsFixed(1)}x vs pure Dart',
+      );
+
+      nativeGcm.dispose();
+      dartGcm.dispose();
+    });
+
+    test('native FFI rejects invalid key sizes and short ciphertexts without overflow or underflow', () {
+      expect(NativeSshCrypto.createAesGcm(Uint8List(40000)), isNull);
+      expect(NativeSshCrypto.createAesGcm(Uint8List(15)), isNull);
+
+      final gcm = FastAesGcmCipher(Uint8List(16));
+      addTearDown(gcm.dispose);
+      expect(
+        () => gcm.decryptInto(
+          nonce: Uint8List(12),
+          input: Uint8List(10),
+          output: Uint8List(16),
+        ),
+        throwsA(isA<InvalidCipherTextException>()),
+      );
+
+      final chacha = OpenSSHChaCha20Poly1305(Uint8List(64));
+      addTearDown(chacha.dispose);
+      expect(
+        () => chacha.decryptPacket(Uint8List(10), 0),
+        throwsArgumentError,
+      );
+      expect(
+        () => chacha.decryptPacketLength(Uint8List(2), 0),
+        throwsArgumentError,
+      );
+
+      final rawNativeChaCha = NativeSshCrypto.createChaCha20Poly1305(Uint8List(64));
+      if (rawNativeChaCha != null) {
+        addTearDown(rawNativeChaCha.dispose);
+        expect(
+          () => rawNativeChaCha.decryptPacket(Uint8List(10), 0),
+          throwsA(isA<InvalidCipherTextException>()),
+        );
+      }
     });
   });
 }

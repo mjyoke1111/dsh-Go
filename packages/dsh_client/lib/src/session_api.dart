@@ -3,7 +3,6 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -18,6 +17,7 @@ import 'models.dart';
 import 'mux.dart';
 import 'rpc.dart';
 import 'rpc_envelope.dart';
+import 'worker_isolate.dart';
 import 'workspace_upload.dart';
 
 /// `queue` waits for the next turn; `steer` injects into the running turn's
@@ -861,7 +861,7 @@ class DshClient {
   /// Compaction waits for model generation; its request owns the cancellation
   /// signal, so the ordinary HTTP deadline would cancel a healthy compaction.
   Future<CommandResult> executeCommand(String sessionId, String line) async {
-    final compact = RegExp(r'^/compact(?:\s|$)').hasMatch(line.trim());
+    final compact = _compactCommandPattern.hasMatch(line.trim());
     final value = asMap(
       await rpc.call('commands/execute', {
         'agentId': sessionId,
@@ -938,6 +938,7 @@ class DshClient {
   // ---------------------------------------------------------------------------
 
   static final RegExp _refPattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
+  static final RegExp _compactCommandPattern = RegExp(r'^/compact(?:\s|$)');
 
   static void _checkRef(String ref) {
     if (!_refPattern.hasMatch(ref)) {
@@ -1374,4 +1375,4 @@ class _SessionWatch {
   }
 }
 
-Future<Uint8List> _decodeLargeAttachment(String data) => Isolate.run(() => base64Decode(data));
+Future<Uint8List> _decodeLargeAttachment(String data) => DshDecoderWorker.shared.decodeBase64(data);

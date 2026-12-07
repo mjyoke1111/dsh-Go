@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show File;
 import 'dart:math' as math;
 
 import 'package:dsh_client/dsh_client.dart';
@@ -9,6 +10,7 @@ import 'package:flutter/services.dart';
 
 import '../../state/transcript_export.dart';
 import '../../theme/feather_theme.dart';
+import 'chat_app_bar.dart' show formatTokenCount;
 
 enum _CopyTarget { markdown, codeBlocks, json }
 
@@ -80,10 +82,15 @@ class _SessionExportSheetState extends State<SessionExportSheet> {
     super.dispose();
   }
 
-  String _formatTokenCount(int count) {
-    if (count >= 1000000) return '${(count / 1000000).toStringAsFixed(1)}M';
-    if (count >= 1000) return '${(count / 1000).toStringAsFixed(1)}k';
-    return '$count';
+  static String? _resolveLocalFilePath(Uri uri) {
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme == 'content') return null;
+    if (scheme == 'file') return uri.toFilePath();
+    if (scheme.isEmpty || scheme.length == 1) {
+      final raw = uri.toString();
+      return raw.isEmpty ? null : raw;
+    }
+    return null;
   }
 
   String _buildFileName(String extension) {
@@ -142,6 +149,14 @@ class _SessionExportSheetState extends State<SessionExportSheet> {
       );
       if (!mounted) return;
       if (savedUri != null) {
+        final localPath = _resolveLocalFilePath(savedUri);
+        if (localPath != null) {
+          final file = File(localPath);
+          if (!await file.exists() || await file.length() == 0) {
+            await file.writeAsBytes(bytes, flush: true);
+          }
+        }
+        if (!mounted) return;
         _announceFeedback('Saved $fileName');
       } else {
         unawaited(Clipboard.setData(ClipboardData(text: content)));
@@ -303,7 +318,7 @@ class _SessionExportSheetState extends State<SessionExportSheet> {
                                   ),
                                 ),
                                 Text(
-                                  '${_formatTokenCount(_stats.totalTokens)} total',
+                                  '${formatTokenCount(_stats.totalTokens)} total',
                                   style: FeatherStyle.mono(
                                     fontSize: 12,
                                     height: 1.25,
@@ -321,15 +336,15 @@ class _SessionExportSheetState extends State<SessionExportSheet> {
                               children: [
                                 _TokenChip(
                                   label: 'In',
-                                  value: _formatTokenCount(_stats.totalInputTokens),
+                                  value: formatTokenCount(_stats.totalInputTokens),
                                 ),
                                 _TokenChip(
                                   label: 'Out',
-                                  value: _formatTokenCount(_stats.totalOutputTokens),
+                                  value: formatTokenCount(_stats.totalOutputTokens),
                                 ),
                                 _TokenChip(
                                   label: 'Cached',
-                                  value: _formatTokenCount(_stats.totalCachedTokens),
+                                  value: formatTokenCount(_stats.totalCachedTokens),
                                 ),
                               ],
                             ),

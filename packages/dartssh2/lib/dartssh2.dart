@@ -41,3 +41,6 @@ export 'src/http/http_client.dart';
 export 'src/http/http_exception.dart';
 export 'src/http/http_content_type.dart';
 export 'src/http/http_headers.dart';
+
+export 'src/utils/fast_aes_gcm.dart' show FastAesGcmCipher;
+export 'src/utils/native_crypto.dart' show NativeSshCrypto;

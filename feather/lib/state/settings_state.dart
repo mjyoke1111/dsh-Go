@@ -4,6 +4,7 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../core/direct_http_endpoint.dart';
 import 'chat_state.dart';
 import 'connection_state.dart';
 import 'shared_prefs_provider.dart';
@@ -234,7 +235,7 @@ class SettingsController extends Notifier<FeatherSettingsState> {
       if (!ref.mounted || connGen != _connGen || readGen != _readGen) return;
       state = state.copyWith(
         loadingProviders: (_inFlightReads - 1 + _inFlightMutations) > 0,
-        providerError: _formatError(error),
+        providerError: formatFeatherError(error),
       );
     } finally {
       if (connGen == _connGen && _inFlightReads > 0) {
@@ -278,7 +279,7 @@ class SettingsController extends Notifier<FeatherSettingsState> {
       if (ref.mounted && connGen == _connGen && mutGen == _mutationGen) {
         state = state.copyWith(
           loadingProviders: (_inFlightReads + _inFlightMutations - 1) > 0,
-          providerError: _formatError(error),
+          providerError: formatFeatherError(error),
         );
       }
       rethrow;
@@ -318,7 +319,7 @@ class SettingsController extends Notifier<FeatherSettingsState> {
       if (ref.mounted && connGen == _connGen && mutGen == _mutationGen) {
         state = state.copyWith(
           loadingProviders: (_inFlightReads + _inFlightMutations - 1) > 0,
-          providerError: _formatError(error),
+          providerError: formatFeatherError(error),
         );
       }
       rethrow;
@@ -413,7 +414,7 @@ class SettingsController extends Notifier<FeatherSettingsState> {
       if (ref.mounted && connGen == _connGen && mutGen == _mutationGen) {
         state = state.copyWith(
           loadingProviders: (_inFlightReads + _inFlightMutations - 1) > 0,
-          providerError: _formatError(error),
+          providerError: formatFeatherError(error),
         );
       }
       rethrow;
@@ -452,7 +453,7 @@ class SettingsController extends Notifier<FeatherSettingsState> {
       if (ref.mounted && connGen == _connGen && mutGen == _mutationGen) {
         state = state.copyWith(
           loadingProviders: (_inFlightReads + _inFlightMutations - 1) > 0,
-          providerError: _formatError(error),
+          providerError: formatFeatherError(error),
         );
       }
       rethrow;
@@ -506,11 +507,6 @@ class SettingsController extends Notifier<FeatherSettingsState> {
     if (key.length <= 8) return '••••••••';
     return '${key.substring(0, 4)}••••${key.substring(key.length - 4)}';
   }
-
-  static String _formatError(Object error) {
-    if (error is DshException) return error.message;
-    return error.toString();
-  }
 }
 
 final settingsProvider = NotifierProvider<SettingsController, FeatherSettingsState>(
@@ -530,15 +526,6 @@ class ThemeModeController extends Notifier<ThemeMode> {
   void syncFromSettings(ThemeMode mode) {
     if (state == mode) return;
     state = mode;
-  }
-
-  Future<void> setThemeMode(ThemeMode mode) async {
-    if (state == mode) return;
-    state = mode;
-    await ref.read(sharedPreferencesProvider).setString(SettingsController._themeModeKey, mode.name);
-    if (ref.read(settingsProvider.exists)) {
-      await ref.read(settingsProvider.notifier).setThemeMode(mode);
-    }
   }
 }
 

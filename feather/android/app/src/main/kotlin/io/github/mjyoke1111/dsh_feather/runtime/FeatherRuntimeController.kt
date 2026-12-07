@@ -345,11 +345,6 @@ class FeatherRuntimeController internal constructor(
         }
     }
 
-    fun isInstalled(): Boolean {
-        awaitInitialStateBriefly()
-        return synchronized(stateLock) { isInstalledLocked() }
-    }
-
     /**
      * Computes runtime capabilities, launch method, rootfs disk footprint, and Node 24
      * compile-cache statistics. Walks the filesystem without following symlinks and

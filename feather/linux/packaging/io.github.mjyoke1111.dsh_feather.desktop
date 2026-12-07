@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DSH Feather
+Comment=Ultra-lightweight client inspired by DeepSeek Harness
+Exec=dsh_feather
+Icon=io.github.mjyoke1111.dsh_feather
+Terminal=false
+Categories=Development;Utility;Network;
+StartupWMClass=io.github.mjyoke1111.dsh_feather

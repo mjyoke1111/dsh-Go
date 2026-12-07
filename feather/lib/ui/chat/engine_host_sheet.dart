@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/feather_platform.dart';
 import '../../core/runtime_contract.dart';
 import '../../runtime/engine_hibernate.dart';
 import '../../runtime/runtime_controller.dart';
@@ -59,6 +60,7 @@ class _EngineHostControlSheetState extends ConsumerState<EngineHostControlSheet>
   @override
   Widget build(BuildContext context) {
     final c = context.featherColors;
+    final platform = ref.watch(featherPlatformProvider);
     final hostsState = ref.watch(hostsProvider);
     final runtime = ref.watch(runtimeStatusProvider);
     final (connPhase, isConnected, connError, lastLatencyMs) = ref.watch(
@@ -69,11 +71,18 @@ class _EngineHostControlSheetState extends ConsumerState<EngineHostControlSheet>
     final isConnecting = connPhase == ConnectionPhase.connecting;
     final hibernated = ref.watch(engineHibernatedProvider);
     final host = hostsState.activeHost;
-    final runtimeError = host.isLocal ? runtime.errorMessage?.trim() : null;
+    final hasActiveHost = platform.supportsLocalRuntime || !host.isLocal;
+    final selectableHosts = platform.supportsLocalRuntime
+        ? hostsState.hosts
+        : <HostProfile>[
+            for (final h in hostsState.hosts)
+              if (!h.isLocal) h,
+          ];
+    final runtimeError = (host.isLocal && platform.supportsLocalRuntime) ? runtime.errorMessage?.trim() : null;
     final activeError = (runtimeError != null && runtimeError.isNotEmpty)
         ? runtimeError
         : (connError?.trim().isNotEmpty == true ? connError!.trim() : null);
-    final busyLabel = host.isLocal
+    final busyLabel = (host.isLocal && platform.supportsLocalRuntime)
         ? switch (runtime.phase) {
             RuntimePhase.starting => 'Starting...',
             RuntimePhase.stopping => 'Stopping...',
@@ -131,14 +140,14 @@ class _EngineHostControlSheetState extends ConsumerState<EngineHostControlSheet>
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         Text(
-                          host.name,
+                          hasActiveHost ? host.displayNameFor(platform) : 'No Host Selected',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.titleSmall,
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          host.subtitle,
+                          hasActiveHost ? host.subtitleFor(platform) : 'Add a remote or SSH host to connect',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: FeatherStyle.mono(fontSize: 11.5, color: c.inkMuted),
@@ -229,12 +238,20 @@ class _EngineHostControlSheetState extends ConsumerState<EngineHostControlSheet>
                           spacing: 8,
                           runSpacing: 8,
                           children: [
-                            if (host.isLocal) ...[
+                            if (!hasActiveHost)
+                              FilledButton(
+                                onPressed: () {
+                                  Navigator.of(context).pop();
+                                  unawaited(widget.onAddHost());
+                                },
+                                child: const Text('Add Remote / SSH Host'),
+                              )
+                            else if (host.isLocal && platform.supportsAndroidLocalRuntime) ...[
                               if (!(runtime.phase.isInstalled || runtime.runtimeVersion != null) &&
                                   !runtime.phase.isBusy)
                                 FilledButton(
                                   onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).installAndStart()),
-                                  child: const Text('Install (~163 MB)'),
+                                  child: Text('Install (${FeatherRuntimeRelease.approxInstallLabel})'),
                                 ),
                               if (runtime.phase == RuntimePhase.installed ||
                                   (runtime.phase == RuntimePhase.error && runtime.runtimeVersion != null))
@@ -247,6 +264,37 @@ class _EngineHostControlSheetState extends ConsumerState<EngineHostControlSheet>
                                     }
                                   },
                                   child: Text(hibernated ? 'Wake' : 'Start'),
+                                ),
+                              if (runtime.phase == RuntimePhase.running) ...[
+                                OutlinedButton(
+                                  onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).stop()),
+                                  child: const Text('Stop'),
+                                ),
+                                OutlinedButton(
+                                  onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).restart()),
+                                  child: const Text('Restart'),
+                                ),
+                              ],
+                              if (runtime.phase.isInstalled || runtime.phase == RuntimePhase.error)
+                                OutlinedButton(
+                                  onPressed: () => unawaited(showEngineLogsSheet(context, ref)),
+                                  child: const Text('Logs'),
+                                ),
+                            ] else if (host.isLocal && platform.supportsDesktopLocalEngine) ...[
+                              if (runtime.phase != RuntimePhase.running && !runtime.phase.isBusy)
+                                FilledButton(
+                                  onPressed: () {
+                                    if (hibernated && runtime.phase == RuntimePhase.installed) {
+                                      unawaited(ref.read(engineHibernatedProvider.notifier).wakeIfHibernated());
+                                    } else {
+                                      unawaited(ref.read(runtimeStatusProvider.notifier).start());
+                                    }
+                                  },
+                                  child: Text(
+                                    hibernated && runtime.phase == RuntimePhase.installed
+                                        ? 'Wake Local dsh'
+                                        : 'Start Local dsh',
+                                  ),
                                 ),
                               if (runtime.phase == RuntimePhase.running) ...[
                                 OutlinedButton(
@@ -299,44 +347,54 @@ class _EngineHostControlSheetState extends ConsumerState<EngineHostControlSheet>
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(color: c.border, width: 1),
                     ),
-                    child: Column(
-                      children: [
-                        for (var i = 0; i < hostsState.hosts.length; i++) ...[
-                          if (i > 0) Divider(color: c.border, height: 1),
-                          InkWell(
-                            onTap: () {
-                              final target = hostsState.hosts[i];
-                              unawaited(ref.read(hostsProvider.notifier).selectHost(target.id));
-                              ref.read(engineHibernatedProvider.notifier).onActiveHostChanged(target.isLocal);
-                              Navigator.of(context).pop();
-                            },
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
-                              child: Row(
-                                children: [
-                                  Icon(
-                                    hostsState.hosts[i].id == hostsState.activeHostId
-                                        ? Icons.check_circle_rounded
-                                        : Icons.circle_outlined,
-                                    size: 17,
-                                    color: hostsState.hosts[i].id == hostsState.activeHostId ? c.accent : c.inkMuted,
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Text(
-                                      hostsState.hosts[i].name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(fontSize: 14, color: c.ink),
+                    child: selectableHosts.isEmpty
+                        ? Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Text(
+                              'No remote hosts saved yet.',
+                              style: TextStyle(fontSize: 13, color: c.inkMuted),
+                            ),
+                          )
+                        : Column(
+                            children: [
+                              for (var i = 0; i < selectableHosts.length; i++) ...[
+                                if (i > 0) Divider(color: c.border, height: 1),
+                                InkWell(
+                                  onTap: () {
+                                    final target = selectableHosts[i];
+                                    unawaited(ref.read(hostsProvider.notifier).selectHost(target.id));
+                                    ref.read(engineHibernatedProvider.notifier).onActiveHostChanged(target.isLocal);
+                                    Navigator.of(context).pop();
+                                  },
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          selectableHosts[i].id == hostsState.activeHostId
+                                              ? Icons.check_circle_rounded
+                                              : Icons.circle_outlined,
+                                          size: 17,
+                                          color: selectableHosts[i].id == hostsState.activeHostId
+                                              ? c.accent
+                                              : c.inkMuted,
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Expanded(
+                                          child: Text(
+                                            selectableHosts[i].displayNameFor(platform),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(fontSize: 14, color: c.ink),
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
-                                ],
-                              ),
-                            ),
+                                ),
+                              ],
+                            ],
                           ),
-                        ],
-                      ],
-                    ),
                   ),
                   const SizedBox(height: 10),
                   Wrap(

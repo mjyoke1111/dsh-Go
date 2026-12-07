@@ -47,8 +47,10 @@ const dshGoViewsPath = '/dsh-go/v1/views';
 const dshGoStreamPath = '/dsh-go/v1/stream';
 const dshGoInvokePath = '/dsh-go/v1/invoke';
 
+final RegExp _pickedFileRequestPattern = RegExp(r'^[A-Za-z0-9_-]{32}$');
+
 String _pickedFilePath(String request, String operation) {
-  if (!RegExp(r'^[A-Za-z0-9_-]{32}$').hasMatch(request)) throw ArgumentError('invalid file request');
+  if (!_pickedFileRequestPattern.hasMatch(request)) throw ArgumentError('invalid file request');
   return '/dsh-go/v1/files/$request/$operation';
 }
 
@@ -1050,7 +1052,7 @@ class DshGoOverlay {
     final channel = asString(map?['channel']);
     final text = asString(map?['text']);
     if (id == null || (channel != null && !dshGoValidId(channel))) return null;
-    if (text != null && (text.runes.length > 240 || utf8.encode(text).length > 1024)) return null;
+    if (text != null && (text.runes.length > 240 || utf8ByteLength(text) > 1024)) return null;
     if (channel == null && text == null) return null;
     return DshGoOverlay(id, channel: channel, text: text);
   }
@@ -1084,7 +1086,7 @@ JsonMap? dshGoMicroData(Object? value) {
   if (map.containsKey('text') && (text is! String || text.runes.length > 240)) return null;
   final progress = map['progress'];
   if (progress != null && (progress is! num || !progress.isFinite || progress < 0 || progress > 1)) return null;
-  if (utf8.encode(jsonEncode(map)).length > 1024) return null;
+  if (utf8ByteLength(jsonEncode(map)) > 1024) return null;
   return Map.unmodifiable(map);
 }
 
@@ -1710,7 +1712,7 @@ class DshGoStream {
         _send({'t': 'pong', 'at': ?map['at']});
         return;
       case 'micro.data' || 'micro.end':
-        _onMicro(map, utf8.encode(raw).length);
+        _onMicro(map, utf8ByteLength(raw));
         return;
       case 'data' || 'patch' || 'sync' || 'stale' || 'end':
         break;
@@ -1725,7 +1727,7 @@ class DshGoStream {
         sub
           ..data = map['data']
           ..rev = asString(map['rev']);
-        _emit(sub, DshGoData(sub.data, sub.rev, bytes: utf8.encode(raw).length));
+        _emit(sub, DshGoData(sub.data, sub.rev, bytes: utf8ByteLength(raw)));
       case 'patch':
         final base = asString(map['base']);
         if (base == null || base != sub.rev) {
@@ -1736,7 +1738,7 @@ class DshGoStream {
         sub
           ..data = mergePatch(sub.data, map['merge'])
           ..rev = asString(map['rev']);
-        _emit(sub, DshGoData(sub.data, sub.rev, bytes: utf8.encode(raw).length));
+        _emit(sub, DshGoData(sub.data, sub.rev, bytes: utf8ByteLength(raw)));
       case 'stale':
         _emit(sub, const DshGoStale());
       case 'end':

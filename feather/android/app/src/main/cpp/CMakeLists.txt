@@ -5,6 +5,7 @@ add_library(feather_extract SHARED
     zstddeclib.c
     feather_extract.c
     feather_extract_jni.c
+    feather_crypto.c
 )
 
 target_compile_features(feather_extract PRIVATE c_std_11)
@@ -30,6 +31,7 @@ target_compile_options(feather_extract PRIVATE
 set_source_files_properties(
     feather_extract.c
     feather_extract_jni.c
+    feather_crypto.c
     PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror"
 )
 
