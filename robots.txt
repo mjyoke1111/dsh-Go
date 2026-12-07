@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://mjyoke1111.github.io/dsh-Go/sitemap.xml

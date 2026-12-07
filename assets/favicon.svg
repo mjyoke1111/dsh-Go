@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="fv-bg" gradientUnits="userSpaceOnUse" x1="4" y1="2" x2="60" y2="62">
+      <stop offset="0%" stop-color="#5877FF"/>
+      <stop offset="50%" stop-color="#415FF2"/>
+      <stop offset="100%" stop-color="#243DC9"/>
+    </linearGradient>
+    <linearGradient id="fv-plume" gradientUnits="userSpaceOnUse" x1="14" y1="54" x2="52" y2="12">
+      <stop offset="0%" stop-color="#D4E3FF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <clipPath id="fv-clip">
+      <rect x="2" y="2" width="60" height="60" rx="15" ry="15"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#fv-clip)">
+    <rect x="2" y="2" width="60" height="60" fill="url(#fv-bg)"/>
+    <g transform="translate(2, 2) scale(0.833333) translate(-18, -18)">
+      <path d="M76.4,25C79.8,31.4 79.4,40.4 76.2,48C72.6,48.8 67.2,50.8 64.4,53C68.6,53 73,53.9 75,55.2C73,67.2 64.8,77.8 52.4,79.6C43.4,80.9 34.4,79.6 27.6,80.4C26.2,80.5 25.6,79.4 26.4,78.1C28,75.6 29,73.2 28.8,70.6C27.4,62.4 29.8,52.8 36.4,44.8C40.2,44.6 45.4,43.8 48.4,43C44.6,41.2 41.4,39.8 40.2,38.8C48.8,29.8 62.2,24.4 76.4,25Z" fill="url(#fv-plume)"/>
+      <circle cx="77.2" cy="72" r="4.6" fill="#EEF4FF"/>
+    </g>
+  </g>
+</svg>
