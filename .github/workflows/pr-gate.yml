@@ -10,7 +10,7 @@ name: PR Gate
 
 on:
   schedule:
-    - cron: '*/10 * * * *'
+    - cron: '7 4 * * 1' # weekly (UTC)
   workflow_dispatch:
 
 concurrency:
