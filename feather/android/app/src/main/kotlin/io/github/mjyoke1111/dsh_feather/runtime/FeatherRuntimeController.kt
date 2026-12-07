@@ -2,10 +2,18 @@ package io.github.mjyoke1111.dsh_feather.runtime
 
 import android.app.ActivityManager
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import java.io.File
+import java.io.IOException
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
@@ -35,6 +43,9 @@ class FeatherRuntimeController private constructor(private val app: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "feather-runtime-worker") }
+    private val diagnosticsWorker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "feather-runtime-diagnostics").apply { isDaemon = true }
+    }
     private val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val downloader = FeatherRuntimeDownloader()
 
@@ -134,6 +145,102 @@ class FeatherRuntimeController private constructor(private val app: Context) {
     }
 
     fun isInstalled(): Boolean = synchronized(stateLock) { isInstalledLocked() }
+
+    /**
+     * Computes runtime capabilities, launch method, rootfs disk footprint, and Node 24
+     * compile-cache statistics. Walks the filesystem without following symlinks and
+     * must be called off the UI thread (see [diagnosticsAsync]).
+     */
+    fun diagnostics(): Map<String, Any?> {
+        val rootfs = FeatherRuntimeDownloader.rootfsDir(app)
+        val (activeMethod, cachedVer, cachedMan) = synchronized(stateLock) {
+            Triple(launchMethod, installedVersion, cachedManifest)
+        }
+        val resolvedVersion = cachedVer ?: FeatherRuntimeDownloader.installedVersion(app)
+        val resolvedManifest = cachedMan ?: if (resolvedVersion != null) {
+            FeatherRuntimeDownloader.loadInstalledManifest(app)
+        } else {
+            null
+        }
+        val rootfsExists = Files.isDirectory(rootfs.toPath(), LinkOption.NOFOLLOW_LINKS)
+        val detectedMethod = activeMethod?.wire ?: if (rootfsExists) {
+            val abi = resolvedManifest?.abi?.ifEmpty { "arm64-v8a" } ?: "arm64-v8a"
+            val directFailed = resolvedVersion != null &&
+                prefs.getString(KEY_DIRECT_FAILED_VERSION, null) == resolvedVersion
+            val tawcFailed = resolvedVersion != null &&
+                prefs.getString(KEY_TAWC_FAILED_VERSION, null) == resolvedVersion
+            runCatching {
+                FeatherLaunch.selectMethod(
+                    rootfs = rootfs,
+                    abi = abi,
+                    nativeLibraryDir = app.applicationInfo.nativeLibraryDir,
+                    apiLevel = Build.VERSION.SDK_INT,
+                    directFailed = directFailed,
+                    tawcFailed = tawcFailed,
+                ).wire
+            }.getOrNull()
+        } else {
+            null
+        }
+
+        val rootfsStats = if (rootfsExists) computeDirectoryStats(rootfs) else DirectoryStats.EMPTY
+        val compileCacheDir = resolveCompileCacheDir(rootfs)
+        val compileCacheStats = if (compileCacheDir != null) {
+            computeDirectoryStats(compileCacheDir)
+        } else {
+            DirectoryStats.EMPTY
+        }
+
+        return linkedMapOf(
+            "nativeExtractorAvailable" to NativeExtractor.isAvailable,
+            "launchMethod" to detectedMethod,
+            "runtimeVersion" to resolvedVersion,
+            "v8HeapCapMb" to v8HeapCapMb,
+            "rootfsBytes" to rootfsStats.bytes,
+            "compileCacheBytes" to compileCacheStats.bytes,
+            "compileCacheFiles" to compileCacheStats.files,
+        )
+    }
+
+    fun diagnosticsAsync(
+        onSuccess: (Map<String, Any?>) -> Unit,
+        onError: (Throwable) -> Unit = {},
+    ) {
+        diagnosticsWorker.execute {
+            try {
+                val snapshot = diagnostics()
+                postMain { onSuccess(snapshot) }
+            } catch (t: Throwable) {
+                postMain { onError(t) }
+            }
+        }
+    }
+
+    /**
+     * Safely removes all entries inside `{rootfs}/root/.cache/node-compile-cache`
+     * without following symlinks and returns total bytes freed. Must be called off
+     * the UI thread (see [clearCompileCacheAsync]).
+     */
+    fun clearCompileCache(): Long {
+        val rootfs = FeatherRuntimeDownloader.rootfsDir(app)
+        val freed = clearCompileCacheInRootfs(rootfs)
+        appendLog("[feather] cleared Node compile cache ($freed bytes freed)")
+        return freed
+    }
+
+    fun clearCompileCacheAsync(
+        onSuccess: (Long) -> Unit,
+        onError: (Throwable) -> Unit = {},
+    ) {
+        diagnosticsWorker.execute {
+            try {
+                val freed = clearCompileCache()
+                postMain { onSuccess(freed) }
+            } catch (t: Throwable) {
+                postMain { onError(t) }
+            }
+        }
+    }
 
     /**
      * Installs the pinned arm64-v8a runtime on demand if not yet installed,
@@ -718,6 +825,125 @@ class FeatherRuntimeController private constructor(private val app: Context) {
         private const val KEY_TAWC_FAILED_VERSION = "tawc_failed_version"
         private const val NOTIF_PROGRESS_STEP_PCT = 5
         private const val NOTIF_PROGRESS_INTERVAL_MS = 2_000L
+        private val COMPILE_CACHE_SEGMENTS = listOf("root", ".cache", "node-compile-cache")
+
+        internal data class DirectoryStats(val bytes: Long, val files: Int) {
+            companion object {
+                val EMPTY = DirectoryStats(0L, 0)
+            }
+        }
+
+        /**
+         * Resolves `{rootfs}/root/.cache/node-compile-cache` only when every path segment
+         * from [rootfs] downward is a real directory (never following symlinks).
+         */
+        internal fun resolveCompileCacheDir(rootfs: File): File? {
+            var current = rootfs
+            if (Files.isSymbolicLink(current.toPath()) ||
+                !Files.isDirectory(current.toPath(), LinkOption.NOFOLLOW_LINKS)
+            ) {
+                return null
+            }
+            for (segment in COMPILE_CACHE_SEGMENTS) {
+                current = File(current, segment)
+                val path = current.toPath()
+                if (Files.isSymbolicLink(path) || !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                    return null
+                }
+            }
+            return current
+        }
+
+        /**
+         * Walks [dir] without following symlinks and sums apparent regular-file bytes
+         * and regular-file count, tolerating concurrent deletions or unreadable entries.
+         */
+        internal fun computeDirectoryStats(dir: File): DirectoryStats {
+            val rootPath = dir.toPath()
+            if (Files.isSymbolicLink(rootPath) || !Files.isDirectory(rootPath, LinkOption.NOFOLLOW_LINKS)) {
+                return DirectoryStats.EMPTY
+            }
+            var totalBytes = 0L
+            var fileCount = 0
+            runCatching {
+                Files.walkFileTree(
+                    rootPath,
+                    object : SimpleFileVisitor<Path>() {
+                        override fun preVisitDirectory(
+                            d: Path,
+                            attrs: BasicFileAttributes,
+                        ): FileVisitResult =
+                            if (attrs.isSymbolicLink) FileVisitResult.SKIP_SUBTREE else FileVisitResult.CONTINUE
+
+                        override fun visitFile(
+                            file: Path,
+                            attrs: BasicFileAttributes,
+                        ): FileVisitResult {
+                            if (attrs.isRegularFile) {
+                                totalBytes += attrs.size().coerceAtLeast(0L)
+                                fileCount++
+                            }
+                            return FileVisitResult.CONTINUE
+                        }
+
+                        override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult =
+                            FileVisitResult.CONTINUE
+                    },
+                )
+            }
+            return DirectoryStats(bytes = totalBytes, files = fileCount)
+        }
+
+        /**
+         * Deletes all entries inside `{rootfs}/root/.cache/node-compile-cache` safely
+         * without following symlinks, preserving the empty cache directory and returning
+         * total regular-file bytes freed.
+         */
+        internal fun clearCompileCacheInRootfs(rootfs: File): Long {
+            val cacheDir = resolveCompileCacheDir(rootfs) ?: return 0L
+            var freedBytes = 0L
+
+            fun deleteTreeCountingBytes(target: Path, keepRoot: Boolean) {
+                val attrs = runCatching {
+                    Files.readAttributes(target, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                }.getOrNull() ?: return
+
+                if (attrs.isSymbolicLink) {
+                    if (!keepRoot) {
+                        runCatching { Files.deleteIfExists(target) }
+                    }
+                    return
+                }
+                if (attrs.isDirectory) {
+                    val file = target.toFile()
+                    if (!file.canWrite()) {
+                        runCatching { file.setWritable(true) }
+                    }
+                    val children = runCatching {
+                        Files.newDirectoryStream(target).use { stream -> stream.toList() }
+                    }.getOrDefault(emptyList())
+                    for (child in children) {
+                        deleteTreeCountingBytes(child, keepRoot = false)
+                    }
+                    if (!keepRoot) {
+                        runCatching { Files.deleteIfExists(target) }
+                    }
+                    return
+                }
+                val size = if (attrs.isRegularFile) attrs.size().coerceAtLeast(0L) else 0L
+                val file = target.toFile()
+                if (!file.canWrite()) {
+                    runCatching { file.setWritable(true) }
+                }
+                val deleted = runCatching { Files.deleteIfExists(target) }.getOrDefault(false)
+                if (deleted) {
+                    freedBytes += size
+                }
+            }
+
+            deleteTreeCountingBytes(cacheDir.toPath(), keepRoot = true)
+            return freedBytes
+        }
 
         @Volatile
         private var instance: FeatherRuntimeController? = null

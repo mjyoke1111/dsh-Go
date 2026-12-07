@@ -21,10 +21,225 @@ import 'transcript_export.dart';
 export 'transcript_export.dart' show formatTranscriptMarkdown;
 
 const String _kChatPreviewKeyPrefix = 'feather.cache.chat_preview.v1.';
+const String _kChatPreviewSnippetsKeyPrefix = 'feather.cache.chat_snippets.v1.';
 const int _kMaxPreviewItems = 12;
 const int _kMaxPreviewTextChars = 4096;
+const int _kMaxPreviewSnippetSessions = 40;
+const int _kMaxPreviewSnippetPartChars = 180;
+const int _kMaxPreviewSnippetTotalChars = 600;
 const int _kMemoryCacheCapacity = 10;
 const Duration _kPreviewSaveDebounce = Duration(milliseconds: 500);
+
+final RegExp _kWhitespaceRunPattern = RegExp(r'\s+');
+
+String _normalizeSnippetText(String raw) => raw.replaceAll(_kWhitespaceRunPattern, ' ').trim();
+
+String _safeClipSnippet(String text, int maxChars) {
+  if (text.length <= maxChars) return text;
+  var cut = maxChars - 1;
+  if (cut > 0 && text.codeUnitAt(cut - 1) >= 0xD800 && text.codeUnitAt(cut - 1) <= 0xDBFF) {
+    cut--;
+  }
+  return '${text.substring(0, cut).trimRight()}…';
+}
+
+String _composeSnippetFromTexts(List<String> rawTexts) {
+  final cleaned = <String>[];
+  for (final raw in rawTexts) {
+    final normalized = _normalizeSnippetText(raw);
+    if (normalized.isNotEmpty) cleaned.add(normalized);
+  }
+  if (cleaned.isEmpty) return '';
+  final recent = cleaned.length > 4 ? cleaned.sublist(cleaned.length - 4) : cleaned;
+  final perPartCap = recent.length == 1
+      ? _kMaxPreviewSnippetTotalChars
+      : _kMaxPreviewSnippetPartChars;
+  final parts = <String>[];
+  var totalLen = 0;
+  for (final text in recent) {
+    final clipped = _safeClipSnippet(text, perPartCap);
+    final addedLen = parts.isEmpty ? clipped.length : clipped.length + 3;
+    if (totalLen + addedLen > _kMaxPreviewSnippetTotalChars && parts.isNotEmpty) {
+      break;
+    }
+    parts.add(clipped);
+    totalLen += addedLen;
+  }
+  return parts.join(' · ');
+}
+
+String _extractSnippetFromChatItems(List<ChatItem> items) {
+  final primary = <String>[];
+  final fallback = <String>[];
+  for (final item in items) {
+    switch (item) {
+      case UserChatItem():
+        if (item.text.trim().isNotEmpty) primary.add(item.text);
+      case AssistantChatItem():
+        if (item.text.trim().isNotEmpty) primary.add(item.text);
+      case NoticeChatItem():
+        if (item.text.trim().isNotEmpty) fallback.add(item.text);
+      case ToolChatItem():
+        break;
+    }
+  }
+  return _composeSnippetFromTexts(primary.isNotEmpty ? primary : fallback);
+}
+
+String _extractSnippetFromRawPreviewItems(List<Object?> rawItems) {
+  final primary = <String>[];
+  final fallback = <String>[];
+  for (final entry in rawItems) {
+    if (entry is! Map) continue;
+    final kind = entry['kind'];
+    final text = entry['text'];
+    if (text is! String || text.trim().isEmpty) continue;
+    if (kind == 'user' || kind == 'assistant') {
+      primary.add(text);
+    } else if (kind == 'notice') {
+      fallback.add(text);
+    }
+  }
+  return _composeSnippetFromTexts(primary.isNotEmpty ? primary : fallback);
+}
+
+/// Loads cached searchable preview snippets (`sessionId -> preview excerpt`)
+/// for [hostId] from [SharedPreferences].
+///
+/// Combines the multi-session snippet index (`feather.cache.chat_snippets.v1.<hostId>`)
+/// with the active cold-start preview payload (`feather.cache.chat_preview.v1.<hostId>`).
+Map<String, String> loadCachedPreviewSnippets(SharedPreferences? prefs, String hostId) {
+  if (prefs == null || hostId.isEmpty) return const <String, String>{};
+  final result = <String, String>{};
+
+  final rawIndex = prefs.getString('$_kChatPreviewSnippetsKeyPrefix$hostId');
+  if (rawIndex != null && rawIndex.isNotEmpty) {
+    try {
+      final decoded = jsonDecode(rawIndex);
+      if (decoded is Map) {
+        for (final entry in decoded.entries) {
+          final key = entry.key;
+          final value = entry.value;
+          if (key is String && key.isNotEmpty && value is String) {
+            final normalized = _normalizeSnippetText(value);
+            if (normalized.isNotEmpty) {
+              result[key] = normalized;
+            }
+          }
+        }
+      }
+    } on Object {
+      // Ignore malformed snippet index.
+    }
+  }
+
+  final rawPreview = prefs.getString('$_kChatPreviewKeyPrefix$hostId');
+  if (rawPreview != null && rawPreview.isNotEmpty) {
+    try {
+      final decoded = jsonDecode(rawPreview);
+      if (decoded is Map) {
+        final nestedSnippets = decoded['snippets'];
+        if (nestedSnippets is Map) {
+          for (final entry in nestedSnippets.entries) {
+            final key = entry.key;
+            final value = entry.value;
+            if (key is String && key.isNotEmpty && value is String) {
+              final normalized = _normalizeSnippetText(value);
+              if (normalized.isNotEmpty) {
+                result[key] = normalized;
+              }
+            }
+          }
+        }
+        final sessionId = decoded['sessionId'];
+        final rawItems = decoded['items'];
+        if (sessionId is String && sessionId.isNotEmpty && rawItems is List) {
+          final snippet = _extractSnippetFromRawPreviewItems(rawItems);
+          if (snippet.isNotEmpty) {
+            result.remove(sessionId);
+            result[sessionId] = snippet;
+          }
+        }
+      }
+    } on Object {
+      // Ignore malformed cold-start preview payload.
+    }
+  }
+
+  if (result.isEmpty) return const <String, String>{};
+  return Map<String, String>.unmodifiable(result);
+}
+
+Future<void> _writeCachedPreviewSnippet(
+  SharedPreferences prefs,
+  String hostId,
+  String sessionId,
+  String snippet,
+) async {
+  if (hostId.isEmpty || sessionId.isEmpty || snippet.isEmpty) return;
+  final key = '$_kChatPreviewSnippetsKeyPrefix$hostId';
+  final map = <String, String>{};
+  final raw = prefs.getString(key);
+  if (raw != null && raw.isNotEmpty) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        for (final entry in decoded.entries) {
+          if (entry.key is String && entry.value is String) {
+            map[entry.key as String] = entry.value as String;
+          }
+        }
+      }
+    } on Object {
+      // Reset corrupted snippet index.
+    }
+  }
+  map.remove(sessionId);
+  map[sessionId] = snippet;
+  while (map.length > _kMaxPreviewSnippetSessions) {
+    map.remove(map.keys.first);
+  }
+  try {
+    await prefs.setString(key, jsonEncode(map));
+  } on Object {
+    // Best-effort snippet index persistence.
+  }
+}
+
+/// Removes a deleted or archived session's persisted preview snippet for [hostId].
+Future<void> removeCachedPreviewSnippet(
+  SharedPreferences? prefs,
+  String hostId,
+  String sessionId,
+) async {
+  if (prefs == null || hostId.isEmpty || sessionId.isEmpty) return;
+  final key = '$_kChatPreviewSnippetsKeyPrefix$hostId';
+  final raw = prefs.getString(key);
+  if (raw == null || raw.isEmpty) return;
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return;
+    var removed = false;
+    final map = <String, String>{};
+    for (final entry in decoded.entries) {
+      if (entry.key == sessionId) {
+        removed = true;
+        continue;
+      }
+      if (entry.key is String && entry.value is String) {
+        map[entry.key as String] = entry.value as String;
+      }
+    }
+    if (!removed) return;
+    if (map.isEmpty) {
+      await prefs.remove(key);
+    } else {
+      await prefs.setString(key, jsonEncode(map));
+    }
+  } on Object {
+    // Best-effort cleanup.
+  }
+}
 
 final Random _uuidRandom = Random.secure();
 
@@ -37,14 +252,15 @@ String _uuidV4() {
       '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
 }
 
-/// Adaptive burst-coalescing delay for live streaming deltas.
+/// Adaptive 120Hz burst-coalescing delay for live streaming deltas.
 ///
-/// Keeps small chats snappy at 32 ms, steps down to 64 ms at >= 40 items,
-/// and throttles long conversations (>= 200 items) to 250 ms.
+/// With dual-sliver isolation keeping active streaming O(1), small chats run at
+/// 16 ms (60–120Hz cadence), medium chats (40–199 items) at 32 ms, and very long
+/// conversations (>= 200 items) at 120 ms.
 Duration computeChatCoalesceDelay(int itemCount) {
-  if (itemCount >= 200) return const Duration(milliseconds: 250);
-  if (itemCount >= 40) return const Duration(milliseconds: 64);
-  return const Duration(milliseconds: 32);
+  if (itemCount >= 200) return const Duration(milliseconds: 120);
+  if (itemCount >= 40) return const Duration(milliseconds: 32);
+  return const Duration(milliseconds: 16);
 }
 
 /// Optimistic user prompt rendered at 0ms while the Host commits the durable
@@ -295,6 +511,9 @@ class ChatController extends Notifier<ChatViewState> {
   Timer? _previewSaveTimer;
   String? _pendingPreviewKey;
   String? _pendingPreviewJson;
+  String? _pendingPreviewHostId;
+  String? _pendingPreviewSessionId;
+  String? _pendingPreviewSnippet;
   bool _lastReportedRunning = false;
   bool _creatingSessionForSend = false;
   String? _createdSessionIdForSend;
@@ -398,6 +617,9 @@ class ChatController extends Notifier<ChatViewState> {
 
     return ChatViewState(sessionId: initialSessionId);
   }
+
+  /// Number of session transcripts currently retained in the in-memory LRU cache.
+  int get memoryCacheCount => _memoryCache.length;
 
   /// Drops all in-memory cached transcripts (e.g. under Android memory pressure).
   void clearMemoryCache() {
@@ -1719,6 +1941,9 @@ class ChatController extends Notifier<ChatViewState> {
       return;
     }
     final sid = state.sessionId!;
+    if (_pendingPreviewSessionId != null && _pendingPreviewSessionId != sid) {
+      _flushPreviewSaveNow();
+    }
     final startIndex = state.items.length > _kMaxPreviewItems
         ? state.items.length - _kMaxPreviewItems
         : 0;
@@ -1732,8 +1957,19 @@ class ChatController extends Notifier<ChatViewState> {
       if (state.currentReasoningEffort != null) 'reasoningEffort': state.currentReasoningEffort,
       'items': [for (final item in slice) _encodePreviewItem(item)],
     };
+    final snippet = _extractSnippetFromChatItems(slice);
     _pendingPreviewKey = '$_kChatPreviewKeyPrefix$_boundHostId';
     _pendingPreviewJson = jsonEncode(payload);
+    _pendingPreviewHostId = _boundHostId;
+    _pendingPreviewSessionId = sid;
+    _pendingPreviewSnippet = snippet;
+    if (snippet.isNotEmpty) {
+      try {
+        ref.read(sessionsProvider.notifier).updatePreviewSnippet(sid, snippet);
+      } on Object {
+        // Ignore when sessionsProvider is not active in isolated unit tests.
+      }
+    }
     _previewSaveTimer?.cancel();
     _previewSaveTimer = Timer(_kPreviewSaveDebounce, () {
       _previewSaveTimer = null;
@@ -1746,12 +1982,21 @@ class ChatController extends Notifier<ChatViewState> {
     _previewSaveTimer = null;
     final key = _pendingPreviewKey;
     final encoded = _pendingPreviewJson;
+    final hostId = _pendingPreviewHostId;
+    final sessionId = _pendingPreviewSessionId;
+    final snippet = _pendingPreviewSnippet;
     _pendingPreviewKey = null;
     _pendingPreviewJson = null;
+    _pendingPreviewHostId = null;
+    _pendingPreviewSessionId = null;
+    _pendingPreviewSnippet = null;
     if (key == null || encoded == null) return;
     final prefs = _prefs;
     if (prefs == null) return;
     unawaited(prefs.setString(key, encoded).catchError((Object _) => false));
+    if (hostId != null && sessionId != null && snippet != null && snippet.isNotEmpty) {
+      unawaited(_writeCachedPreviewSnippet(prefs, hostId, sessionId, snippet));
+    }
   }
 
   _HydratedChatPreview? _readChatPreview(

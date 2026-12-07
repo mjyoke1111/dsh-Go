@@ -7,7 +7,6 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:image_picker/image_picker.dart';
 
 import '../../state/chat_state.dart';
 import '../../state/connection_state.dart';
@@ -16,8 +15,14 @@ import '../../state/haptics.dart';
 import '../../state/sessions_state.dart';
 import '../../state/settings_state.dart';
 import '../../theme/feather_theme.dart';
+import '../settings/diagnostics_page.dart';
+import '../widgets/engine_logs_sheet.dart';
+import 'empty_chat_canvas.dart';
 import 'model_picker_sheet.dart';
 import 'slash_command_palette.dart';
+
+export 'empty_chat_canvas.dart'
+    show ComposerPromptInsertion, PromptTemplatesSheet, composerPromptInsertionProvider, showPromptTemplatesSheet;
 
 const int _kMaxImageBytes = 20 * 1024 * 1024;
 const int _kMaxFileBytes = 25 * 1024 * 1024;
@@ -51,6 +56,8 @@ class ComposerBar extends ConsumerStatefulWidget {
     this.onOpenSearch,
     this.onCopyMarkdown,
     this.onNewChat,
+    this.onOpenDiagnostics,
+    this.onViewLogs,
   });
 
   final VoidCallback onOpenSettings;
@@ -59,6 +66,8 @@ class ComposerBar extends ConsumerStatefulWidget {
   final VoidCallback? onOpenSearch;
   final VoidCallback? onCopyMarkdown;
   final VoidCallback? onNewChat;
+  final VoidCallback? onOpenDiagnostics;
+  final VoidCallback? onViewLogs;
 
   @override
   ConsumerState<ComposerBar> createState() => _ComposerBarState();
@@ -219,6 +228,19 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     return null;
   }
 
+  String? _imageMediaTypeFromExtension(String? ext) {
+    return switch (ext?.toLowerCase()) {
+      'png' => 'image/png',
+      'jpg' || 'jpeg' => 'image/jpeg',
+      'gif' => 'image/gif',
+      'webp' => 'image/webp',
+      'heic' => 'image/heic',
+      'heif' => 'image/heif',
+      'bmp' => 'image/bmp',
+      _ => null,
+    };
+  }
+
   String _formatBytes(int bytes) {
     if (bytes < 1024) return '$bytes B';
     if (bytes < 1024 * 1024) return '${(bytes / 1024).round()} KB';
@@ -241,35 +263,50 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
     }
     setState(() => _picking = true);
     try {
-      final picker = ImagePicker();
-      final List<XFile> picked;
+      final List<PlatformFile> picked;
       if (remaining == 1) {
-        final single = await picker.pickImage(
-          source: ImageSource.gallery,
-          maxWidth: 2560,
-          maxHeight: 2560,
-          imageQuality: 88,
-          requestFullMetadata: false,
+        final single = await FilePicker.pickFile(
+          type: FileType.image,
+          compressionQuality: 88,
         );
         picked = single == null ? const [] : [single];
       } else {
-        picked = await picker.pickMultiImage(
-          maxWidth: 2560,
-          maxHeight: 2560,
-          imageQuality: 88,
-          limit: remaining,
-          requestFullMetadata: false,
+        picked = await FilePicker.pickFiles(
+          type: FileType.image,
+          compressionQuality: 88,
         );
       }
       if (!mounted || picked.isEmpty) return;
       final added = <_QueuedImage>[];
       for (final file in picked.take(remaining)) {
-        final bytes = await file.readAsBytes();
-        if (bytes.isEmpty || bytes.length > _kMaxImageBytes) {
-          _showSnack('Skipped ${file.name} (empty or over 20 MB).');
+        final knownLength = file.lengthSync();
+        if (knownLength != null && knownLength > _kMaxImageBytes) {
+          _showSnack('Skipped ${file.name} (exceeds 20 MB).');
           continue;
         }
-        final mediaType = _sniffImageMediaType(bytes) ?? 'image/jpeg';
+        final builder = BytesBuilder(copy: false);
+        var tooLarge = false;
+        await for (final chunk in file.readAsByteStream()) {
+          if (builder.length + chunk.length > _kMaxImageBytes) {
+            tooLarge = true;
+            break;
+          }
+          builder.add(chunk);
+        }
+        if (tooLarge) {
+          _showSnack('Skipped ${file.name} (exceeds 20 MB).');
+          continue;
+        }
+        final bytes = builder.takeBytes();
+        if (bytes.isEmpty) {
+          _showSnack('Skipped ${file.name} (empty).');
+          continue;
+        }
+        final mediaType = _sniffImageMediaType(bytes) ?? _imageMediaTypeFromExtension(file.extension);
+        if (mediaType == null) {
+          _showSnack('Skipped ${file.name} (unsupported image format).');
+          continue;
+        }
         added.add(_QueuedImage(name: file.name, bytes: bytes, mediaType: mediaType));
       }
       if (!mounted) return;
@@ -385,6 +422,7 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
         }
         return true;
       case '/copy':
+      case '/export':
         _clearComposerAndDraft();
         widget.onCopyMarkdown?.call();
         return true;
@@ -392,9 +430,49 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
         _clearComposerAndDraft();
         widget.onOpenSearch?.call();
         return true;
+      case '/templates':
+        _clearComposerAndDraft();
+        unawaited(
+          showPromptTemplatesSheet(
+            context,
+            onInsert: _insertTemplatePrompt,
+          ),
+        );
+        return true;
+      case '/perf':
+        _clearComposerAndDraft();
+        if (widget.onOpenDiagnostics != null) {
+          widget.onOpenDiagnostics!();
+        } else {
+          unawaited(
+            Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => const DiagnosticsPage()),
+            ),
+          );
+        }
+        return true;
+      case '/logs':
+        _clearComposerAndDraft();
+        if (widget.onViewLogs != null) {
+          widget.onViewLogs!();
+        } else {
+          unawaited(showEngineLogsSheet(context, ref));
+        }
+        return true;
       default:
         return false;
     }
+  }
+
+  void _insertTemplatePrompt(String prompt) {
+    if (prompt.trim().isEmpty) return;
+    if (widget.editingMessage != null) {
+      widget.onCancelEdit?.call();
+    }
+    final existing = _controller.text;
+    final nextText = existing.trim().isEmpty ? prompt : '$existing\n$prompt';
+    _setControllerText(nextText, syncDraft: true);
+    _focusNode.requestFocus();
   }
 
   void _clearComposerAndDraft() {
@@ -531,6 +609,11 @@ class _ComposerBarState extends ConsumerState<ComposerBar> {
         _skills = const [];
         _skillsLoaded = false;
       }
+    });
+
+    ref.listen<ComposerPromptInsertion>(composerPromptInsertionProvider, (previous, next) {
+      if (next.nonce == 0 || previous?.nonce == next.nonce) return;
+      _insertTemplatePrompt(next.text);
     });
 
     final c = context.featherColors;

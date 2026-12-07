@@ -6,7 +6,7 @@
 #   bash tooling/build-feather.sh --strict --out dist/ # fail if aapt2/apksigner missing; copy APK + SHA256SUMS.txt
 #   bash tooling/build-feather.sh --skip-tests         # fast local APK build + strict contract/permission/size audit
 #   bash tooling/build-feather.sh --skip-pub-get       # reuse existing .dart_tool/package_config.json without pub get
-#   bash tooling/build-feather.sh --max-apk-mb 14.0    # override release APK size budget in MiB (default: 14.5)
+#   bash tooling/build-feather.sh --max-apk-mb 13.0    # override release APK size budget in MiB (default: 13.0)
 #   bash tooling/build-feather.sh --summary-md out.md  # write Markdown APK breakdown table for CI step summaries
 #   bash tooling/build-feather.sh --no-split-debug-info # disable --obfuscate and --split-debug-info
 set -euo pipefail
@@ -19,7 +19,7 @@ SKIP_ANALYZE=0
 SKIP_TESTS=0
 STRICT=0
 SPLIT_DEBUG=1
-MAX_APK_MB="14.5"
+MAX_APK_MB="13.0"
 OUT_DIR=""
 SUMMARY_MD=""
 
@@ -35,7 +35,7 @@ Options:
   --skip-analyze          Skip `flutter analyze`
   --skip-tests            Skip Flutter and Kotlin unit/widget test suites
   --strict                Hard-fail if `aapt2`, `apksigner`, or Gradle is missing
-  --max-apk-mb <N>        Maximum allowed APK size in MiB (default: 14.5)
+  --max-apk-mb <N>        Maximum allowed APK size in MiB (default: 13.0)
   --no-split-debug-info   Disable `--obfuscate` and `--split-debug-info`
   --out <dir>             Copy release APK + SHA256SUMS.txt into <dir>
   --summary-md <path>     Write Markdown APK size breakdown table to <path>
@@ -174,6 +174,11 @@ if [[ "${#MISSING_SO[@]}" -gt 0 ]]; then
   exit 1
 fi
 
+if [[ ! -f "$FEATHER/android/app/src/main/cpp/CMakeLists.txt" ]]; then
+  echo "Missing native Zstd+Tar extractor CMake project: $FEATHER/android/app/src/main/cpp/CMakeLists.txt" >&2
+  exit 1
+fi
+
 if [[ "$SKIP_PUB_GET" -eq 0 ]]; then
   echo "==> [1/5] flutter pub get (DSH Feather v${PUB_VER}, build ${BUILD_NUMBER})"
   (cd "$FEATHER" && flutter pub get)
@@ -286,7 +291,15 @@ required_helpers = {
     "lib/arm64-v8a/libtalloc.so",
     "lib/arm64-v8a/libandroid-shmem.so",
     "lib/arm64-v8a/libtawcroot.so",
+    "lib/arm64-v8a/libfeather_extract.so",
 }
+allowed_plugin_so = {
+    "lib/arm64-v8a/libdartjni.so",
+    "lib/arm64-v8a/libdatastore_shared_counter.so",
+}
+extractor_entry = "lib/arm64-v8a/libfeather_extract.so"
+max_extractor_kb = 150
+max_extractor_bytes = max_extractor_kb * 1024
 
 def version_key(path: pathlib.Path):
     return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", path.name)]
@@ -344,6 +357,7 @@ buckets = {
     "assets/runtime/": [0, 0, 0],
     "lib/arm64-v8a/libapp.so": [0, 0, 0],
     "lib/arm64-v8a/libflutter.so": [0, 0, 0],
+    "lib/arm64-v8a/libfeather_extract.so": [0, 0, 0],
     "Other lib/arm64-v8a/*.so": [0, 0, 0],
     "assets/flutter_assets/": [0, 0, 0],
     "classes*.dex": [0, 0, 0],
@@ -351,7 +365,11 @@ buckets = {
     "Other": [0, 0, 0],
 }
 present_entries = set()
+arm64_so_entries = set()
+non_arm64_so_entries = []
 sqlite_leaks = []
+extractor_comp_bytes = None
+extractor_raw_bytes = None
 with zipfile.ZipFile(apk) as z:
     for info in z.infolist():
         if info.is_dir():
@@ -361,12 +379,22 @@ with zipfile.ZipFile(apk) as z:
         so_name = pathlib.PurePosixPath(n).name
         if so_name.startswith("libsqlite3") and so_name.endswith(".so"):
             sqlite_leaks.append(n)
+        if n.startswith("lib/") and n.endswith(".so"):
+            if n.startswith("lib/arm64-v8a/"):
+                arm64_so_entries.add(n)
+            else:
+                non_arm64_so_entries.append(n)
+        if n == extractor_entry:
+            extractor_comp_bytes = info.compress_size
+            extractor_raw_bytes = info.file_size
         if n.startswith("assets/runtime/"):
             k = "assets/runtime/"
         elif n == "lib/arm64-v8a/libapp.so":
             k = "lib/arm64-v8a/libapp.so"
         elif n == "lib/arm64-v8a/libflutter.so":
             k = "lib/arm64-v8a/libflutter.so"
+        elif n == extractor_entry:
+            k = extractor_entry
         elif n.startswith("lib/arm64-v8a/") and n.endswith(".so"):
             k = "Other lib/arm64-v8a/*.so"
         elif n.startswith("assets/flutter_assets/"):
@@ -383,14 +411,35 @@ with zipfile.ZipFile(apk) as z:
 
 assert buckets["assets/runtime/"][2] == 0, "Runtime archive must NOT be bundled inside APK!"
 assert not sqlite_leaks, f"Unused libsqlite3.so must NOT be bundled inside APK: {sqlite_leaks}"
+assert not non_arm64_so_entries, f"Unexpected non-arm64 native libs bundled inside APK: {sorted(non_arm64_so_entries)}"
+assert "lib/arm64-v8a/libapp.so" in present_entries, "Missing lib/arm64-v8a/libapp.so inside APK!"
+assert "lib/arm64-v8a/libflutter.so" in present_entries, "Missing lib/arm64-v8a/libflutter.so inside APK!"
 missing_helpers = sorted(required_helpers - present_entries)
 assert not missing_helpers, f"Missing arm64 native helpers inside APK: {missing_helpers}"
+assert extractor_comp_bytes is not None, f"Missing {extractor_entry} inside APK!"
+assert extractor_comp_bytes <= max_extractor_bytes, (
+    f"{extractor_entry} compressed size {extractor_comp_bytes / 1024:.1f} KB "
+    f"({extractor_comp_bytes:,} B) exceeds {max_extractor_kb} KB budget!"
+)
+plugin_so_present = sorted(arm64_so_entries & allowed_plugin_so)
+app_so_helpers = sorted(
+    arm64_so_entries
+    - {"lib/arm64-v8a/libapp.so", "lib/arm64-v8a/libflutter.so"}
+    - allowed_plugin_so
+)
+unexpected_helpers = sorted(set(app_so_helpers) - required_helpers)
+assert not unexpected_helpers, f"Unexpected extra arm64 native libs bundled inside APK: {unexpected_helpers}"
 assert apk_mb <= max_apk_mb, f"APK size {apk_mb:.2f} MB exceeds --max-apk-mb {max_apk_mb:.2f} MB budget!"
-print(f"NATIVE_AUDIT=PASS (0 runtime assets, 0 libsqlite3.so, 5/5 helpers, {apk_mb:.2f} <= {max_apk_mb:.2f} MB)")
+print(
+    f"NATIVE_AUDIT=PASS (0 runtime assets, 0 libsqlite3.so, "
+    f"{len(app_so_helpers)}/{len(required_helpers)} app helpers + {len(plugin_so_present)} plugin .so + libapp.so + libflutter.so, "
+    f"libfeather_extract.so {extractor_comp_bytes / 1024:.1f} <= {max_extractor_kb} KB "
+    f"[raw {extractor_raw_bytes / 1024:.1f} KB], {apk_mb:.2f} <= {max_apk_mb:.2f} MB)"
+)
 
 print(f"\nDSH Feather v{pub_ver} APK: {apk_mb:.2f} MB ({apk_bytes:,} B)  SHA-256: {sha256}")
 for label, (comp, raw, cnt) in buckets.items():
-    print(f"  {label:<30} {comp / (1024*1024):6.2f} MB (raw {raw / (1024*1024):6.2f} MB, {cnt} files)")
+    print(f"  {label:<36} {comp / (1024*1024):6.2f} MB (raw {raw / (1024*1024):6.2f} MB, {cnt} files)")
 
 if summary_md:
     md_path = pathlib.Path(summary_md)

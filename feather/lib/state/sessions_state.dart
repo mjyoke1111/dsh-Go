@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../runtime/runtime_controller.dart';
+import 'chat_state.dart' show loadCachedPreviewSnippets, removeCachedPreviewSnippet;
 import 'connection_state.dart';
 import 'hosts_state.dart';
 import 'shared_prefs_provider.dart';
@@ -148,12 +149,14 @@ class SessionsState {
     this.loading = false,
     this.error,
     this.searchQuery = '',
+    this.previewSnippets = const {},
   });
 
   final List<SessionSummary> sessions;
   final bool loading;
   final String? error;
   final String searchQuery;
+  final Map<String, String> previewSnippets;
 
   List<SessionSummary>? _cachedFiltered;
   Map<String, List<SessionSummary>>? _cachedGrouped;
@@ -171,9 +174,65 @@ class SessionsState {
       for (final session in sessions)
         if ((session.title?.toLowerCase().contains(query) ?? false) ||
             (session.cwd?.toLowerCase().contains(query) ?? false) ||
-            session.sessionId.toLowerCase().contains(query))
+            session.sessionId.toLowerCase().contains(query) ||
+            (previewSnippets[session.sessionId]?.toLowerCase().contains(query) ?? false))
           session,
     ]);
+  }
+
+  /// Returns a compact 1-line preview excerpt for [sessionId], or `null` when
+  /// no cached preview snippet exists.
+  ///
+  /// When [searchQuery] matches inside the cached preview, centers the excerpt
+  /// window around the match so users immediately see why the session matched.
+  String? snippetFor(String sessionId) {
+    final raw = previewSnippets[sessionId];
+    if (raw == null) return null;
+    final snippet = raw.trim();
+    if (snippet.isEmpty) return null;
+
+    const maxChars = 120;
+    final query = searchQuery.trim().toLowerCase();
+    if (query.isEmpty || snippet.length <= maxChars) {
+      if (snippet.length <= maxChars) return snippet;
+      var cut = maxChars - 1;
+      if (cut > 0 && snippet.codeUnitAt(cut - 1) >= 0xD800 && snippet.codeUnitAt(cut - 1) <= 0xDBFF) {
+        cut--;
+      }
+      return '${snippet.substring(0, cut).trimRight()}…';
+    }
+
+    final matchIndex = snippet.toLowerCase().indexOf(query);
+    if (matchIndex < 0) {
+      var cut = maxChars - 1;
+      if (cut > 0 && snippet.codeUnitAt(cut - 1) >= 0xD800 && snippet.codeUnitAt(cut - 1) <= 0xDBFF) {
+        cut--;
+      }
+      return '${snippet.substring(0, cut).trimRight()}…';
+    }
+
+    final windowChars = query.length + 16 > maxChars ? query.length + 16 : maxChars;
+    var start = matchIndex - 28;
+    if (start < 0) start = 0;
+    if (start > 0 && snippet.length - start < windowChars) {
+      start = snippet.length - windowChars;
+      if (start < 0) start = 0;
+    }
+    var end = start + windowChars;
+    if (end > snippet.length) end = snippet.length;
+
+    if (start > 0 && start < snippet.length) {
+      final unit = snippet.codeUnitAt(start);
+      if (unit >= 0xDC00 && unit <= 0xDFFF) start++;
+    }
+    if (end > start && end < snippet.length) {
+      final prevUnit = snippet.codeUnitAt(end - 1);
+      if (prevUnit >= 0xD800 && prevUnit <= 0xDBFF) end--;
+    }
+
+    final prefix = start > 0 ? '…' : '';
+    final suffix = end < snippet.length ? '…' : '';
+    return '$prefix${snippet.substring(start, end).trim()}$suffix';
   }
 
   /// Sessions grouped into `Today`, `Yesterday`, `Previous 7 days`, and `Older`.
@@ -222,12 +281,14 @@ class SessionsState {
     String? error,
     bool clearError = false,
     String? searchQuery,
+    Map<String, String>? previewSnippets,
   }) {
     return SessionsState(
       sessions: sessions ?? this.sessions,
       loading: loading ?? this.loading,
       error: clearError ? null : (error ?? this.error),
       searchQuery: searchQuery ?? this.searchQuery,
+      previewSnippets: previewSnippets ?? this.previewSnippets,
     );
   }
 }
@@ -328,6 +389,7 @@ class SessionsController extends Notifier<SessionsState> {
     final initialClient = initialConnection.muxState == DshConnectionState.unauthorized
         ? null
         : initialConnection.client;
+    final cachedSnippets = loadCachedPreviewSnippets(_prefs, _boundHostId);
     if (initialClient != null) {
       _boundClient = initialClient;
       _subscribe(initialClient, _generation);
@@ -338,10 +400,14 @@ class SessionsController extends Notifier<SessionsState> {
       return SessionsState(
         sessions: cached.sessions,
         loading: cached.sessions.isEmpty,
+        previewSnippets: cachedSnippets,
       );
     }
 
-    return SessionsState(sessions: cached.sessions);
+    return SessionsState(
+      sessions: cached.sessions,
+      previewSnippets: cachedSnippets,
+    );
   }
 
   void _bindClient(
@@ -358,15 +424,20 @@ class SessionsController extends Notifier<SessionsState> {
     _archivedIds.clear();
 
     final searchQuery = resetSearch ? '' : state.searchQuery;
+    final prefs = _tryReadSharedPrefs(ref);
     final hydratedSessions = hostChanged
-        ? _readSessionsCache(_tryReadSharedPrefs(ref), hostId).sessions
+        ? _readSessionsCache(prefs, hostId).sessions
         : (clearForUnauthorized ? const <SessionSummary>[] : state.sessions);
+    final hydratedSnippets = hostChanged
+        ? loadCachedPreviewSnippets(prefs, hostId)
+        : (clearForUnauthorized ? const <String, String>{} : state.previewSnippets);
 
     if (client == null) {
       state = SessionsState(
         sessions: hydratedSessions,
         loading: false,
         searchQuery: searchQuery,
+        previewSnippets: hydratedSnippets,
       );
       return;
     }
@@ -375,6 +446,7 @@ class SessionsController extends Notifier<SessionsState> {
       sessions: hydratedSessions,
       loading: hydratedSessions.isEmpty,
       searchQuery: searchQuery,
+      previewSnippets: hydratedSnippets,
     );
     _subscribe(client, gen);
     unawaited(refresh());
@@ -464,10 +536,18 @@ class SessionsController extends Notifier<SessionsState> {
           if (!session.isSubagent && !_archivedIds.contains(session.sessionId)) session,
       ]..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
 
+      final diskSnippets = loadCachedPreviewSnippets(_prefs, _boundHostId);
+      final mergedSnippets = diskSnippets.isEmpty && state.previewSnippets.isEmpty
+          ? const <String, String>{}
+          : Map<String, String>.unmodifiable(<String, String>{
+              ...diskSnippets,
+              ...state.previewSnippets,
+            });
       state = state.copyWith(
         sessions: List<SessionSummary>.unmodifiable(visible),
         loading: false,
         clearError: true,
+        previewSnippets: mergedSnippets,
       );
       _scheduleCacheSave();
     } on Object catch (error) {
@@ -482,6 +562,21 @@ class SessionsController extends Notifier<SessionsState> {
   void setSearchQuery(String query) {
     if (state.searchQuery == query) return;
     state = state.copyWith(searchQuery: query);
+  }
+
+  /// Updates the in-memory searchable preview snippet for [sessionId].
+  void updatePreviewSnippet(String sessionId, String snippet) {
+    final cleaned = snippet.trim();
+    if (sessionId.isEmpty || cleaned.isEmpty) return;
+    if (state.previewSnippets[sessionId] == cleaned) return;
+    final next = Map<String, String>.of(state.previewSnippets)..[sessionId] = cleaned;
+    state = state.copyWith(previewSnippets: Map<String, String>.unmodifiable(next));
+  }
+
+  /// Reloads cached preview snippets for the active host from [SharedPreferences].
+  void refreshPreviewSnippets() {
+    final loaded = loadCachedPreviewSnippets(_prefs ?? _tryReadSharedPrefs(ref), _boundHostId);
+    state = state.copyWith(previewSnippets: loaded);
   }
 
   Future<SessionSummary?> createSession({String? cwd}) async {
@@ -651,10 +746,21 @@ class SessionsController extends Notifier<SessionsState> {
       for (final session in state.sessions)
         if (session.sessionId != sessionId) session,
     ];
-    if (next.length != state.sessions.length) {
-      state = state.copyWith(sessions: List<SessionSummary>.unmodifiable(next));
+    final hadSnippet = state.previewSnippets.containsKey(sessionId);
+    final nextSnippets = hadSnippet
+        ? Map<String, String>.unmodifiable(<String, String>{
+            for (final entry in state.previewSnippets.entries)
+              if (entry.key != sessionId) entry.key: entry.value,
+          })
+        : state.previewSnippets;
+    if (next.length != state.sessions.length || hadSnippet) {
+      state = state.copyWith(
+        sessions: List<SessionSummary>.unmodifiable(next),
+        previewSnippets: nextSnippets,
+      );
       _scheduleCacheSave();
     }
+    unawaited(removeCachedPreviewSnippet(_prefs, _boundHostId, sessionId));
     if (ref.read(activeSessionIdProvider) == sessionId) {
       ref.read(activeSessionIdProvider.notifier).select(null);
     }

@@ -12,7 +12,7 @@ DSH Feather 使用 100% 原创的 **AGPL-3.0** 品牌矢量图形与自适应桌
 |---|---|---|
 | DSH Feather v2 品牌矢量图标（主工程） | `feather/assets/brand/dsh_feather.svg` | AGPL-3.0（原创） |
 | DSH Feather v2 Android 纯矢量自适应桌面与通知图标 | `feather/android/app/src/main/res/mipmap-anydpi-v26/ic_launcher*.xml`、`feather/android/app/src/main/res/drawable/ic_launcher_*.xml`、`feather/android/app/src/main/res/drawable/ic_stat_dsh.xml` | AGPL-3.0（原创） |
-| DSH Feather v2 代码字体 | `feather/assets/fonts/JetBrainsMono-Regular.ttf`、`feather/assets/fonts/OFL.txt` | SIL OFL 1.1 |
+| DSH Feather v2 代码字体 | 复用 `gpt_markdown` 内置 `lib/fonts/JetBrainsMono-Regular.ttf`（`package: 'gpt_markdown'`），许可全文保留于 `feather/assets/fonts/OFL.txt` | SIL OFL 1.1 |
 | 传统 v1 参考工程品牌矢量与自适应图标 | `app/assets/brand/`、`app/lib/ui/shell/brand_glyph.g.dart`、`app/android/app/src/main/res/mipmap-*/`、`app/android/app/src/main/res/drawable/ic_launcher_*` | AGPL-3.0（原创） |
 | 图标生成脚本 | `app/tool/make_brand_mark.py`、`app/tool/make_feature_tiles.py` 等 | AGPL-3.0 |
 

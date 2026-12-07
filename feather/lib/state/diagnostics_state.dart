@@ -1,0 +1,326 @@
+import 'dart:async';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../runtime/runtime_bridge.dart';
+import '../ui/chat/markdown_view.dart' show FeatherSyntaxCache;
+import 'chat_state.dart';
+import 'drafts_state.dart';
+import 'shared_prefs_provider.dart';
+import 'ssh_tunnel.dart';
+
+/// Formats a byte count into a concise human-readable label (`B`, `KB`, `MB`, `GB`).
+String formatDiagnosticsBytes(int bytes) {
+  if (bytes <= 0) return '0 B';
+  if (bytes < 1024) return '$bytes B';
+  final kb = bytes / 1024;
+  if (kb < 1024) return '${kb.toStringAsFixed(1)} KB';
+  final mb = kb / 1024;
+  if (mb < 1024) return '${mb.toStringAsFixed(1)} MB';
+  final gb = mb / 1024;
+  return '${gb.toStringAsFixed(2)} GB';
+}
+
+/// Native Android runtime & storage metrics returned by `FeatherDiagnosticsBridge`.
+class RuntimeDiagnostics {
+  const RuntimeDiagnostics({
+    required this.nativeExtractorAvailable,
+    this.launchMethod,
+    this.runtimeVersion,
+    this.v8HeapCapMb,
+    this.rootfsBytes = 0,
+    this.compileCacheBytes = 0,
+    this.compileCacheFiles = 0,
+  });
+
+  factory RuntimeDiagnostics.fromMap(Map<Object?, Object?> map) {
+    int toInt(Object? v) => v is num ? v.toInt() : 0;
+    int? toNullableInt(Object? v) => v is num ? v.toInt() : null;
+    String? toStr(Object? v) => v is String && v.isNotEmpty ? v : null;
+
+    return RuntimeDiagnostics(
+      nativeExtractorAvailable: map['nativeExtractorAvailable'] == true,
+      launchMethod: toStr(map['launchMethod']),
+      runtimeVersion: toStr(map['runtimeVersion']),
+      v8HeapCapMb: toNullableInt(map['v8HeapCapMb']),
+      rootfsBytes: toInt(map['rootfsBytes']),
+      compileCacheBytes: toInt(map['compileCacheBytes']),
+      compileCacheFiles: toInt(map['compileCacheFiles']),
+    );
+  }
+
+  final bool nativeExtractorAvailable;
+  final String? launchMethod;
+  final String? runtimeVersion;
+  final int? v8HeapCapMb;
+  final int rootfsBytes;
+  final int compileCacheBytes;
+  final int compileCacheFiles;
+
+  RuntimeDiagnostics copyWith({
+    bool? nativeExtractorAvailable,
+    String? launchMethod,
+    String? runtimeVersion,
+    int? v8HeapCapMb,
+    int? rootfsBytes,
+    int? compileCacheBytes,
+    int? compileCacheFiles,
+  }) {
+    return RuntimeDiagnostics(
+      nativeExtractorAvailable: nativeExtractorAvailable ?? this.nativeExtractorAvailable,
+      launchMethod: launchMethod ?? this.launchMethod,
+      runtimeVersion: runtimeVersion ?? this.runtimeVersion,
+      v8HeapCapMb: v8HeapCapMb ?? this.v8HeapCapMb,
+      rootfsBytes: rootfsBytes ?? this.rootfsBytes,
+      compileCacheBytes: compileCacheBytes ?? this.compileCacheBytes,
+      compileCacheFiles: compileCacheFiles ?? this.compileCacheFiles,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is RuntimeDiagnostics &&
+      other.nativeExtractorAvailable == nativeExtractorAvailable &&
+      other.launchMethod == launchMethod &&
+      other.runtimeVersion == runtimeVersion &&
+      other.v8HeapCapMb == v8HeapCapMb &&
+      other.rootfsBytes == rootfsBytes &&
+      other.compileCacheBytes == compileCacheBytes &&
+      other.compileCacheFiles == compileCacheFiles;
+
+  @override
+  int get hashCode => Object.hash(
+    nativeExtractorAvailable,
+    launchMethod,
+    runtimeVersion,
+    v8HeapCapMb,
+    rootfsBytes,
+    compileCacheBytes,
+    compileCacheFiles,
+  );
+}
+
+/// Combined native runtime metrics, in-memory cache telemetry, and SSH TOFU
+/// known-hosts inventory exposed by [diagnosticsProvider].
+class FeatherDiagnosticsState {
+  const FeatherDiagnosticsState({
+    this.loading = false,
+    this.native,
+    this.memoryTranscriptCount = 0,
+    this.syntaxCacheEntries = 0,
+    this.syntaxCacheHits = 0,
+    this.syntaxCacheMisses = 0,
+    this.draftCount = 0,
+    this.knownSshHostCount = 0,
+    this.knownSshHosts = const [],
+    this.lastActionMessage,
+  });
+
+  final bool loading;
+  final RuntimeDiagnostics? native;
+  final int memoryTranscriptCount;
+  final int syntaxCacheEntries;
+  final int syntaxCacheHits;
+  final int syntaxCacheMisses;
+  final int draftCount;
+  final int knownSshHostCount;
+  final List<KnownSshHost> knownSshHosts;
+  final String? lastActionMessage;
+
+  /// Syntax highlighting cache hit rate in `0.0..1.0` (`0.0` with zero lookups).
+  double get syntaxCacheHitRate {
+    final total = syntaxCacheHits + syntaxCacheMisses;
+    if (total <= 0) return 0.0;
+    return syntaxCacheHits / total;
+  }
+
+  FeatherDiagnosticsState copyWith({
+    bool? loading,
+    RuntimeDiagnostics? native,
+    bool clearNative = false,
+    int? memoryTranscriptCount,
+    int? syntaxCacheEntries,
+    int? syntaxCacheHits,
+    int? syntaxCacheMisses,
+    int? draftCount,
+    int? knownSshHostCount,
+    List<KnownSshHost>? knownSshHosts,
+    String? lastActionMessage,
+    bool clearLastActionMessage = false,
+  }) {
+    return FeatherDiagnosticsState(
+      loading: loading ?? this.loading,
+      native: clearNative ? null : (native ?? this.native),
+      memoryTranscriptCount: memoryTranscriptCount ?? this.memoryTranscriptCount,
+      syntaxCacheEntries: syntaxCacheEntries ?? this.syntaxCacheEntries,
+      syntaxCacheHits: syntaxCacheHits ?? this.syntaxCacheHits,
+      syntaxCacheMisses: syntaxCacheMisses ?? this.syntaxCacheMisses,
+      draftCount: draftCount ?? this.draftCount,
+      knownSshHostCount: knownSshHostCount ?? this.knownSshHostCount,
+      knownSshHosts: knownSshHosts ?? this.knownSshHosts,
+      lastActionMessage: clearLastActionMessage
+          ? null
+          : (lastActionMessage ?? this.lastActionMessage),
+    );
+  }
+}
+
+/// Riverpod controller powering `DiagnosticsPage` and `/perf` maintenance actions.
+class DiagnosticsController extends Notifier<FeatherDiagnosticsState> {
+  int _generation = 0;
+  int _refreshCount = 0;
+
+  @override
+  FeatherDiagnosticsState build() {
+    _generation = 0;
+    _refreshCount = 0;
+    final initial = _snapshotLocal(loading: false);
+    Future<void>.microtask(() {
+      if (!ref.mounted || _refreshCount > 0) return;
+      unawaited(refresh());
+    });
+    return initial;
+  }
+
+  /// Refreshes native runtime metrics and all in-process cache / SSH stats.
+  Future<void> refresh() async {
+    _refreshCount++;
+    final gen = ++_generation;
+    state = _snapshotLocal(
+      loading: true,
+      native: state.native,
+      lastActionMessage: state.lastActionMessage,
+    );
+
+    final raw = await ref.read(diagnosticsBridgeProvider).fetchDiagnostics();
+    if (!ref.mounted || gen != _generation) return;
+
+    final parsed = raw == null ? null : RuntimeDiagnostics.fromMap(raw);
+    state = _snapshotLocal(
+      loading: false,
+      native: parsed,
+      lastActionMessage: state.lastActionMessage,
+    );
+  }
+
+  /// Clears in-memory LRU transcript cache and `FeatherSyntaxCache`.
+  Future<void> purgeInMemoryCaches() async {
+    try {
+      ref.read(chatProvider.notifier).clearMemoryCache();
+    } on Object {
+      // Ignore if chatProvider cannot initialize in headless unit tests.
+    }
+    FeatherSyntaxCache.clear();
+    if (!ref.mounted) return;
+    state = _snapshotLocal(
+      loading: state.loading,
+      native: state.native,
+      lastActionMessage: 'Cleared in-memory transcript and syntax caches.',
+    );
+  }
+
+  /// Deletes the on-device Node 24 compile cache via native bridge.
+  Future<void> purgeCompileCache() async {
+    final gen = ++_generation;
+    final freed = await ref.read(diagnosticsBridgeProvider).clearCompileCache();
+    if (!ref.mounted || gen != _generation) return;
+
+    if (freed == null) {
+      state = _snapshotLocal(
+        loading: false,
+        native: state.native,
+        lastActionMessage: 'Compile cache is only available on the Android runtime.',
+      );
+      return;
+    }
+
+    final updatedNative = state.native?.copyWith(
+      compileCacheBytes: 0,
+      compileCacheFiles: 0,
+    );
+    final message = freed > 0
+        ? 'Cleared Node compile cache (${formatDiagnosticsBytes(freed)} freed).'
+        : 'Node compile cache was already empty.';
+    state = _snapshotLocal(
+      loading: false,
+      native: updatedNative,
+      lastActionMessage: message,
+    );
+  }
+
+  /// Removes a single TOFU-pinned SSH host key by `host:port`.
+  Future<void> removeKnownHost(String hostPort) async {
+    final prefs = _tryReadPrefs();
+    if (prefs == null) return;
+    await removeKnownSshHost(prefs, hostPort);
+    if (!ref.mounted) return;
+    state = _snapshotLocal(
+      loading: state.loading,
+      native: state.native,
+      lastActionMessage: 'Removed pinned SSH host $hostPort.',
+    );
+  }
+
+  /// Clears all TOFU-pinned SSH host keys.
+  Future<void> clearAllKnownHosts() async {
+    final prefs = _tryReadPrefs();
+    if (prefs == null) return;
+    await clearKnownSshHosts(prefs);
+    if (!ref.mounted) return;
+    state = _snapshotLocal(
+      loading: state.loading,
+      native: state.native,
+      lastActionMessage: 'Cleared all pinned SSH host keys.',
+    );
+  }
+
+  FeatherDiagnosticsState _snapshotLocal({
+    required bool loading,
+    RuntimeDiagnostics? native,
+    String? lastActionMessage,
+  }) {
+    final prefs = _tryReadPrefs();
+    final knownHosts = prefs == null ? const <KnownSshHost>[] : listKnownSshHosts(prefs);
+    return FeatherDiagnosticsState(
+      loading: loading,
+      native: native,
+      memoryTranscriptCount: _readMemoryTranscriptCount(),
+      syntaxCacheEntries: FeatherSyntaxCache.length,
+      syntaxCacheHits: FeatherSyntaxCache.hits,
+      syntaxCacheMisses: FeatherSyntaxCache.misses,
+      draftCount: _readDraftCount(),
+      knownSshHostCount: knownHosts.length,
+      knownSshHosts: knownHosts,
+      lastActionMessage: lastActionMessage,
+    );
+  }
+
+  SharedPreferences? _tryReadPrefs() {
+    try {
+      return ref.read(sharedPreferencesProvider);
+    } on Object {
+      return null;
+    }
+  }
+
+  int _readMemoryTranscriptCount() {
+    try {
+      return ref.read(chatProvider.notifier).memoryCacheCount;
+    } on Object {
+      return 0;
+    }
+  }
+
+  int _readDraftCount() {
+    try {
+      return ref.read(draftsProvider).length;
+    } on Object {
+      return 0;
+    }
+  }
+}
+
+final diagnosticsProvider = NotifierProvider<DiagnosticsController, FeatherDiagnosticsState>(
+  DiagnosticsController.new,
+);

@@ -140,6 +140,7 @@ class FeatherColors extends ThemeExtension<FeatherColors> {
 /// Shared motion and typography constants for DSH Feather.
 abstract final class FeatherStyle {
   static const String monoFamily = 'JetBrainsMono';
+  static const String monoPackage = 'gpt_markdown';
   static const Duration animFast = Duration(milliseconds: 140);
   static const Duration animMedium = Duration(milliseconds: 180);
   static const Curve animCurve = Curves.easeOutCubic;
@@ -152,6 +153,7 @@ abstract final class FeatherStyle {
     List<FontFeature>? fontFeatures,
   }) => TextStyle(
     fontFamily: monoFamily,
+    package: monoPackage,
     fontSize: fontSize,
     height: height,
     fontWeight: fontWeight,

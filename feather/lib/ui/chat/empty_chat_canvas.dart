@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/runtime_contract.dart';
@@ -9,22 +10,50 @@ import '../../runtime/runtime_controller.dart';
 import '../../state/connection_state.dart';
 import '../../state/hosts_state.dart';
 import '../../state/settings_state.dart';
+import '../../state/templates_state.dart';
 import '../../theme/feather_theme.dart';
 import '../widgets/feather_mark.dart';
 
+/// Ephemeral signal used by [EmptyChatCanvas] starter chips to insert a prompt
+/// template directly into [ComposerBar] without coupling intermediate widgets.
+@immutable
+class ComposerPromptInsertion {
+  const ComposerPromptInsertion({this.nonce = 0, this.text = ''});
+
+  final int nonce;
+  final String text;
+}
+
+class ComposerPromptInsertionController extends Notifier<ComposerPromptInsertion> {
+  @override
+  ComposerPromptInsertion build() => const ComposerPromptInsertion();
+
+  void insert(String prompt) {
+    if (prompt.trim().isEmpty) return;
+    state = ComposerPromptInsertion(nonce: state.nonce + 1, text: prompt);
+  }
+}
+
+final composerPromptInsertionProvider =
+    NotifierProvider<ComposerPromptInsertionController, ComposerPromptInsertion>(
+      ComposerPromptInsertionController.new,
+    );
+
 /// Calm DeepSeek-inspired empty chat landing canvas showing local engine setup,
-/// wake/start recovery, remote reconnect, or API-key hint as appropriate.
+/// wake/start recovery, remote reconnect, starter prompt chips, or API-key hint.
 class EmptyChatCanvas extends ConsumerWidget {
   const EmptyChatCanvas({
     super.key,
     required this.onViewLogs,
     required this.onConnectRemote,
     required this.onOpenSettings,
+    this.onSelectPrompt,
   });
 
   final Future<void> Function() onViewLogs;
   final Future<void> Function() onConnectRemote;
   final VoidCallback onOpenSettings;
+  final ValueChanged<String>? onSelectPrompt;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -104,7 +133,7 @@ class EmptyChatCanvas extends ConsumerWidget {
                           ),
                           const SizedBox(height: 6),
                           Text(
-                            'Download the ~148 MB Linux + Node + DSH runtime once to run agents '
+                            'Download the ~165 MB Linux + Node + DSH runtime once to run agents '
                             'directly on this phone, or connect a remote/SSH host.',
                             style: TextStyle(fontSize: 13, height: 1.5, color: c.inkSecondary),
                           ),
@@ -141,7 +170,7 @@ class EmptyChatCanvas extends ConsumerWidget {
                           FilledButton(
                             onPressed: runtime.phase.isBusy ? null : onInstallLocal,
                             child: Text(
-                              runtime.phase.isBusy ? 'Installing...' : 'Install Local Engine (~148 MB)',
+                              runtime.phase.isBusy ? 'Installing...' : 'Install Local Engine (~165 MB)',
                             ),
                           ),
                           const SizedBox(height: 4),
@@ -194,17 +223,356 @@ class EmptyChatCanvas extends ConsumerWidget {
                         connPhase == ConnectionPhase.connecting ? 'Connecting...' : 'Connect to ${host.name}',
                       ),
                     ),
-                  ] else if (showAddKeyHint) ...[
-                    const SizedBox(height: 18),
-                    TextButton(
-                      onPressed: onOpenSettings,
-                      child: const Text('Add DeepSeek API key or custom provider in Settings'),
-                    ),
+                  ] else ...[
+                    if (isConnected) ...[
+                      const SizedBox(height: 22),
+                      _StarterPromptChips(onSelectPrompt: onSelectPrompt),
+                    ],
+                    if (showAddKeyHint) ...[
+                      const SizedBox(height: 14),
+                      TextButton(
+                        onPressed: onOpenSettings,
+                        child: const Text('Add DeepSeek API key or custom provider in Settings'),
+                      ),
+                    ],
                   ],
                 ],
               ),
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _StarterPromptChips extends ConsumerWidget {
+  const _StarterPromptChips({this.onSelectPrompt});
+
+  final ValueChanged<String>? onSelectPrompt;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final c = context.featherColors;
+    final templates = ref.watch(templatesProvider);
+    if (templates.isEmpty) return const SizedBox.shrink();
+
+    final visible = templates.take(8);
+    return Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      alignment: WrapAlignment.center,
+      children: [
+        for (final template in visible)
+          Material(
+            color: c.surface,
+            borderRadius: BorderRadius.circular(18),
+            child: InkWell(
+              onTap: () {
+                if (onSelectPrompt != null) {
+                  onSelectPrompt!(template.prompt);
+                } else {
+                  ref.read(composerPromptInsertionProvider.notifier).insert(template.prompt);
+                }
+              },
+              borderRadius: BorderRadius.circular(18),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: c.border, width: 1),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      template.builtIn ? Icons.auto_awesome_outlined : Icons.bookmark_outline_rounded,
+                      size: 13.5,
+                      color: c.accent,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      template.title,
+                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: c.ink),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// Opens the prompt template picker and custom template editor bottom sheet.
+///
+/// When [onInsert] is supplied (e.g. from `/templates` in [ComposerBar]),
+/// tapping a template inserts its prompt directly into the composer. When
+/// omitted (e.g. from [DiagnosticsPage]), tapping copies the prompt to the
+/// clipboard.
+Future<void> showPromptTemplatesSheet(
+  BuildContext context, {
+  ValueChanged<String>? onInsert,
+}) {
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (_) => PromptTemplatesSheet(onInsert: onInsert),
+  );
+}
+
+class PromptTemplatesSheet extends ConsumerStatefulWidget {
+  const PromptTemplatesSheet({super.key, this.onInsert});
+
+  final ValueChanged<String>? onInsert;
+
+  @override
+  ConsumerState<PromptTemplatesSheet> createState() => _PromptTemplatesSheetState();
+}
+
+class _PromptTemplatesSheetState extends ConsumerState<PromptTemplatesSheet> {
+  final TextEditingController _titleController = TextEditingController();
+  final TextEditingController _promptController = TextEditingController();
+
+  bool _creating = false;
+  bool _saving = false;
+  String? _validationError;
+
+  @override
+  void dispose() {
+    _titleController.dispose();
+    _promptController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveTemplate() async {
+    if (_saving) return;
+    final title = _titleController.text.trim();
+    final prompt = _promptController.text.trim();
+    if (title.isEmpty || prompt.isEmpty) {
+      setState(() => _validationError = 'Enter both a title and prompt text.');
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _validationError = null;
+    });
+    try {
+      await ref.read(templatesProvider.notifier).addTemplate(title, prompt);
+      if (!mounted) return;
+      _titleController.clear();
+      _promptController.clear();
+      setState(() => _creating = false);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  void _selectTemplate(PromptTemplate template) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    final navigator = Navigator.of(context);
+    if (navigator.canPop()) {
+      navigator.pop();
+    }
+    if (widget.onInsert != null) {
+      widget.onInsert!(template.prompt);
+      return;
+    }
+    unawaited(Clipboard.setData(ClipboardData(text: template.prompt)));
+    messenger
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text('Copied "${template.title}"')));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.featherColors;
+    final templates = ref.watch(templatesProvider);
+    final hasCustom = templates.any((t) => !t.builtIn);
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.8),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 8, 10),
+              child: Row(
+                children: [
+                  Text('Prompt Templates', style: Theme.of(context).textTheme.titleMedium),
+                  const Spacer(),
+                  TextButton.icon(
+                    onPressed: () {
+                      setState(() {
+                        _creating = !_creating;
+                        _validationError = null;
+                      });
+                    },
+                    icon: Icon(_creating ? Icons.close_rounded : Icons.add_rounded, size: 16),
+                    label: Text(_creating ? 'Cancel' : 'New'),
+                  ),
+                  IconButton(
+                    tooltip: 'Close',
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: Icon(Icons.close_rounded, size: 20, color: c.inkSecondary),
+                  ),
+                ],
+              ),
+            ),
+            Divider(color: c.border, height: 1),
+            if (_creating) ...[
+              Container(
+                color: c.surface,
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TextField(
+                      controller: _titleController,
+                      textInputAction: TextInputAction.next,
+                      decoration: InputDecoration(
+                        hintText: 'Template title (e.g. PR Summary)',
+                        fillColor: c.bg,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: _promptController,
+                      minLines: 2,
+                      maxLines: 4,
+                      decoration: InputDecoration(
+                        hintText: 'Prompt text...',
+                        fillColor: c.bg,
+                      ),
+                    ),
+                    if (_validationError != null) ...[
+                      const SizedBox(height: 6),
+                      Text(_validationError!, style: TextStyle(fontSize: 12, color: c.danger)),
+                    ],
+                    const SizedBox(height: 10),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: FilledButton(
+                        onPressed: _saving ? null : () => unawaited(_saveTemplate()),
+                        child: const Text('Save Template'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Divider(color: c.border, height: 1),
+            ],
+            Flexible(
+              child: ListView.separated(
+                shrinkWrap: true,
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                itemCount: templates.length,
+                separatorBuilder: (_, _) => Divider(color: c.border, height: 1),
+                itemBuilder: (context, index) {
+                  final template = templates[index];
+                  return InkWell(
+                    onTap: () => _selectTemplate(template),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.only(top: 2),
+                            child: Icon(
+                              template.builtIn ? Icons.auto_awesome_outlined : Icons.bookmark_outline_rounded,
+                              size: 16,
+                              color: c.accent,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        template.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w600,
+                                          color: c.ink,
+                                        ),
+                                      ),
+                                    ),
+                                    if (!template.builtIn) ...[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                                        decoration: BoxDecoration(
+                                          color: c.accentSoft,
+                                          borderRadius: BorderRadius.circular(5),
+                                          border: Border.all(
+                                            color: c.accent.withValues(alpha: 0.35),
+                                            width: 1,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          'Custom',
+                                          style: TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.w600,
+                                            color: c.accent,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  template.prompt.trim(),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 12.5, height: 1.4, color: c.inkSecondary),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (!template.builtIn)
+                            IconButton(
+                              tooltip: 'Delete template',
+                              visualDensity: VisualDensity.compact,
+                              onPressed: () =>
+                                  unawaited(ref.read(templatesProvider.notifier).removeTemplate(template.id)),
+                              icon: Icon(Icons.delete_outline_rounded, size: 18, color: c.danger),
+                            ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            if (hasCustom) ...[
+              Divider(color: c.border, height: 1),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(
+                    onPressed: () => unawaited(ref.read(templatesProvider.notifier).resetDefaults()),
+                    child: const Text('Reset defaults'),
+                  ),
+                ),
+              ),
+            ],
+          ],
         ),
       ),
     );

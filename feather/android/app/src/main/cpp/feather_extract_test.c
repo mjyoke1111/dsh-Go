@@ -1,0 +1,1470 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+
+#include "feather_extract.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+/* =========================================================================
+ * Minimal Test Assertions & Temp Directory Helpers
+ * ========================================================================= */
+
+static int g_tests_run = 0;
+static int g_tests_passed = 0;
+
+#define ASSERT_TRUE(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: assertion failed: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define ASSERT_EQ_INT(expected, actual) do { \
+    long long _e = (long long)(expected); \
+    long long _a = (long long)(actual); \
+    if (_e != _a) { \
+        fprintf(stderr, "FAIL [%s:%d]: expected %lld, got %lld (%s vs %s)\n", \
+                __FILE__, __LINE__, _e, _a, #expected, #actual); \
+        exit(1); \
+    } \
+} while (0)
+
+static int rm_rf_test(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return 0;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return unlink(path);
+    }
+    (void)chmod(path, 0700);
+    DIR *d = opendir(path);
+    if (!d) {
+        return -1;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        char child[4096];
+        snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+        rm_rf_test(child);
+    }
+    closedir(d);
+    return rmdir(path);
+}
+
+static void make_temp_dir(char *buf, size_t cap) {
+    snprintf(buf, cap, "/tmp/feather_extract_test_XXXXXX");
+    ASSERT_TRUE(mkdtemp(buf) != NULL);
+}
+
+static int file_exists_lstat(const char *path) {
+    struct stat st;
+    return lstat(path, &st) == 0;
+}
+
+static char *read_file_all(const char *path, size_t *len_out) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return NULL;
+    }
+    size_t sz = (size_t)st.st_size;
+    char *buf = (char *)malloc(sz + 1u);
+    ASSERT_TRUE(buf != NULL);
+    size_t off = 0;
+    while (off < sz) {
+        ssize_t n = read(fd, buf + off, sz - off);
+        ASSERT_TRUE(n > 0);
+        off += (size_t)n;
+    }
+    buf[sz] = '\0';
+    close(fd);
+    if (len_out) *len_out = sz;
+    return buf;
+}
+
+static void write_file_all(const char *path, const void *data, size_t len, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    ASSERT_TRUE(fd >= 0);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, (const uint8_t *)data + off, len - off);
+        ASSERT_TRUE(n > 0);
+        off += (size_t)n;
+    }
+    ASSERT_TRUE(fchmod(fd, mode) == 0);
+    ASSERT_TRUE(close(fd) == 0);
+}
+
+/* =========================================================================
+ * Dynamic Byte Buffer, Tar Builder & RFC 8878 Zstd Raw Frame Writer
+ * ========================================================================= */
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} bytebuf_t;
+
+static void bb_init(bytebuf_t *b) {
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void bb_free(bytebuf_t *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void bb_append(bytebuf_t *b, const void *src, size_t n) {
+    if (n == 0) return;
+    if (b->len + n > b->cap) {
+        size_t next = (b->cap == 0) ? 4096u : b->cap * 2u;
+        while (next < b->len + n) next *= 2u;
+        b->data = (uint8_t *)realloc(b->data, next);
+        ASSERT_TRUE(b->data != NULL);
+        b->cap = next;
+    }
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+}
+
+static void bb_append_zeros(bytebuf_t *b, size_t n) {
+    if (n == 0) return;
+    if (b->len + n > b->cap) {
+        size_t next = (b->cap == 0) ? 4096u : b->cap * 2u;
+        while (next < b->len + n) next *= 2u;
+        b->data = (uint8_t *)realloc(b->data, next);
+        ASSERT_TRUE(b->data != NULL);
+        b->cap = next;
+    }
+    memset(b->data + b->len, 0, n);
+    b->len += n;
+}
+
+static void tar_finalize_checksum(uint8_t hdr[512]) {
+    memset(hdr + 148, ' ', 8);
+    unsigned sum = 0;
+    for (int i = 0; i < 512; i++) sum += hdr[i];
+    snprintf((char *)(hdr + 148), 8, "%06o", sum);
+    hdr[154] = '\0';
+    hdr[155] = ' ';
+}
+
+static void tar_build_header(
+    uint8_t hdr[512],
+    const char *name,
+    char type,
+    uint64_t size,
+    unsigned mode,
+    const char *linkname,
+    const char *ustar_prefix
+) {
+    memset(hdr, 0, 512);
+    if (name != NULL) {
+        size_t n = strlen(name);
+        if (n > 100) n = 100;
+        memcpy(hdr, name, n);
+    }
+    snprintf((char *)(hdr + 100), 8, "%07o", mode & 07777u);
+    memcpy(hdr + 108, "0000000", 7);
+    memcpy(hdr + 116, "0000000", 7);
+    snprintf((char *)(hdr + 124), 12, "%011llo", (unsigned long long)size);
+    memcpy(hdr + 136, "00000000000", 11);
+    hdr[156] = (uint8_t)type;
+    if (linkname != NULL) {
+        size_t n = strlen(linkname);
+        if (n > 100) n = 100;
+        memcpy(hdr + 157, linkname, n);
+    }
+    memcpy(hdr + 257, "ustar", 6);
+    memcpy(hdr + 263, "00", 2);
+    if (ustar_prefix != NULL) {
+        size_t n = strlen(ustar_prefix);
+        if (n > 155) n = 155;
+        memcpy(hdr + 345, ustar_prefix, n);
+    }
+    tar_finalize_checksum(hdr);
+}
+
+static void tar_add_raw_entry(
+    bytebuf_t *tar,
+    const char *name,
+    char type,
+    const void *data,
+    size_t size,
+    unsigned mode,
+    const char *linkname,
+    const char *prefix
+) {
+    uint8_t hdr[512];
+    tar_build_header(hdr, name, type, (uint64_t)size, mode, linkname, prefix);
+    bb_append(tar, hdr, 512);
+    if (size > 0) {
+        bb_append(tar, data, size);
+        size_t rem = size % 512u;
+        if (rem != 0) bb_append_zeros(tar, 512u - rem);
+    }
+}
+
+static void tar_add_file(bytebuf_t *tar, const char *name, const void *data, size_t size, unsigned mode) {
+    tar_add_raw_entry(tar, name, '0', data, size, mode, NULL, NULL);
+}
+
+static void tar_add_file_str(bytebuf_t *tar, const char *name, const char *text, unsigned mode) {
+    tar_add_file(tar, name, text, strlen(text), mode);
+}
+
+static void tar_add_dir(bytebuf_t *tar, const char *name, unsigned mode) {
+    tar_add_raw_entry(tar, name, '5', NULL, 0, mode, NULL, NULL);
+}
+
+static void tar_add_symlink(bytebuf_t *tar, const char *name, const char *target) {
+    tar_add_raw_entry(tar, name, '2', NULL, 0, 0777, target, NULL);
+}
+
+static void tar_add_hardlink(bytebuf_t *tar, const char *name, const char *target, unsigned mode) {
+    tar_add_raw_entry(tar, name, '1', NULL, 0, mode, target, NULL);
+}
+
+static void tar_add_pax_kv(bytebuf_t *pax_buf, const char *key, const void *val, size_t val_len) {
+    size_t klen = strlen(key);
+    /* record: "<len> <key>=<val>\n" */
+    size_t body = 1u + klen + 1u + val_len + 1u;
+    size_t total = body + 1u;
+    for (;;) {
+        char num[32];
+        int d = snprintf(num, sizeof(num), "%zu", total);
+        if ((size_t)d + body == total) {
+            bb_append(pax_buf, num, (size_t)d);
+            bb_append(pax_buf, " ", 1);
+            bb_append(pax_buf, key, klen);
+            bb_append(pax_buf, "=", 1);
+            bb_append(pax_buf, val, val_len);
+            bb_append(pax_buf, "\n", 1);
+            break;
+        }
+        total = (size_t)d + body;
+    }
+}
+
+static void tar_add_eof(bytebuf_t *tar) {
+    bb_append_zeros(tar, 1024);
+}
+
+/* Appends a valid RFC 8878 Zstandard frame using 128 KiB RAW blocks (Window_Descriptor=0x38 -> 128 KiB). */
+static void zstd_append_raw_frame(bytebuf_t *zst, const uint8_t *src, size_t len) {
+    static const uint8_t header[6] = { 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x38 };
+    bb_append(zst, header, sizeof(header));
+    if (len == 0) {
+        uint8_t empty_last[3] = { 0x01, 0x00, 0x00 };
+        bb_append(zst, empty_last, 3);
+        return;
+    }
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > 131072u) chunk = 131072u;
+        uint32_t last = (off + chunk == len) ? 1u : 0u;
+        uint32_t bh = ((uint32_t)chunk << 3u) | last;
+        uint8_t bh_le[3] = {
+            (uint8_t)(bh & 0xFFu),
+            (uint8_t)((bh >> 8u) & 0xFFu),
+            (uint8_t)((bh >> 16u) & 0xFFu)
+        };
+        bb_append(zst, bh_le, 3);
+        bb_append(zst, src + off, chunk);
+        off += chunk;
+    }
+}
+
+static void write_tar_as_zst(const char *path, const bytebuf_t *tar) {
+    bytebuf_t zst;
+    bb_init(&zst);
+    zstd_append_raw_frame(&zst, tar->data, tar->len);
+    write_file_all(path, zst.data, zst.len, 0644);
+    bb_free(&zst);
+}
+
+/* =========================================================================
+ * Test 1: Regular files, empty files, umask-immune fchmod, read-only dirs
+ * ========================================================================= */
+
+static void test_basic_files_modes_and_readonly_dir(void) {
+    char tmp[256], arc[512], root[512], p[1024];
+    make_temp_dir(tmp, sizeof(tmp));
+    snprintf(arc, sizeof(arc), "%s/basic.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/root", tmp);
+    ASSERT_TRUE(mkdir(root, 0755) == 0);
+
+    uint8_t exact256k[256 * 1024];
+    for (size_t i = 0; i < sizeof(exact256k); i++) {
+        exact256k[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+    }
+
+    bytebuf_t tar;
+    bb_init(&tar);
+    tar_add_dir(&tar, "ro_dir", 0555);
+    tar_add_file_str(&tar, "ro_dir/inside.sh", "#!/bin/sh\necho hi\n", 0755);
+    tar_add_file(&tar, "empty.txt", "", 0, 0644);
+    tar_add_file(&tar, "exact256k.bin", exact256k, sizeof(exact256k), 0640);
+    tar_add_eof(&tar);
+    write_tar_as_zst(arc, &tar);
+    bb_free(&tar);
+
+    mode_t old_umask = umask(0077);
+    char err[256];
+    feather_extract_stats_t stats;
+    int rc = feather_extract_zstd_tar(arc, root, NULL, &stats, err, sizeof(err));
+    umask(old_umask);
+    if (rc != FEATHER_EXTRACT_OK) fprintf(stderr, "err=%s\n", err);
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+    ASSERT_EQ_INT(3, stats.files_written);
+    ASSERT_EQ_INT(1, stats.dirs_created);
+
+    struct stat st;
+    snprintf(p, sizeof(p), "%s/ro_dir/inside.sh", root);
+    ASSERT_TRUE(lstat(p, &st) == 0);
+    ASSERT_EQ_INT(0755, st.st_mode & 0777);
+
+    snprintf(p, sizeof(p), "%s/ro_dir", root);
+    ASSERT_TRUE(lstat(p, &st) == 0);
+    ASSERT_EQ_INT(0555, st.st_mode & 0777);
+
+    snprintf(p, sizeof(p), "%s/empty.txt", root);
+    ASSERT_TRUE(lstat(p, &st) == 0);
+    ASSERT_EQ_INT(0, st.st_size);
+    ASSERT_EQ_INT(0644, st.st_mode & 0777);
+
+    snprintf(p, sizeof(p), "%s/exact256k.bin", root);
+    size_t sz = 0;
+    char *got = read_file_all(p, &sz);
+    ASSERT_TRUE(got != NULL);
+    ASSERT_EQ_INT(sizeof(exact256k), sz);
+    ASSERT_TRUE(memcmp(got, exact256k, sz) == 0);
+    free(got);
+
+    rm_rf_test(tmp);
+}
+
+/* =========================================================================
+ * Test 2: Tar-Slip ('..' and absolute paths) rejection
+ * ========================================================================= */
+
+static void test_tarslip_traversal_and_absolute_paths(void) {
+    char tmp[256], arc[512], root[512], p[1024], abs_target[512];
+    make_temp_dir(tmp, sizeof(tmp));
+    snprintf(arc, sizeof(arc), "%s/slip.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/root", tmp);
+    snprintf(abs_target, sizeof(abs_target), "%s/abs_pwn.txt", tmp);
+    ASSERT_TRUE(mkdir(root, 0755) == 0);
+
+    bytebuf_t tar;
+    bb_init(&tar);
+    tar_add_file_str(&tar, "../escape.txt", "bad", 0644);
+    tar_add_file_str(&tar, "deep/../../escape2.txt", "bad", 0644);
+    tar_add_file_str(&tar, abs_target, "bad-abs", 0644);
+    tar_add_file_str(&tar, "/etc/evil_abs", "bad-abs2", 0644);
+    tar_add_file_str(&tar, "./safe/ok.txt", "clean", 0644);
+    tar_add_eof(&tar);
+    write_tar_as_zst(arc, &tar);
+    bb_free(&tar);
+
+    char err[256];
+    feather_extract_stats_t stats;
+    int rc = feather_extract_zstd_tar(arc, root, NULL, &stats, err, sizeof(err));
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+    ASSERT_EQ_INT(4, stats.entries_skipped);
+    ASSERT_EQ_INT(1, stats.files_written);
+
+    snprintf(p, sizeof(p), "%s/escape.txt", tmp);
+    ASSERT_TRUE(!file_exists_lstat(p));
+    snprintf(p, sizeof(p), "%s/escape2.txt", tmp);
+    ASSERT_TRUE(!file_exists_lstat(p));
+    ASSERT_TRUE(!file_exists_lstat(abs_target));
+
+    snprintf(p, sizeof(p), "%s/safe/ok.txt", root);
+    char *content = read_file_all(p, NULL);
+    ASSERT_TRUE(content != NULL && strcmp(content, "clean") == 0);
+    free(content);
+
+    rm_rf_test(tmp);
+}
+
+/* =========================================================================
+ * Test 3 & 4: Dot-segment overwrite & Usr-merge symlink canonicalization
+ * ========================================================================= */
+
+static void test_dot_segment_and_usr_merge_canonicalization(void) {
+    char tmp[256], arc[512], root[512], victim1[512], victim2[512], p[1024];
+    make_temp_dir(tmp, sizeof(tmp));
+    snprintf(arc, sizeof(arc), "%s/canon.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/root", tmp);
+    snprintf(victim1, sizeof(victim1), "%s/outside-victim.txt", tmp);
+    snprintf(victim2, sizeof(victim2), "%s/outside-merge-victim.txt", tmp);
+    ASSERT_TRUE(mkdir(root, 0755) == 0);
+    write_file_all(victim1, "UNTOUCHED_SECRET", 16, 0644);
+    write_file_all(victim2, "UNTOUCHED_MERGE", 15, 0644);
+
+    bytebuf_t tar;
+    bb_init(&tar);
+    tar_add_dir(&tar, "sub", 0755);
+    tar_add_symlink(&tar, "sub/pwn", victim1);
+    tar_add_file_str(&tar, "sub/./pwn", "safe-local-replacement", 0644);
+
+    tar_add_dir(&tar, "usr", 0755);
+    tar_add_dir(&tar, "usr/bin", 0755);
+    tar_add_symlink(&tar, "bin", "usr/bin");
+    tar_add_symlink(&tar, "usr/bin/escape", victim2);
+    tar_add_file_str(&tar, "bin/escape", "safe-merged-file", 0644);
+    tar_add_file_str(&tar, "usr/bin/tool", "v1-original", 0755);
+    tar_add_file_str(&tar, "bin/tool", "v2-overwritten", 0755);
+    tar_add_file_str(&tar, "bin/./nested-dot.txt", "dot-via-merge", 0644);
+    tar_add_eof(&tar);
+    write_tar_as_zst(arc, &tar);
+    bb_free(&tar);
+
+    char err[256];
+    int rc = feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err));
+    if (rc != FEATHER_EXTRACT_OK) fprintf(stderr, "err=%s\n", err);
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+
+    char *v1 = read_file_all(victim1, NULL);
+    char *v2 = read_file_all(victim2, NULL);
+    ASSERT_TRUE(v1 != NULL && strcmp(v1, "UNTOUCHED_SECRET") == 0);
+    ASSERT_TRUE(v2 != NULL && strcmp(v2, "UNTOUCHED_MERGE") == 0);
+    free(v1);
+    free(v2);
+
+    struct stat st;
+    snprintf(p, sizeof(p), "%s/sub/pwn", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && S_ISREG(st.st_mode));
+    char *c = read_file_all(p, NULL);
+    ASSERT_TRUE(c != NULL && strcmp(c, "safe-local-replacement") == 0);
+    free(c);
+
+    snprintf(p, sizeof(p), "%s/usr/bin/escape", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && S_ISREG(st.st_mode));
+    c = read_file_all(p, NULL);
+    ASSERT_TRUE(c != NULL && strcmp(c, "safe-merged-file") == 0);
+    free(c);
+
+    snprintf(p, sizeof(p), "%s/usr/bin/tool", root);
+    c = read_file_all(p, NULL);
+    ASSERT_TRUE(c != NULL && strcmp(c, "v2-overwritten") == 0);
+    free(c);
+
+    snprintf(p, sizeof(p), "%s/usr/bin/nested-dot.txt", root);
+    c = read_file_all(p, NULL);
+    ASSERT_TRUE(c != NULL && strcmp(c, "dot-via-merge") == 0);
+    free(c);
+
+    rm_rf_test(tmp);
+}
+
+/* =========================================================================
+ * Test 5 & 6: Symlink escape after cache warmup, relative .. escape, loops
+ * ========================================================================= */
+
+static void test_symlink_cache_eviction_relative_escape_and_loops(void) {
+    char tmp[256], arc[512], root[512], outside[512], p[1024];
+    make_temp_dir(tmp, sizeof(tmp));
+    snprintf(arc, sizeof(arc), "%s/sym.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/root", tmp);
+    snprintf(outside, sizeof(outside), "%s/outside", tmp);
+    ASSERT_TRUE(mkdir(root, 0755) == 0);
+    ASSERT_TRUE(mkdir(outside, 0755) == 0);
+
+    bytebuf_t tar;
+    bb_init(&tar);
+    tar_add_dir(&tar, "safe_dir", 0755);
+    tar_add_file_str(&tar, "safe_dir/first.txt", "one", 0644);
+    tar_add_dir(&tar, "victim_dir", 0755);
+    tar_add_dir(&tar, "victim_dir/nested", 0755);
+    tar_add_file_str(&tar, "victim_dir/nested/legit.txt", "two", 0644);
+    /* Replace cached directory with symlink outside root -> must evict prefix */
+    tar_add_symlink(&tar, "victim_dir", outside);
+    tar_add_file_str(&tar, "victim_dir/pwned.txt", "escape1", 0644);
+    tar_add_file_str(&tar, "victim_dir/nested/pwned2.txt", "escape2", 0644);
+    /* Relative '..' symlink escape */
+    tar_add_symlink(&tar, "rel_esc", "../outside");
+    tar_add_file_str(&tar, "rel_esc/pwned3.txt", "escape3", 0644);
+    /* Tricky nonexistent/../escape symlink chain */
+    tar_add_symlink(&tar, "tricky_esc", "nonexistent/../victim_dir");
+    tar_add_file_str(&tar, "tricky_esc/pwned4.txt", "escape4", 0644);
+    /* Symlink loop */
+    tar_add_symlink(&tar, "loop_a", "loop_b");
+    tar_add_symlink(&tar, "loop_b", "loop_a");
+    tar_add_file_str(&tar, "loop_a/never.txt", "loop", 0644);
+    /* Unrelated cached dir still works */
+    tar_add_file_str(&tar, "safe_dir/second.txt", "three", 0644);
+    tar_add_eof(&tar);
+    write_tar_as_zst(arc, &tar);
+    bb_free(&tar);
+
+    char err[256];
+    int rc = feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err));
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+
+    snprintf(p, sizeof(p), "%s/pwned.txt", outside);
+    ASSERT_TRUE(!file_exists_lstat(p));
+    snprintf(p, sizeof(p), "%s/nested/pwned2.txt", outside);
+    ASSERT_TRUE(!file_exists_lstat(p));
+    snprintf(p, sizeof(p), "%s/pwned3.txt", outside);
+    ASSERT_TRUE(!file_exists_lstat(p));
+    snprintf(p, sizeof(p), "%s/pwned4.txt", outside);
+    ASSERT_TRUE(!file_exists_lstat(p));
+
+    snprintf(p, sizeof(p), "%s/safe_dir/first.txt", root);
+    char *c = read_file_all(p, NULL);
+    ASSERT_TRUE(c != NULL && strcmp(c, "one") == 0);
+    free(c);
+
+    snprintf(p, sizeof(p), "%s/safe_dir/second.txt", root);
+    c = read_file_all(p, NULL);
+    ASSERT_TRUE(c != NULL && strcmp(c, "three") == 0);
+    free(c);
+
+    rm_rf_test(tmp);
+}
+
+/* =========================================================================
+ * Test 7: Hardlink-via-symlink escape vs legitimate hardlink
+ * ========================================================================= */
+
+static void test_hardlink_security_and_copy(void) {
+    char tmp[256], arc[512], root[512], secret[512], p[1024];
+    make_temp_dir(tmp, sizeof(tmp));
+    snprintf(arc, sizeof(arc), "%s/hl.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/root", tmp);
+    snprintf(secret, sizeof(secret), "%s/secret.txt", tmp);
+    ASSERT_TRUE(mkdir(root, 0755) == 0);
+    write_file_all(secret, "TOP_SECRET_OUTSIDE", 18, 0600);
+
+    bytebuf_t tar;
+    bb_init(&tar);
+    tar_add_symlink(&tar, "escape_link", secret);
+    tar_add_hardlink(&tar, "stolen.txt", "escape_link", 0644);
+    tar_add_hardlink(&tar, "abs_stolen.txt", secret, 0644);
+    tar_add_file_str(&tar, "safe/orig.txt", "legitimate-payload", 0750);
+    tar_add_hardlink(&tar, "safe/copy.txt", "safe/orig.txt", 0750);
+    /* Hardlink with mode=0 must inherit executable source mode (0750) */
+    tar_add_hardlink(&tar, "safe/copy_inherit_mode.txt", "safe/orig.txt", 0);
+    tar_add_eof(&tar);
+    write_tar_as_zst(arc, &tar);
+    bb_free(&tar);
+
+    char err[256];
+    feather_extract_stats_t stats;
+    int rc = feather_extract_zstd_tar(arc, root, NULL, &stats, err, sizeof(err));
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+    ASSERT_EQ_INT(2, stats.hardlinks_copied);
+
+    snprintf(p, sizeof(p), "%s/stolen.txt", root);
+    ASSERT_TRUE(!file_exists_lstat(p));
+    snprintf(p, sizeof(p), "%s/abs_stolen.txt", root);
+    ASSERT_TRUE(!file_exists_lstat(p));
+
+    snprintf(p, sizeof(p), "%s/safe/copy.txt", root);
+    char *c = read_file_all(p, NULL);
+    ASSERT_TRUE(c != NULL && strcmp(c, "legitimate-payload") == 0);
+    free(c);
+    struct stat st;
+    ASSERT_TRUE(lstat(p, &st) == 0 && (st.st_mode & 0777) == 0750);
+
+    snprintf(p, sizeof(p), "%s/safe/copy_inherit_mode.txt", root);
+    c = read_file_all(p, NULL);
+    ASSERT_TRUE(c != NULL && strcmp(c, "legitimate-payload") == 0);
+    free(c);
+    ASSERT_TRUE(lstat(p, &st) == 0 && (st.st_mode & 0777) == 0750);
+
+    rm_rf_test(tmp);
+}
+
+/* =========================================================================
+ * Test 8: Symlink over deferred dir chmod
+ * ========================================================================= */
+
+static void test_symlink_over_deferred_dir_chmod(void) {
+    char tmp[256], arc[512], root[512], outside_file[512], p[1024];
+    make_temp_dir(tmp, sizeof(tmp));
+    snprintf(arc, sizeof(arc), "%s/chmod.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/root", tmp);
+    snprintf(outside_file, sizeof(outside_file), "%s/outside-target.txt", tmp);
+    ASSERT_TRUE(mkdir(root, 0755) == 0);
+    write_file_all(outside_file, "keep-perms", 10, 0600);
+
+    bytebuf_t tar;
+    bb_init(&tar);
+    tar_add_dir(&tar, "victim", 0777);
+    tar_add_symlink(&tar, "victim", outside_file);
+    tar_add_eof(&tar);
+    write_tar_as_zst(arc, &tar);
+    bb_free(&tar);
+
+    char err[256];
+    int rc = feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err));
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+
+    struct stat st;
+    snprintf(p, sizeof(p), "%s/victim", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && S_ISLNK(st.st_mode));
+    ASSERT_TRUE(lstat(outside_file, &st) == 0 && (st.st_mode & 0777) == 0600);
+
+    rm_rf_test(tmp);
+}
+
+/* =========================================================================
+ * Test 9 & 10: Oversized / Zero / Negative Ext Headers + Embedded NUL Bytes
+ * ========================================================================= */
+
+static void test_malformed_ext_headers_and_embedded_nul(void) {
+    char tmp[256], arc[512], root[512], p[1024], err[256];
+    make_temp_dir(tmp, sizeof(tmp));
+
+    /* 1. Oversized 'L' (> 65536) */
+    {
+        snprintf(arc, sizeof(arc), "%s/oversize.tar.zst", tmp);
+        snprintf(root, sizeof(root), "%s/r1", tmp);
+        bytebuf_t tar;
+        bb_init(&tar);
+        uint8_t hdr[512];
+        tar_build_header(hdr, "././@LongLink", 'L', 70000u, 0644, NULL, NULL);
+        bb_append(&tar, hdr, 512);
+        bb_append_zeros(&tar, 1024);
+        write_tar_as_zst(arc, &tar);
+        bb_free(&tar);
+        ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_TAR, feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err)));
+    }
+
+    /* 2. Zero-length 'L' */
+    {
+        snprintf(arc, sizeof(arc), "%s/zero.tar.zst", tmp);
+        snprintf(root, sizeof(root), "%s/r2", tmp);
+        bytebuf_t tar;
+        bb_init(&tar);
+        uint8_t hdr[512];
+        tar_build_header(hdr, "././@LongLink", 'L', 0u, 0644, NULL, NULL);
+        bb_append(&tar, hdr, 512);
+        bb_append_zeros(&tar, 1024);
+        write_tar_as_zst(arc, &tar);
+        bb_free(&tar);
+        ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_TAR, feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err)));
+    }
+
+    /* 3. Negative GNU base-256 size on 'L' (with valid checksum) */
+    {
+        snprintf(arc, sizeof(arc), "%s/neg.tar.zst", tmp);
+        snprintf(root, sizeof(root), "%s/r3", tmp);
+        bytebuf_t tar;
+        bb_init(&tar);
+        uint8_t hdr[512];
+        tar_build_header(hdr, "././@LongLink", 'L', 0u, 0644, NULL, NULL);
+        memset(hdr + 124, 0xFF, 12);
+        tar_finalize_checksum(hdr);
+        bb_append(&tar, hdr, 512);
+        bb_append_zeros(&tar, 1024);
+        write_tar_as_zst(arc, &tar);
+        bb_free(&tar);
+        ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_TAR, feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err)));
+    }
+
+    /* 4. Embedded NUL in PAX path and GNU 'L' name must NOT truncate */
+    {
+        snprintf(arc, sizeof(arc), "%s/nul.tar.zst", tmp);
+        snprintf(root, sizeof(root), "%s/r4", tmp);
+        bytebuf_t tar, pax;
+        bb_init(&tar);
+        bb_init(&pax);
+        const char evil_pax[] = "evil\0injected.txt";
+        tar_add_pax_kv(&pax, "path", evil_pax, sizeof(evil_pax) - 1u);
+        tar_add_raw_entry(&tar, "PaxHeader", 'x', pax.data, pax.len, 0644, NULL, NULL);
+        tar_add_file_str(&tar, "placeholder.txt", "bad", 0644);
+        bb_free(&pax);
+
+        const char evil_gnu[] = "gnu\0evil.txt";
+        tar_add_raw_entry(&tar, "././@LongLink", 'L', evil_gnu, sizeof(evil_gnu), 0644, NULL, NULL);
+        tar_add_file_str(&tar, "placeholder2.txt", "bad2", 0644);
+
+        tar_add_file_str(&tar, "clean/good.txt", "ok", 0644);
+        tar_add_eof(&tar);
+        write_tar_as_zst(arc, &tar);
+        bb_free(&tar);
+
+        ASSERT_EQ_INT(FEATHER_EXTRACT_OK, feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err)));
+        snprintf(p, sizeof(p), "%s/evil", root);
+        ASSERT_TRUE(!file_exists_lstat(p));
+        snprintf(p, sizeof(p), "%s/placeholder.txt", root);
+        ASSERT_TRUE(!file_exists_lstat(p));
+        snprintf(p, sizeof(p), "%s/gnu", root);
+        ASSERT_TRUE(!file_exists_lstat(p));
+        snprintf(p, sizeof(p), "%s/clean/good.txt", root);
+        char *c = read_file_all(p, NULL);
+        ASSERT_TRUE(c != NULL && strcmp(c, "ok") == 0);
+        free(c);
+    }
+
+    rm_rf_test(tmp);
+}
+
+/* =========================================================================
+ * Test 11: PAX path/linkpath/size, GNU 'L'/'K', USTAR prefix, 'g', base-256
+ * ========================================================================= */
+
+static void test_pax_gnu_ustar_base256_and_special_skip(void) {
+    char tmp[256], arc[512], root[512], p[1024], err[256];
+    make_temp_dir(tmp, sizeof(tmp));
+    snprintf(arc, sizeof(arc), "%s/ext.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/root", tmp);
+
+    char long_file[180];
+    snprintf(long_file, sizeof(long_file),
+             "deep_gnu_dir_0123456789/segment_abcdefghij/segment_klmnopqrst/"
+             "segment_uvwxyz0123/very_long_gnu_filename_abcdefghijklmnopqrstuvwxyz_1234567890.txt");
+
+    char long_pax_file[180];
+    snprintf(long_pax_file, sizeof(long_pax_file),
+             "deep_pax_dir_0123456789/segment_abcdefghij/segment_klmnopqrst/"
+             "segment_uvwxyz0123/very_long_pax_filename_abcdefghijklmnopqrstuvwxyz_9876543210.txt");
+
+    char long_link_target[160];
+    snprintf(long_link_target, sizeof(long_link_target),
+             "target_dir_0123456789/sub_0123456789/sub_abcdefghij/"
+             "sub_klmnopqrst/very_long_symlink_target_name_0123456789.so");
+
+    bytebuf_t tar, pax;
+    bb_init(&tar);
+
+    /* Global PAX ('g') ignored safely */
+    bb_init(&pax);
+    tar_add_pax_kv(&pax, "comment", "global-metadata", 15);
+    tar_add_raw_entry(&tar, "pax_global_header", 'g', pax.data, pax.len, 0644, NULL, NULL);
+    bb_free(&pax);
+
+    /* GNU LongName ('L') */
+    tar_add_raw_entry(&tar, "././@LongLink", 'L', long_file, strlen(long_file) + 1u, 0644, NULL, NULL);
+    tar_add_file_str(&tar, "truncated_placeholder", "gnu-long-ok", 0644);
+
+    /* GNU LongLink ('K') */
+    tar_add_raw_entry(&tar, "././@LongLink", 'K', long_link_target, strlen(long_link_target) + 1u, 0644, NULL, NULL);
+    tar_add_symlink(&tar, "gnu_long_symlink", "short");
+
+    /* PAX path + size */
+    const char *pax_payload = "pax-extended-content-12345";
+    char size_str[32];
+    snprintf(size_str, sizeof(size_str), "%zu", strlen(pax_payload));
+    bb_init(&pax);
+    tar_add_pax_kv(&pax, "path", long_pax_file, strlen(long_pax_file));
+    tar_add_pax_kv(&pax, "size", size_str, strlen(size_str));
+    tar_add_raw_entry(&tar, "PaxHeader", 'x', pax.data, pax.len, 0644, NULL, NULL);
+    bb_free(&pax);
+    {
+        /* Deliberately set header size=0 so PAX size MUST take precedence */
+        uint8_t hdr[512];
+        tar_build_header(hdr, "pax_placeholder", '0', 0, 0644, NULL, NULL);
+        bb_append(&tar, hdr, 512);
+        bb_append(&tar, pax_payload, strlen(pax_payload));
+        bb_append_zeros(&tar, 512u - (strlen(pax_payload) % 512u));
+    }
+
+    /* USTAR prefix + name */
+    tar_add_raw_entry(&tar, "item.txt", '0', "ustar-ok", 8, 0644, NULL, "ustar_pref/sub");
+
+    /* Positive GNU base-256 size */
+    {
+        const char *b256_data = "base256-payload!";
+        uint8_t hdr[512];
+        tar_build_header(hdr, "base256.txt", '0', 0, 0644, NULL, NULL);
+        memset(hdr + 124, 0, 12);
+        hdr[124] = 0x80u;
+        hdr[135] = (uint8_t)strlen(b256_data);
+        tar_finalize_checksum(hdr);
+        bb_append(&tar, hdr, 512);
+        bb_append(&tar, b256_data, strlen(b256_data));
+        bb_append_zeros(&tar, 512u - strlen(b256_data));
+    }
+
+    /* Char dev ('3'), Block dev ('4'), FIFO ('6') skipped safely */
+    tar_add_raw_entry(&tar, "dev/null", '3', NULL, 0, 0666, NULL, NULL);
+    tar_add_raw_entry(&tar, "dev/sda", '4', NULL, 0, 0660, NULL, NULL);
+    tar_add_raw_entry(&tar, "run/pipe", '6', NULL, 0, 0644, NULL, NULL);
+
+    tar_add_eof(&tar);
+    write_tar_as_zst(arc, &tar);
+    bb_free(&tar);
+
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err)));
+
+    snprintf(p, sizeof(p), "%s/%s", root, long_file);
+    char *c = read_file_all(p, NULL);
+    ASSERT_TRUE(c != NULL && strcmp(c, "gnu-long-ok") == 0);
+    free(c);
+
+    snprintf(p, sizeof(p), "%s/gnu_long_symlink", root);
+    char linkbuf[512];
+    ssize_t ln = readlink(p, linkbuf, sizeof(linkbuf) - 1u);
+    ASSERT_TRUE(ln > 0);
+    linkbuf[ln] = '\0';
+    ASSERT_TRUE(strcmp(linkbuf, long_link_target) == 0);
+
+    snprintf(p, sizeof(p), "%s/%s", root, long_pax_file);
+    c = read_file_all(p, NULL);
+    ASSERT_TRUE(c != NULL && strcmp(c, pax_payload) == 0);
+    free(c);
+
+    snprintf(p, sizeof(p), "%s/ustar_pref/sub/item.txt", root);
+    c = read_file_all(p, NULL);
+    ASSERT_TRUE(c != NULL && strcmp(c, "ustar-ok") == 0);
+    free(c);
+
+    snprintf(p, sizeof(p), "%s/base256.txt", root);
+    c = read_file_all(p, NULL);
+    ASSERT_TRUE(c != NULL && strcmp(c, "base256-payload!") == 0);
+    free(c);
+
+    snprintf(p, sizeof(p), "%s/dev/null", root);
+    ASSERT_TRUE(!file_exists_lstat(p));
+    snprintf(p, sizeof(p), "%s/run/pipe", root);
+    ASSERT_TRUE(!file_exists_lstat(p));
+
+    rm_rf_test(tmp);
+}
+
+/* =========================================================================
+ * Test 12: Large file (> 256 KiB) sparse zero-page holes + ftruncate
+ * ========================================================================= */
+
+static void test_large_sparse_holes(void) {
+    char tmp[256], arc[512], root[512], p[1024], err[256];
+    make_temp_dir(tmp, sizeof(tmp));
+    snprintf(arc, sizeof(arc), "%s/sparse.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/root", tmp);
+
+    /* 384 KiB file with non-zero head, huge zero middle, non-zero slice, huge trailing zero hole */
+    const size_t sz1 = 384 * 1024;
+    uint8_t *buf1 = (uint8_t *)calloc(1, sz1);
+    ASSERT_TRUE(buf1 != NULL);
+    for (size_t i = 0; i < 4096; i++) buf1[i] = (uint8_t)((i * 7u + 3u) & 0xFFu);
+    for (size_t i = 17 * 4096; i < 18 * 4096; i++) buf1[i] = (uint8_t)((i * 13u + 5u) & 0xFFu);
+    for (size_t i = 28 * 4096; i < 28 * 4096 + 100; i++) buf1[i] = 0xA5u;
+    /* Pages 29..95 remain zero (trailing sparse hole!) */
+
+    /* 300 KiB + 37 bytes non-aligned large file */
+    const size_t sz2 = 300 * 1024 + 37;
+    uint8_t *buf2 = (uint8_t *)calloc(1, sz2);
+    ASSERT_TRUE(buf2 != NULL);
+    buf2[0] = 0x11;
+    buf2[sz2 - 1] = 0x99;
+
+    /* 300 KiB all-zero file */
+    const size_t sz3 = 300 * 1024;
+    uint8_t *buf3 = (uint8_t *)calloc(1, sz3);
+    ASSERT_TRUE(buf3 != NULL);
+
+    bytebuf_t tar;
+    bb_init(&tar);
+    tar_add_file(&tar, "sparse_tail.bin", buf1, sz1, 0644);
+    tar_add_file(&tar, "sparse_unaligned.bin", buf2, sz2, 0644);
+    tar_add_file(&tar, "sparse_allzero.bin", buf3, sz3, 0644);
+    tar_add_eof(&tar);
+    write_tar_as_zst(arc, &tar);
+    bb_free(&tar);
+
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err)));
+
+    struct stat st;
+    size_t got_sz = 0;
+    snprintf(p, sizeof(p), "%s/sparse_tail.bin", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && (size_t)st.st_size == sz1);
+    ASSERT_TRUE((size_t)st.st_blocks * 512u < sz1); /* Real sparse holes! */
+    char *g1 = read_file_all(p, &got_sz);
+    ASSERT_EQ_INT(sz1, got_sz);
+    ASSERT_TRUE(memcmp(g1, buf1, sz1) == 0);
+    free(g1);
+
+    snprintf(p, sizeof(p), "%s/sparse_unaligned.bin", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && (size_t)st.st_size == sz2);
+    char *g2 = read_file_all(p, &got_sz);
+    ASSERT_EQ_INT(sz2, got_sz);
+    ASSERT_TRUE(memcmp(g2, buf2, sz2) == 0);
+    free(g2);
+
+    snprintf(p, sizeof(p), "%s/sparse_allzero.bin", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && (size_t)st.st_size == sz3);
+    ASSERT_EQ_INT(0, st.st_blocks); /* Completely sparse! */
+    char *g3 = read_file_all(p, &got_sz);
+    ASSERT_EQ_INT(sz3, got_sz);
+    ASSERT_TRUE(memcmp(g3, buf3, sz3) == 0);
+    free(g3);
+
+    free(buf1);
+    free(buf2);
+    free(buf3);
+    rm_rf_test(tmp);
+}
+
+/* =========================================================================
+ * Test 13: Safe Dir Replacement (w/ nested symlink) & Overwrite Race Stress
+ * ========================================================================= */
+
+static void test_dir_replacement_and_overwrite_stress(void) {
+    char tmp[256], arc[512], root[512], outside[512], outside_keep[1024], p[1024], err[256];
+    make_temp_dir(tmp, sizeof(tmp));
+    snprintf(arc, sizeof(arc), "%s/race.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/root", tmp);
+    snprintf(outside, sizeof(outside), "%s/outside", tmp);
+    snprintf(outside_keep, sizeof(outside_keep), "%s/keep.txt", outside);
+    ASSERT_TRUE(mkdir(root, 0755) == 0);
+    ASSERT_TRUE(mkdir(outside, 0755) == 0);
+    write_file_all(outside_keep, "DO_NOT_DELETE", 13, 0644);
+
+    bytebuf_t tar;
+    bb_init(&tar);
+    /* Create dir containing symlink to outside dir, then overwrite dir with regular file */
+    tar_add_dir(&tar, "dir_replace", 0755);
+    tar_add_symlink(&tar, "dir_replace/out_sym", outside);
+    tar_add_file_str(&tar, "dir_replace", "now-a-file", 0644);
+
+    /* Rapidly overwrite the same small file 64 times across 6-thread pool */
+    for (int i = 1; i <= 64; i++) {
+        char body[64];
+        snprintf(body, sizeof(body), "version-%03d", i);
+        tar_add_file_str(&tar, "race/same.txt", body, 0644);
+    }
+    tar_add_eof(&tar);
+    write_tar_as_zst(arc, &tar);
+    bb_free(&tar);
+
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err)));
+
+    /* Outside dir and its file MUST be completely untouched */
+    char *k = read_file_all(outside_keep, NULL);
+    ASSERT_TRUE(k != NULL && strcmp(k, "DO_NOT_DELETE") == 0);
+    free(k);
+
+    snprintf(p, sizeof(p), "%s/dir_replace", root);
+    char *c = read_file_all(p, NULL);
+    ASSERT_TRUE(c != NULL && strcmp(c, "now-a-file") == 0);
+    free(c);
+
+    snprintf(p, sizeof(p), "%s/race/same.txt", root);
+    c = read_file_all(p, NULL);
+    ASSERT_TRUE(c != NULL && strcmp(c, "version-064") == 0);
+    free(c);
+
+    rm_rf_test(tmp);
+}
+
+/* =========================================================================
+ * Test 14: Corrupt / Truncated / Empty / Multi-Frame Zstd & Truncated Tar
+ * ========================================================================= */
+
+static void test_corrupt_truncated_and_multiframe_zstd(void) {
+    char tmp[256], arc[512], root[512], p[1024], err[256];
+    make_temp_dir(tmp, sizeof(tmp));
+
+    /* 1. Empty 0-byte archive */
+    snprintf(arc, sizeof(arc), "%s/empty.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/r1", tmp);
+    write_file_all(arc, "", 0, 0644);
+    ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_ZSTD, feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err)));
+
+    /* 2. Corrupt garbage bytes */
+    snprintf(arc, sizeof(arc), "%s/corrupt.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/r2", tmp);
+    write_file_all(arc, "NOT_A_ZSTD_FRAME_AT_ALL_12345678", 32, 0644);
+    ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_ZSTD, feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err)));
+
+    /* 3. Truncated Zstd frame */
+    {
+        snprintf(arc, sizeof(arc), "%s/trunc_zst.tar.zst", tmp);
+        snprintf(root, sizeof(root), "%s/r3", tmp);
+        bytebuf_t tar, zst;
+        bb_init(&tar);
+        bb_init(&zst);
+        tar_add_file_str(&tar, "a.txt", "hello world", 0644);
+        tar_add_eof(&tar);
+        zstd_append_raw_frame(&zst, tar.data, tar.len);
+        write_file_all(arc, zst.data, zst.len - 200u, 0644);
+        bb_free(&tar);
+        bb_free(&zst);
+        ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_ZSTD, feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err)));
+    }
+
+    /* 4. Valid Zstd frame wrapping truncated tar (header declares 4096 bytes, stream stops at 100) */
+    {
+        snprintf(arc, sizeof(arc), "%s/trunc_tar.tar.zst", tmp);
+        snprintf(root, sizeof(root), "%s/r4", tmp);
+        bytebuf_t tar;
+        bb_init(&tar);
+        uint8_t hdr[512];
+        tar_build_header(hdr, "short.bin", '0', 4096u, 0644, NULL, NULL);
+        bb_append(&tar, hdr, 512);
+        bb_append_zeros(&tar, 100);
+        write_tar_as_zst(arc, &tar);
+        bb_free(&tar);
+        ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_TAR, feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err)));
+    }
+
+    /* 5. Valid Zstd frame wrapping non-tar text (bad checksum) */
+    {
+        snprintf(arc, sizeof(arc), "%s/nontar.tar.zst", tmp);
+        snprintf(root, sizeof(root), "%s/r5", tmp);
+        uint8_t garbage[1024];
+        memset(garbage, 'X', sizeof(garbage));
+        bytebuf_t zst;
+        bb_init(&zst);
+        zstd_append_raw_frame(&zst, garbage, sizeof(garbage));
+        write_file_all(arc, zst.data, zst.len, 0644);
+        bb_free(&zst);
+        ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_TAR, feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err)));
+    }
+
+    /* 6. Concatenated 2-frame Zstd archive */
+    {
+        snprintf(arc, sizeof(arc), "%s/multi.tar.zst", tmp);
+        snprintf(root, sizeof(root), "%s/r6", tmp);
+        bytebuf_t tar, zst;
+        bb_init(&tar);
+        bb_init(&zst);
+        tar_add_file_str(&tar, "frame1.txt", "first-frame", 0644);
+        tar_add_file_str(&tar, "frame2.txt", "second-frame", 0644);
+        tar_add_eof(&tar);
+        size_t split = tar.len / 2u;
+        zstd_append_raw_frame(&zst, tar.data, split);
+        zstd_append_raw_frame(&zst, tar.data + split, tar.len - split);
+        write_file_all(arc, zst.data, zst.len, 0644);
+        bb_free(&tar);
+        bb_free(&zst);
+
+        ASSERT_EQ_INT(FEATHER_EXTRACT_OK, feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err)));
+        snprintf(p, sizeof(p), "%s/frame1.txt", root);
+        char *c1 = read_file_all(p, NULL);
+        snprintf(p, sizeof(p), "%s/frame2.txt", root);
+        char *c2 = read_file_all(p, NULL);
+        ASSERT_TRUE(c1 != NULL && strcmp(c1, "first-frame") == 0);
+        ASSERT_TRUE(c2 != NULL && strcmp(c2, "second-frame") == 0);
+        free(c1);
+        free(c2);
+    }
+
+    rm_rf_test(tmp);
+}
+
+/* =========================================================================
+ * Test 15: Mid-Stream Cancellation & Deterministic Fuzzing
+ * ========================================================================= */
+
+typedef struct {
+    int calls;
+    int cancel_after;
+} cancel_state_t;
+
+static int cancel_cb(uint64_t bytes_read, uint64_t total_bytes, uint64_t entries, void *ud) {
+    (void)bytes_read;
+    (void)total_bytes;
+    (void)entries;
+    cancel_state_t *st = (cancel_state_t *)ud;
+    st->calls++;
+    return (st->calls >= st->cancel_after) ? 1 : 0;
+}
+
+static void test_cancellation_and_fuzz(void) {
+    char tmp[256], arc[512], root[512], err[256];
+    make_temp_dir(tmp, sizeof(tmp));
+    snprintf(arc, sizeof(arc), "%s/cancel.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/root_cancel", tmp);
+
+    /* Build ~2 MiB tar with 400 small files */
+    bytebuf_t tar;
+    bb_init(&tar);
+    uint8_t payload[4096];
+    memset(payload, 0x5A, sizeof(payload));
+    for (int i = 0; i < 400; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "batch_%d/file_%04d.dat", i / 50, i);
+        tar_add_file(&tar, name, payload, sizeof(payload), 0644);
+    }
+    tar_add_eof(&tar);
+    write_tar_as_zst(arc, &tar);
+
+    cancel_state_t cst = { 0, 2 };
+    feather_extract_options_t opts = {
+        .worker_threads = 6,
+        .progress_interval_bytes = 64 * 1024,
+        .progress_cb = cancel_cb,
+        .progress_user_data = &cst
+    };
+    int rc = feather_extract_zstd_tar(arc, root, &opts, NULL, err, sizeof(err));
+    ASSERT_EQ_INT(FEATHER_EXTRACT_CANCELLED, rc);
+    ASSERT_TRUE(cst.calls >= 2);
+
+    /* Deterministic fuzz: 100 mutated/corrupted archives must never crash or leak */
+    bytebuf_t base_zst;
+    bb_init(&base_zst);
+    bytebuf_t small_tar;
+    bb_init(&small_tar);
+    tar_add_file_str(&small_tar, "fuzz/a.txt", "hello-fuzz", 0644);
+    tar_add_symlink(&small_tar, "fuzz/l", "../escape");
+    tar_add_file_str(&small_tar, "fuzz/l/x", "nope", 0644);
+    tar_add_eof(&small_tar);
+    zstd_append_raw_frame(&base_zst, small_tar.data, small_tar.len);
+    bb_free(&small_tar);
+
+    uint64_t rng = 0xCAFEBABE12345678ULL;
+    for (int iter = 0; iter < 100; iter++) {
+        bytebuf_t mut;
+        bb_init(&mut);
+        bb_append(&mut, base_zst.data, base_zst.len);
+        /* Mutate 1..8 bytes or truncate */
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        if ((iter % 4) == 0 && mut.len > 16u) {
+            mut.len = (size_t)(rng % mut.len);
+        } else {
+            int flips = 1 + (int)(rng & 7u);
+            for (int f = 0; f < flips; f++) {
+                rng = rng * 6364136223846793005ULL + 1ULL;
+                size_t idx = (size_t)(rng % mut.len);
+                mut.data[idx] ^= (uint8_t)(rng >> 56u);
+            }
+        }
+        snprintf(arc, sizeof(arc), "%s/fuzz_%d.tar.zst", tmp, iter);
+        snprintf(root, sizeof(root), "%s/fuzz_root_%d", tmp, iter);
+        write_file_all(arc, mut.data, mut.len, 0644);
+        bb_free(&mut);
+        (void)feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err));
+        rm_rf_test(root);
+        unlink(arc);
+    }
+
+    bb_free(&base_zst);
+    bb_free(&tar);
+    rm_rf_test(tmp);
+}
+
+/* =========================================================================
+ * Test 16: Real 20 MB / 5,000-File zstd -19 Throughput Benchmark
+ * ========================================================================= */
+
+static double monotonic_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void test_benchmark_20mb_5000_files(void) {
+    char tmp[256], tar_path[512], zst_path[512], root[512], cmd[1280], p[1024], err[256];
+    make_temp_dir(tmp, sizeof(tmp));
+    snprintf(tar_path, sizeof(tar_path), "%s/bench.tar", tmp);
+    snprintf(zst_path, sizeof(zst_path), "%s/bench.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/root", tmp);
+    ASSERT_TRUE(mkdir(root, 0755) == 0);
+
+    /* Generate 5,000 files (~22 MiB uncompressed: 4,995 realistic JS/JSON small files + 5 ~1.5 MiB blobs) */
+    bytebuf_t tar;
+    bb_init(&tar);
+
+    uint8_t small_buf[4096];
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+
+    for (int d = 0; d < 100; d++) {
+        char dname[64];
+        snprintf(dname, sizeof(dname), "opt/dsh/node_modules/pkg_%03d", d);
+        tar_add_dir(&tar, dname, 0755);
+    }
+
+    static const char *kTokens[16] = {
+        "export async function ", "const result = await ", "return Object.assign(",
+        "if (typeof value === ", "import { Buffer } from ", "throw new TypeError(",
+        "for (let idx = 0; idx < ", "this.cache.set(key, ", "JSON.stringify(payload",
+        "process.env.DSH_HOME || ", "new Uint8Array(buffer", "Promise.all(tasks.map(",
+        "try { const stream = ", "} catch (err) { log(", "module.exports.handler",
+        "function resolvePath("
+    };
+
+    for (int i = 0; i < 4995; i++) {
+        char fname[96];
+        snprintf(fname, sizeof(fname), "opt/dsh/node_modules/pkg_%03d/mod_%04d.mjs", i % 100, i);
+        size_t fsz = 1024u + (size_t)((i * 73) % 3072); /* 1..4 KiB */
+        size_t pos = 0;
+        while (pos < fsz) {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            if ((rng & 3u) == 0) {
+                /* Mix pseudo-random high-entropy bytes (~25%) to mimic real minified/binary data */
+                size_t chunk = (fsz - pos < 16u) ? (fsz - pos) : 16u;
+                for (size_t k = 0; k < chunk; k++) {
+                    rng = rng * 6364136223846793005ULL + 1ULL;
+                    small_buf[pos++] = (uint8_t)(rng >> 56u);
+                }
+            } else {
+                const char *tok = kTokens[(rng >> 32u) & 15u];
+                size_t tlen = strlen(tok);
+                if (tlen > fsz - pos) tlen = fsz - pos;
+                memcpy(small_buf + pos, tok, tlen);
+                pos += tlen;
+                if (pos + 8u < fsz) {
+                    int w = snprintf((char *)(small_buf + pos), fsz - pos, "v%u_%d;\n", (unsigned)(rng >> 40u) & 0xFFFFu, i);
+                    if (w > 0 && (size_t)w < fsz - pos) pos += (size_t)w;
+                }
+            }
+        }
+        tar_add_file(&tar, fname, small_buf, fsz, 0644);
+    }
+
+    uint8_t *large_blob = (uint8_t *)calloc(1, 1536u * 1024u);
+    ASSERT_TRUE(large_blob != NULL);
+    for (int b = 0; b < 5; b++) {
+        char bname[64];
+        snprintf(bname, sizeof(bname), "usr/lib/libblob_%d.so", b);
+        for (size_t i = 0; i < 1536u * 1024u; i++) {
+            /* Leave 12.5% aligned 4K pages as sparse zero holes like ELF segments, rest mixed entropy */
+            if (((i >> 12u) & 7u) == 7u) {
+                large_blob[i] = 0;
+            } else {
+                rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+                large_blob[i] = (uint8_t)(((i & 1u) ? (rng >> 56u) : ((i * 31u + (size_t)b * 17u) & 0xFFu)));
+            }
+        }
+        tar_add_file(&tar, bname, large_blob, 1536u * 1024u, 0755);
+    }
+    tar_add_eof(&tar);
+
+    size_t uncompressed_tar_len = tar.len;
+    write_file_all(tar_path, tar.data, tar.len, 0644);
+    bb_free(&tar);
+
+    /* Compress with real zstd CLI (-19 -T0, 8 MiB window) if available, else raw frame fallback */
+    snprintf(cmd, sizeof(cmd), "zstd -19 -T0 -f -q '%s' -o '%s'", tar_path, zst_path);
+    int zrc = system(cmd);
+    int used_real_zstd = (zrc == 0 && file_exists_lstat(zst_path));
+    if (!used_real_zstd) {
+        fprintf(stderr, "WARN: zstd CLI unavailable, falling back to raw frame\n");
+        size_t tlen = 0;
+        char *tdata = read_file_all(tar_path, &tlen);
+        bytebuf_t tb = { (uint8_t *)tdata, tlen, tlen };
+        write_tar_as_zst(zst_path, &tb);
+        free(tdata);
+    }
+
+    struct stat zst_st;
+    ASSERT_TRUE(lstat(zst_path, &zst_st) == 0);
+
+    feather_extract_options_t opts = {
+        .worker_threads = 6,
+        .progress_interval_bytes = 1024u * 1024u,
+        .progress_cb = NULL,
+        .progress_user_data = NULL
+    };
+    feather_extract_stats_t stats;
+
+    double t0 = monotonic_sec();
+    int rc = feather_extract_zstd_tar(zst_path, root, &opts, &stats, err, sizeof(err));
+    double elapsed = monotonic_sec() - t0;
+
+    if (rc != FEATHER_EXTRACT_OK) fprintf(stderr, "bench err=%s\n", err);
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+    ASSERT_EQ_INT(5000, stats.files_written);
+    ASSERT_EQ_INT(100, stats.dirs_created);
+
+    /* Spot-check extracted large blob (b == 4 is still in large_blob) & small files */
+    snprintf(p, sizeof(p), "%s/usr/lib/libblob_4.so", root);
+    size_t bsz = 0;
+    char *got_blob = read_file_all(p, &bsz);
+    ASSERT_TRUE(got_blob != NULL && bsz == 1536u * 1024u);
+    ASSERT_TRUE(memcmp(got_blob, large_blob, bsz) == 0);
+    free(got_blob);
+
+    snprintf(p, sizeof(p), "%s/opt/dsh/node_modules/pkg_094/mod_4994.mjs", root);
+    ASSERT_TRUE(file_exists_lstat(p));
+
+    double uncomp_mb = (double)uncompressed_tar_len / (1024.0 * 1024.0);
+    double comp_mb = (double)zst_st.st_size / (1024.0 * 1024.0);
+    double throughput_mbs = (elapsed > 0.0) ? (uncomp_mb / elapsed) : 0.0;
+    double files_per_sec = (elapsed > 0.0) ? (5000.0 / elapsed) : 0.0;
+
+    printf("BENCHMARK [%s]: uncompressed=%.2f MiB, compressed=%.2f MiB, files=5000, "
+           "elapsed=%.1f ms, throughput=%.1f MiB/s, rate=%.0f files/s\n",
+           used_real_zstd ? "zstd -19" : "zstd-raw",
+           uncomp_mb, comp_mb, elapsed * 1000.0, throughput_mbs, files_per_sec);
+
+    free(large_blob);
+    rm_rf_test(tmp);
+}
+
+static void test_non_fresh_root_preexisting_symlinks(void) {
+    char tmp[256], arc[512], root[512], outside[512], outside_secret[1024], p[1024], err[256];
+    make_temp_dir(tmp, sizeof(tmp));
+    snprintf(arc, sizeof(arc), "%s/nonfresh.tar.zst", tmp);
+    snprintf(root, sizeof(root), "%s/root", tmp);
+    snprintf(outside, sizeof(outside), "%s/outside", tmp);
+    snprintf(outside_secret, sizeof(outside_secret), "%s/secret.txt", outside);
+    ASSERT_TRUE(mkdir(root, 0755) == 0);
+    ASSERT_TRUE(mkdir(outside, 0755) == 0);
+    write_file_all(outside_secret, "KEEP_ME_SAFE", 12, 0644);
+
+    /* Pre-populate root with a file symlink and a dir symlink pointing outside root */
+    snprintf(p, sizeof(p), "%s/pre_file_sym", root);
+    ASSERT_TRUE(symlink(outside_secret, p) == 0);
+    snprintf(p, sizeof(p), "%s/pre_dir_sym", root);
+    ASSERT_TRUE(symlink(outside, p) == 0);
+
+    bytebuf_t tar;
+    bb_init(&tar);
+    /* Regular file overwriting pre-existing symlink must unlink it, never follow */
+    tar_add_file_str(&tar, "pre_file_sym", "local-replaced", 0644);
+    /* Writing through pre-existing dir symlink to outside must be rejected */
+    tar_add_file_str(&tar, "pre_dir_sym/pwn.txt", "escaped", 0644);
+    /* Directory overwriting pre-existing dir symlink must unlink it, not chmod outside */
+    tar_add_dir(&tar, "pre_dir_sym", 0755);
+    tar_add_file_str(&tar, "pre_dir_sym/now_local.txt", "safe-local", 0644);
+    tar_add_eof(&tar);
+    write_tar_as_zst(arc, &tar);
+    bb_free(&tar);
+
+    ASSERT_EQ_INT(FEATHER_EXTRACT_OK, feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err)));
+
+    char *s = read_file_all(outside_secret, NULL);
+    ASSERT_TRUE(s != NULL && strcmp(s, "KEEP_ME_SAFE") == 0);
+    free(s);
+
+    snprintf(p, sizeof(p), "%s/pwn.txt", outside);
+    ASSERT_TRUE(!file_exists_lstat(p));
+
+    struct stat st;
+    snprintf(p, sizeof(p), "%s/pre_file_sym", root);
+    ASSERT_TRUE(lstat(p, &st) == 0 && S_ISREG(st.st_mode));
+    s = read_file_all(p, NULL);
+    ASSERT_TRUE(s != NULL && strcmp(s, "local-replaced") == 0);
+    free(s);
+
+    snprintf(p, sizeof(p), "%s/pre_dir_sym/now_local.txt", root);
+    s = read_file_all(p, NULL);
+    ASSERT_TRUE(s != NULL && strcmp(s, "safe-local") == 0);
+    free(s);
+
+    rm_rf_test(tmp);
+}
+
+static void test_pax_size_before_gnu_longname_and_dir_file_conflict(void) {
+    char tmp[256], arc[512], root[512], p[1024], err[256];
+    make_temp_dir(tmp, sizeof(tmp));
+
+    /* 1. PAX 'x' setting size=70000 (> 65536) followed by GNU 'L' longname + regular file */
+    {
+        snprintf(arc, sizeof(arc), "%s/pax_plus_l.tar.zst", tmp);
+        snprintf(root, sizeof(root), "%s/r_pax_l", tmp);
+
+        char long_name[170];
+        snprintf(long_name, sizeof(long_name),
+                 "pax_gnu_combo_0123456789/seg_abcdefghij/seg_klmnopqrst/"
+                 "seg_uvwxyz0123/long_payload_file_with_pax_size_over_64k_0123456789.bin");
+
+        const size_t payload_sz = 70000u;
+        uint8_t *payload = (uint8_t *)malloc(payload_sz);
+        ASSERT_TRUE(payload != NULL);
+        for (size_t i = 0; i < payload_sz; i++) payload[i] = (uint8_t)((i * 19u + 7u) & 0xFFu);
+
+        bytebuf_t tar, pax;
+        bb_init(&tar);
+        bb_init(&pax);
+        tar_add_pax_kv(&pax, "size", "70000", 5);
+        tar_add_raw_entry(&tar, "PaxHeader", 'x', pax.data, pax.len, 0644, NULL, NULL);
+        bb_free(&pax);
+
+        /* GNU 'L' follows PAX 'x': MUST read its own hdr_size, NOT pending pax_size=70000! */
+        tar_add_raw_entry(&tar, "././@LongLink", 'L', long_name, strlen(long_name) + 1u, 0644, NULL, NULL);
+
+        uint8_t hdr[512];
+        tar_build_header(hdr, "placeholder", '0', 0, 0644, NULL, NULL);
+        bb_append(&tar, hdr, 512);
+        bb_append(&tar, payload, payload_sz);
+        size_t rem = payload_sz % 512u;
+        if (rem != 0) bb_append_zeros(&tar, 512u - rem);
+        tar_add_eof(&tar);
+        write_tar_as_zst(arc, &tar);
+        bb_free(&tar);
+
+        int rc = feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err));
+        if (rc != FEATHER_EXTRACT_OK) fprintf(stderr, "pax+L err=%s\n", err);
+        ASSERT_EQ_INT(FEATHER_EXTRACT_OK, rc);
+
+        snprintf(p, sizeof(p), "%s/%s", root, long_name);
+        size_t got_sz = 0;
+        char *got = read_file_all(p, &got_sz);
+        ASSERT_TRUE(got != NULL && got_sz == payload_sz);
+        ASSERT_TRUE(memcmp(got, payload, payload_sz) == 0);
+        free(got);
+        free(payload);
+    }
+
+    /* 2. In-flight small file 'conflict_node' followed immediately by 'conflict_node/child.txt' */
+    {
+        snprintf(arc, sizeof(arc), "%s/dir_file_conflict.tar.zst", tmp);
+        snprintf(root, sizeof(root), "%s/r_conflict", tmp);
+
+        bytebuf_t tar;
+        bb_init(&tar);
+        tar_add_file_str(&tar, "conflict_node", "i-am-a-regular-file", 0644);
+        tar_add_file_str(&tar, "conflict_node/child.txt", "impossible-child", 0644);
+        tar_add_eof(&tar);
+        write_tar_as_zst(arc, &tar);
+        bb_free(&tar);
+
+        int rc = feather_extract_zstd_tar(arc, root, NULL, NULL, err, sizeof(err));
+        ASSERT_EQ_INT(FEATHER_EXTRACT_ERR_IO, rc);
+    }
+
+    rm_rf_test(tmp);
+}
+
+static void run_test(const char *name, void (*fn)(void)) {
+    g_tests_run++;
+    printf("[RUN ] %s\n", name);
+    fflush(stdout);
+    fn();
+    g_tests_passed++;
+    printf("[PASS] %s\n", name);
+}
+
+int main(void) {
+    run_test("1_basic_files_modes_and_readonly_dir", test_basic_files_modes_and_readonly_dir);
+    run_test("2_tarslip_traversal_and_absolute_paths", test_tarslip_traversal_and_absolute_paths);
+    run_test("3_4_dot_segment_and_usr_merge_canonicalization", test_dot_segment_and_usr_merge_canonicalization);
+    run_test("5_6_symlink_cache_eviction_relative_escape_and_loops", test_symlink_cache_eviction_relative_escape_and_loops);
+    run_test("7_hardlink_security_and_copy", test_hardlink_security_and_copy);
+    run_test("8_symlink_over_deferred_dir_chmod", test_symlink_over_deferred_dir_chmod);
+    run_test("9_10_malformed_ext_headers_and_embedded_nul", test_malformed_ext_headers_and_embedded_nul);
+    run_test("11_pax_gnu_ustar_base256_and_special_skip", test_pax_gnu_ustar_base256_and_special_skip);
+    run_test("12_large_sparse_holes", test_large_sparse_holes);
+    run_test("13_dir_replacement_and_overwrite_stress", test_dir_replacement_and_overwrite_stress);
+    run_test("14_corrupt_truncated_and_multiframe_zstd", test_corrupt_truncated_and_multiframe_zstd);
+    run_test("15_cancellation_and_fuzz", test_cancellation_and_fuzz);
+    run_test("16_non_fresh_root_preexisting_symlinks", test_non_fresh_root_preexisting_symlinks);
+    run_test("17_pax_size_before_gnu_longname_and_dir_file_conflict", test_pax_size_before_gnu_longname_and_dir_file_conflict);
+    run_test("18_benchmark_20mb_5000_files", test_benchmark_20mb_5000_files);
+
+    printf("\nALL %d/%d TESTS PASSED!\n", g_tests_passed, g_tests_run);
+    return 0;
+}

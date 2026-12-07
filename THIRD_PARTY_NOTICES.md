@@ -315,7 +315,7 @@ Libraries.dev metal-fx, translated to Flutter GLSL.
 | 版权人 | Copyright 2020 The JetBrains Mono Project Authors |
 | 许可 | SIL Open Font License 1.1，全文见 `feather/assets/fonts/OFL.txt` 与 `app/assets/fonts/OFL.txt` |
 | 用途 | 代码字体，随 App 分发，也注入网页版 |
-| 文件 | `feather/assets/fonts/JetBrainsMono-Regular.ttf`、`app/assets/fonts/JetBrainsMono-*.ttf` |
+| 文件 | `feather/` 复用 `gpt_markdown` 随包分发的 `lib/fonts/JetBrainsMono-Regular.ttf`（许可正文保留于 `feather/assets/fonts/OFL.txt`）；传统 v1 见 `app/assets/fonts/JetBrainsMono-*.ttf` |
 
 ## 三、随 App 分发的原生库
 
@@ -344,6 +344,17 @@ Libraries.dev metal-fx, translated to Flutter GLSL.
 
 - 版权：Copyright (c) 2026 Sophie Winter
 - 许可：MIT（全文见文末「MIT License」），App 内「开源许可」页的 `tawcroot (tawc)` 条目附全文
+
+### Zstandard（Meta Platforms, Inc.，BSD-3-Clause）
+
+| 项 | 内容 |
+|---|---|
+| 项目 | Zstandard（`facebook/zstd`），https://github.com/facebook/zstd |
+| 版本 | `v1.5.7`（单文件纯解码器，由官方 `build/single_file_libs/create_single_file_decoder.sh` 生成，不含编码器代码） |
+| 版权人 | Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. |
+| 许可 | BSD-3-Clause 与 GPL-2.0 双许可；本项目按 **BSD-3-Clause** 许可选用（全文见文末「BSD-3-Clause License（Zstandard）」） |
+| 用途 | 与 `feather/android/app/src/main/cpp/feather_extract.c` / `feather_extract_jni.c` 一并编译为 `libfeather_extract.so`，用于在 Android 设备上流式高速解压按需下载的 `.tar.zst` 运行时包 |
+| 文件 | `feather/android/app/src/main/cpp/zstddeclib.c` |
 
 ### WebRTC 150.7871.04 核对记录（2026-10-30）
 
@@ -995,6 +1006,41 @@ direct or contributory patent infringement, or inducement of patent
 infringement, then any patent rights granted to you under this License
 for this implementation of the WebRTC code package shall terminate as
 of the date such litigation is filed.
+```
+
+### BSD-3-Clause License（Zstandard）
+
+```text
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ### 其他许可证

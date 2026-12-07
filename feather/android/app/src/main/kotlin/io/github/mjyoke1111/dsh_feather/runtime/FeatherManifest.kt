@@ -9,11 +9,15 @@ data class RuntimeArchive(
     val bytes: Long,
     val sha256: String?,
     val uncompressedBytes: Long,
-)
+) {
+    val isZstd: Boolean get() = asset.endsWith(".tar.zst", ignoreCase = true)
+    val isXz: Boolean get() = asset.endsWith(".tar.xz", ignoreCase = true)
+    val isGzip: Boolean get() = asset.endsWith(".tar.gz", ignoreCase = true)
+}
 
 /**
  * Parsed representation of a standalone DSH runtime `manifest.json`
- * (e.g. `runtime-arm64-v8a-r15/manifest.json`). Pure JVM and unit-testable.
+ * (e.g. `runtime-arm64-v8a-r16/manifest.json`). Pure JVM and unit-testable.
  */
 data class FeatherManifest(
     val schema: Int,
@@ -28,6 +32,7 @@ data class FeatherManifest(
 ) {
     val primaryArchive: RuntimeArchive get() = archives.first()
     val rootfsAsset: String get() = primaryArchive.asset
+    val isZstd: Boolean get() = primaryArchive.isZstd
     val rootfsBytes: Long get() = archives.sumOf { it.bytes.coerceAtLeast(0L) }
     val rootfsSha256: String? get() = if (archives.size == 1) archives[0].sha256 else null
     val uncompressedBytes: Long get() = archives.sumOf { it.uncompressedBytes.coerceAtLeast(0L) }
@@ -35,6 +40,12 @@ data class FeatherManifest(
     companion object {
         private val SHA256_REGEX = Regex("[0-9a-fA-F]{64}")
         private val SUPPORTED_ABIS = setOf("arm64-v8a", "x86_64")
+        private val SUPPORTED_FORMATS = setOf("tar.zst", "tar.xz", "tar.gz")
+
+        private fun hasSupportedArchiveExtension(asset: String): Boolean =
+            asset.endsWith(".tar.zst", ignoreCase = true) ||
+                asset.endsWith(".tar.xz", ignoreCase = true) ||
+                asset.endsWith(".tar.gz", ignoreCase = true)
 
         fun load(file: File): FeatherManifest = parse(file.readText(Charsets.UTF_8))
 
@@ -65,6 +76,18 @@ data class FeatherManifest(
                     require(!json.has("layers")) { "Schema 1 manifest must not declare layers" }
                     val rootfs = json.str("rootfs")
                     require(rootfs.isNotEmpty()) { "Schema 1 manifest missing rootfs asset name" }
+                    require(!rootfs.contains('/') && !rootfs.contains('\\')) {
+                        "Invalid Schema 1 rootfs asset path: $rootfs"
+                    }
+                    require(hasSupportedArchiveExtension(rootfs)) {
+                        "Unsupported Schema 1 rootfs archive extension: $rootfs"
+                    }
+                    val rootfsFormat = json.str("rootfsFormat")
+                    if (rootfsFormat.isNotEmpty()) {
+                        require(rootfsFormat.lowercase() in SUPPORTED_FORMATS) {
+                            "Unsupported Schema 1 rootfsFormat: $rootfsFormat"
+                        }
+                    }
                     val sha = json.str("rootfsSha256").ifEmpty { null }
                     if (sha != null) {
                         require(SHA256_REGEX.matches(sha)) { "Invalid rootfsSha256 digest" }
@@ -97,7 +120,9 @@ data class FeatherManifest(
                         require(bytes > 0L && uncompressed >= 0L && tarBytes >= 0L) {
                             "Invalid layer byte counts for $name"
                         }
-                        require(asset in setOf("$name-$abi.tar.xz", "$name-$abi.tar.gz")) {
+                        require(
+                            asset in setOf("$name-$abi.tar.zst", "$name-$abi.tar.xz", "$name-$abi.tar.gz"),
+                        ) {
                             "Unexpected layer asset name: $asset"
                         }
                         require(SHA256_REGEX.matches(digest) && SHA256_REGEX.matches(tarDigest)) {

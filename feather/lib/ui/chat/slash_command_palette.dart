@@ -64,6 +64,30 @@ const List<SlashCommandEntry> kBuiltInSlashCommands = [
     kind: SlashCommandKind.host,
     icon: Icons.compress_rounded,
   ),
+  SlashCommandEntry(
+    command: '/templates',
+    description: 'Insert or manage prompt templates',
+    kind: SlashCommandKind.local,
+    icon: Icons.auto_fix_high_outlined,
+  ),
+  SlashCommandEntry(
+    command: '/perf',
+    description: 'Open performance & diagnostics',
+    kind: SlashCommandKind.local,
+    icon: Icons.speed_rounded,
+  ),
+  SlashCommandEntry(
+    command: '/export',
+    description: 'Export conversation as Markdown',
+    kind: SlashCommandKind.local,
+    icon: Icons.ios_share_rounded,
+  ),
+  SlashCommandEntry(
+    command: '/logs',
+    description: 'View local engine logs',
+    kind: SlashCommandKind.local,
+    icon: Icons.receipt_long_outlined,
+  ),
 ];
 
 /// Floating autocomplete palette shown above the composer when typing `/...`.

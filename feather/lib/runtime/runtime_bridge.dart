@@ -403,8 +403,69 @@ class FeatherNetworkMonitor {
   }
 }
 
+/// Platform bridge for native runtime diagnostics and Node 24 compile-cache
+/// maintenance via [kFeatherRuntimeMethodChannel].
+///
+/// Kept separate from [FeatherRuntimeBridge] so existing runtime test doubles
+/// remain 100% source-compatible.
+class FeatherDiagnosticsBridge {
+  const FeatherDiagnosticsBridge({
+    MethodChannel? methodChannel,
+  }) : _methodChannel = methodChannel ?? const MethodChannel(kFeatherRuntimeMethodChannel);
+
+  final MethodChannel _methodChannel;
+
+  /// Queries native runtime diagnostics (`diagnostics` method).
+  ///
+  /// Returns `null` when the native plugin is unavailable or fails.
+  Future<Map<String, Object?>?> fetchDiagnostics() async {
+    try {
+      final raw = await _methodChannel.invokeMapMethod<Object?, Object?>(
+        kFeatherMethodDiagnostics,
+      );
+      if (raw == null) return null;
+      return <String, Object?>{
+        for (final entry in raw.entries)
+          if (entry.key is String) entry.key as String: entry.value,
+      };
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    } on Object {
+      return null;
+    }
+  }
+
+  /// Clears the on-device Node compile cache (`clearCompileCache` method)
+  /// and returns the number of bytes freed, or `null` when unavailable.
+  Future<int?> clearCompileCache() async {
+    try {
+      final raw = await _methodChannel.invokeMethod<Object?>(
+        kFeatherMethodClearCompileCache,
+      );
+      if (raw is num) return raw.toInt();
+      if (raw is Map<Object?, Object?>) {
+        final freed = raw['freedBytes'] ?? raw['bytesFreed'] ?? raw['bytes'];
+        if (freed is num) return freed.toInt();
+      }
+      return null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    } on Object {
+      return null;
+    }
+  }
+}
+
 final runtimeBridgeProvider = Provider<FeatherRuntimeBridge>((ref) => MethodChannelRuntimeBridge());
 
 final secureStorageProvider = Provider<FeatherSecureStorage>((ref) => const FeatherSecureStorage());
 
 final networkMonitorProvider = Provider<FeatherNetworkMonitor>((ref) => FeatherNetworkMonitor());
+
+final diagnosticsBridgeProvider = Provider<FeatherDiagnosticsBridge>(
+  (ref) => const FeatherDiagnosticsBridge(),
+);

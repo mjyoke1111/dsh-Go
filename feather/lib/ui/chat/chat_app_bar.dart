@@ -91,6 +91,16 @@ class _ChatSearchAction extends ConsumerWidget {
   }
 }
 
+String _formatTokenCount(int count) {
+  if (count >= 1000000) return '${(count / 1000000).toStringAsFixed(1)}M';
+  if (count >= 1000) return '${(count / 1000).toStringAsFixed(1)}k';
+  return '$count';
+}
+
+int _totalTokenCount(TokenUsage usage) {
+  return usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0) + usage.outputTokens;
+}
+
 class _ChatAppBarTitle extends ConsumerWidget {
   const _ChatAppBarTitle({required this.onTap});
 
@@ -137,7 +147,9 @@ class _ChatAppBarTitle extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.featherColors;
-    final title = ref.watch(chatProvider.select((s) => s.title));
+    final (title, lastUsage) = ref.watch(
+      chatProvider.select((s) => (s.title, s.lastUsage)),
+    );
     final host = ref.watch(hostsProvider.select((s) => s.activeHost));
     // Watch ONLY phase so byte-level download progress ticks never rebuild the AppBar.
     final runtimePhase = ref.watch(runtimeStatusProvider.select((r) => r.phase));
@@ -148,6 +160,8 @@ class _ChatAppBarTitle extends ConsumerWidget {
 
     final pill = _hostPillInfo(c, host, runtimePhase, connPhase, isConnected, hibernated);
     final sessionTitle = (title?.trim().isNotEmpty ?? false) ? title!.trim() : 'DSH Feather';
+    final totalTokens = lastUsage == null ? 0 : _totalTokenCount(lastUsage);
+    final compactTokens = totalTokens > 0 ? '${_formatTokenCount(totalTokens)} tok' : null;
 
     return InkWell(
       onTap: onTap,
@@ -182,6 +196,17 @@ class _ChatAppBarTitle extends ConsumerWidget {
                     style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: c.inkSecondary, height: 1.15),
                   ),
                 ),
+                if (compactTokens != null) ...[
+                  Text(
+                    ' · ',
+                    style: TextStyle(fontSize: 11, color: c.inkMuted, height: 1.15),
+                  ),
+                  Text(
+                    compactTokens,
+                    maxLines: 1,
+                    style: FeatherStyle.mono(fontSize: 10.5, height: 1.15, color: c.inkMuted),
+                  ),
+                ],
                 const SizedBox(width: 2),
                 Icon(Icons.keyboard_arrow_down_rounded, size: 14, color: c.inkMuted),
               ],
@@ -198,15 +223,10 @@ class _ChatAppBarMenu extends ConsumerWidget {
 
   final ValueChanged<ChatMenuAction> onSelected;
 
-  String _formatTokenCount(int count) {
-    if (count >= 1000000) return '${(count / 1000000).toStringAsFixed(1)}M';
-    if (count >= 1000) return '${(count / 1000).toStringAsFixed(1)}k';
-    return '$count';
-  }
-
   String _formatUsageSummary(TokenUsage usage) {
     final totalIn = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
-    return 'Last turn: ${_formatTokenCount(totalIn)} in · ${_formatTokenCount(usage.outputTokens)} out';
+    final total = totalIn + usage.outputTokens;
+    return 'Last turn: ${_formatTokenCount(total)} tok (${_formatTokenCount(totalIn)} in · ${_formatTokenCount(usage.outputTokens)} out)';
   }
 
   @override

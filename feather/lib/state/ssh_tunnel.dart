@@ -481,3 +481,73 @@ class FeatherSshTunnel {
     }
   }
 }
+
+/// A Trust-On-First-Use (TOFU) pinned SSH server host key entry.
+class KnownSshHost {
+  const KnownSshHost({
+    required this.hostPort,
+    required this.fingerprint,
+  });
+
+  /// Canonical `host:port` identifier.
+  final String hostPort;
+
+  /// Pinned fingerprint string (`<keyType> SHA256:<base64>`).
+  final String fingerprint;
+
+  @override
+  bool operator ==(Object other) =>
+      other is KnownSshHost &&
+      other.hostPort == hostPort &&
+      other.fingerprint == fingerprint;
+
+  @override
+  int get hashCode => Object.hash(hostPort, fingerprint);
+
+  @override
+  String toString() => 'KnownSshHost($hostPort, $fingerprint)';
+}
+
+/// Lists all TOFU-pinned SSH known hosts sorted deterministically by [KnownSshHost.hostPort].
+List<KnownSshHost> listKnownSshHosts(SharedPreferences prefs) {
+  final known = FeatherSshTunnel._readKnownHosts(prefs);
+  final entries = [
+    for (final entry in known.entries)
+      KnownSshHost(hostPort: entry.key, fingerprint: entry.value),
+  ]..sort((a, b) => a.hostPort.compareTo(b.hostPort));
+  return List<KnownSshHost>.unmodifiable(entries);
+}
+
+/// Removes a single TOFU-pinned SSH host key by its `host:port` identifier.
+Future<void> removeKnownSshHost(SharedPreferences prefs, String hostPort) async {
+  final trimmed = hostPort.trim();
+  if (trimmed.isEmpty) return;
+  final normalized = trimmed.toLowerCase();
+  final known = FeatherSshTunnel._readKnownHosts(prefs);
+  final removed = known.remove(normalized) ?? known.remove(trimmed);
+  if (removed != null) {
+    if (known.isEmpty) {
+      await prefs.remove(FeatherSshTunnel.knownHostsPrefsKey);
+    } else {
+      await prefs.setString(FeatherSshTunnel.knownHostsPrefsKey, jsonEncode(known));
+    }
+  }
+}
+
+/// Clears all TOFU-pinned SSH host keys stored under [FeatherSshTunnel.knownHostsPrefsKey].
+Future<void> clearKnownSshHosts(SharedPreferences prefs) async {
+  await prefs.remove(FeatherSshTunnel.knownHostsPrefsKey);
+}
+
+/// Namespace facade exposing SSH known-hosts management helpers backed by
+/// [FeatherSshTunnel.knownHostsPrefsKey].
+abstract final class FeatherSshKnownHosts {
+  static const String prefsKey = FeatherSshTunnel.knownHostsPrefsKey;
+
+  static List<KnownSshHost> list(SharedPreferences prefs) => listKnownSshHosts(prefs);
+
+  static Future<void> remove(SharedPreferences prefs, String hostPort) =>
+      removeKnownSshHost(prefs, hostPort);
+
+  static Future<void> clear(SharedPreferences prefs) => clearKnownSshHosts(prefs);
+}

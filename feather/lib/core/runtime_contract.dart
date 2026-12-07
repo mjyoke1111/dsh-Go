@@ -16,6 +16,10 @@ const String kFeatherRuntimeEventChannel = 'io.github.mjyoke1111.dsh_feather/run
 const String kFeatherMethodEncryptSecret = 'encryptSecret';
 const String kFeatherMethodDecryptSecret = 'decryptSecret';
 
+/// MethodChannel method names for native runtime diagnostics & compile-cache maintenance.
+const String kFeatherMethodDiagnostics = 'diagnostics';
+const String kFeatherMethodClearCompileCache = 'clearCompileCache';
+
 /// EventChannel `type` key emitted when Android network connectivity changes.
 const String kFeatherEventTypeNetworkChanged = 'networkChanged';
 
@@ -24,19 +28,19 @@ const String kFeatherEventTypeNetworkChanged = 'networkChanged';
 class FeatherRuntimeRelease {
   const FeatherRuntimeRelease._();
 
-  static const String releaseTag = 'runtime-arm64-v8a-r15';
-  static const String runtimeVersion = 'r15-dsh0.2.2-rc.1-node24.22.1-ubuntu24.04.5-6c3ae176638c';
+  static const String releaseTag = 'runtime-arm64-v8a-r16';
+  static const String runtimeVersion = 'r16-dsh0.2.2-rc.1-node24.22.1-ubuntu24.04.5-dcf4b109449b';
   static const String dshVersion = '0.2.2-rc.1';
   static const String nodeVersion = '24.22.1';
 
   static const String manifestUrl =
-      'https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r15/manifest.json';
-  static const String manifestSha256 = '46be2b4db940ada77ff5c6f22afbe976153113547648d43bc2495c8c347e6266';
+      'https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r16/manifest.json';
+  static const String manifestSha256 = 'a2b3438f54c85d72915ed0d055fd1451f331fd5286949eebc821f163d9aaa669';
 
   static const String rootfsUrl =
-      'https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r15/rootfs-arm64-v8a.tar.xz';
-  static const String rootfsSha256 = '7469551c7c19f0c8d16dc4c558762fca09fc95f1d2d99db8cd8d7367a4ba9082';
-  static const int rootfsSizeBytes = 155648540;
+      'https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r16/rootfs-arm64-v8a.tar.zst';
+  static const String rootfsSha256 = 'dcf4b109449b1caa3261fc958cc04359bc6ac42fb679b33155a68463eb18fe9e';
+  static const int rootfsSizeBytes = 172733699;
 }
 
 /// Lifecycle phase of the on-device local DSH runtime.

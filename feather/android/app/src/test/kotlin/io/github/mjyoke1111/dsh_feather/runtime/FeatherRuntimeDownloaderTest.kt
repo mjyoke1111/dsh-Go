@@ -1,7 +1,9 @@
 package io.github.mjyoke1111.dsh_feather.runtime
 
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -18,6 +20,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.GZIPOutputStream
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -28,6 +31,8 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.tukaani.xz.LZMA2Options
+import org.tukaani.xz.XZOutputStream
 
 class FeatherRuntimeDownloaderTest {
 
@@ -859,6 +864,195 @@ class FeatherRuntimeDownloaderTest {
         val partB = FeatherRuntimeDownloader.rootfsPartFile(baseDir, "rootfs-arm64-v8a.tar.xz", "9999998888887777".repeat(4))
         assertEquals("rootfs-arm64-v8a.tar.xz.abcdef012345.part", partA.name)
         assertEquals("rootfs-arm64-v8a.tar.xz.999999888888.part", partB.name)
+    }
+
+    @Test
+    fun extractArchiveDispatchesTarZstToNativeExtractorWithProgress() {
+        val zstFile = File(tempDir, "rootfs-arm64-v8a.tar.zst").apply {
+            writeBytes(ByteArray(2 * 1024 * 1024) { (it and 0xFF).toByte() })
+        }
+        val staging = File(tempDir, "staging-zst")
+        val progress = mutableListOf<Pair<Long, Long>>()
+        val logs = mutableListOf<String>()
+        var capturedWorkers = -1
+        var capturedFile: File? = null
+        var capturedDest: File? = null
+
+        downloader.extractArchive(
+            archiveFile = zstFile,
+            staging = staging,
+            onExtractProgress = { done, total -> progress += done to total },
+            onLog = { logs += it },
+            nativeAvailable = { true },
+            nativeWorkers = { 4 },
+            nativeExtract = { file, dest, workers, _, onProgress ->
+                capturedFile = file
+                capturedDest = dest
+                capturedWorkers = workers
+                val total = file.length()
+                onProgress(512L * 1024L, total, 120)
+                onProgress(1024L * 1024L, total, 260)
+                onProgress(total, total, 512)
+                File(dest, "extracted.ok").writeText("native-zstd")
+            },
+        )
+
+        assertEquals(zstFile, capturedFile)
+        assertEquals(staging, capturedDest)
+        assertEquals(4, capturedWorkers)
+        assertEquals("native-zstd", File(staging, "extracted.ok").readText())
+        assertTrue(logs.any { it.contains("native Zstd extractor") })
+        assertTrue(progress.size >= 3)
+        assertEquals(zstFile.length() to zstFile.length(), progress.last())
+        for (i in 1 until progress.size) {
+            assertTrue(progress[i].first >= progress[i - 1].first)
+        }
+    }
+
+    @Test
+    fun extractArchiveFailsClearlyWhenNativeExtractorUnavailableForTarZst() {
+        val zstFile = File(tempDir, "rootfs-arm64-v8a.tar.zst").apply {
+            writeBytes(byteArrayOf(0x28, 0xB5.toByte(), 0x2F, 0xFD.toByte()))
+        }
+        val staging = File(tempDir, "staging-missing-native")
+        val invoked = AtomicBoolean(false)
+
+        // JVM unit test host does not load Android's arm64 libfeather_extract.so.
+        assertFalse(NativeExtractor.isAvailable)
+
+        val err = assertThrows(IOException::class.java) {
+            downloader.extractArchive(
+                archiveFile = zstFile,
+                staging = staging,
+                nativeAvailable = { false },
+                nativeExtract = { _, _, _, _, _ -> invoked.set(true) },
+            )
+        }
+        assertFalse(invoked.get())
+        assertTrue(err.message.orEmpty().contains("libfeather_extract.so"))
+        assertTrue(err.message.orEmpty().contains("unavailable", ignoreCase = true))
+    }
+
+    @Test
+    fun extractArchiveKeepsTarXzAndTarGzBackwardsCompatible() {
+        val tarBytes = singleFileTar("hello.txt", "feather-v2.4-compat".toByteArray(Charsets.UTF_8))
+
+        val xzFile = File(tempDir, "rootfs-compat.tar.xz")
+        FileOutputStream(xzFile).use { fos ->
+            XZOutputStream(fos, LZMA2Options(1)).use { xzOut ->
+                xzOut.write(tarBytes)
+            }
+        }
+        val stagingXz = File(tempDir, "staging-xz")
+        val xzProgress = mutableListOf<Pair<Long, Long>>()
+        downloader.extractArchive(
+            archiveFile = xzFile,
+            staging = stagingXz,
+            onExtractProgress = { done, total -> xzProgress += done to total },
+            nativeAvailable = { false },
+        )
+        assertEquals("feather-v2.4-compat", File(stagingXz, "hello.txt").readText())
+        assertEquals(xzFile.length() to xzFile.length(), xzProgress.last())
+
+        val gzFile = File(tempDir, "rootfs-compat.tar.gz")
+        FileOutputStream(gzFile).use { fos ->
+            GZIPOutputStream(fos).use { gzOut ->
+                gzOut.write(tarBytes)
+            }
+        }
+        val stagingGz = File(tempDir, "staging-gz")
+        val gzProgress = mutableListOf<Pair<Long, Long>>()
+        downloader.extractArchive(
+            archiveFile = gzFile,
+            staging = stagingGz,
+            onExtractProgress = { done, total -> gzProgress += done to total },
+            nativeAvailable = { false },
+        )
+        assertEquals("feather-v2.4-compat", File(stagingGz, "hello.txt").readText())
+        assertEquals(gzFile.length() to gzFile.length(), gzProgress.last())
+
+        val unsupported = File(tempDir, "rootfs.tar.bz2").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val err = assertThrows(IOException::class.java) {
+            downloader.extractArchive(archiveFile = unsupported, staging = File(tempDir, "staging-bz2"))
+        }
+        assertTrue(err.message.orEmpty().contains("Unsupported runtime archive format"))
+    }
+
+    @Test
+    fun diagnosticsDirectoryStatsAndClearCompileCacheRespectSymlinks() {
+        val rootfs = File(tempDir, "rootfs").apply { mkdirs() }
+        val usrBin = File(rootfs, "usr/bin").apply { mkdirs() }
+        File(usrBin, "node").writeBytes(ByteArray(128) { 1 })
+        val cacheDir = File(rootfs, "root/.cache/node-compile-cache").apply { mkdirs() }
+        File(cacheDir, "chunk-a.bin").writeBytes(ByteArray(1000) { 2 })
+        val subCache = File(cacheDir, "nested").apply { mkdirs() }
+        File(subCache, "chunk-b.bin").writeBytes(ByteArray(2500) { 3 })
+
+        val outside = File(tempDir, "outside-secret").apply { mkdirs() }
+        val secretFile = File(outside, "keep.txt").apply { writeBytes(ByteArray(4096) { 9 }) }
+
+        // Symlinks inside rootfs & compile cache must never be double-counted or traversed on delete.
+        Files.createSymbolicLink(File(rootfs, "bin").toPath(), Paths.get("usr/bin"))
+        Files.createSymbolicLink(File(cacheDir, "escape").toPath(), outside.toPath())
+
+        val rootStats = FeatherRuntimeController.computeDirectoryStats(rootfs)
+        assertEquals(128L + 1000L + 2500L, rootStats.bytes)
+        assertEquals(3, rootStats.files)
+
+        val resolvedCache = FeatherRuntimeController.resolveCompileCacheDir(rootfs)
+        assertNotNull(resolvedCache)
+        val cacheStats = FeatherRuntimeController.computeDirectoryStats(resolvedCache!!)
+        assertEquals(3500L, cacheStats.bytes)
+        assertEquals(2, cacheStats.files)
+
+        val freed = FeatherRuntimeController.clearCompileCacheInRootfs(rootfs)
+        assertEquals(3500L, freed)
+        assertTrue(cacheDir.isDirectory)
+        assertEquals(0, cacheDir.listFiles()?.size ?: -1)
+        assertEquals(0L, FeatherRuntimeController.computeDirectoryStats(cacheDir).bytes)
+        assertEquals(4096L, secretFile.length())
+        assertEquals(128L, File(usrBin, "node").length())
+
+        // If node-compile-cache itself is replaced by a symlink, refuse to resolve or purge it.
+        cacheDir.delete()
+        Files.createSymbolicLink(cacheDir.toPath(), outside.toPath())
+        assertNull(FeatherRuntimeController.resolveCompileCacheDir(rootfs))
+        assertEquals(0L, FeatherRuntimeController.clearCompileCacheInRootfs(rootfs))
+        assertEquals(4096L, secretFile.length())
+    }
+
+    private fun singleFileTar(name: String, content: ByteArray): ByteArray {
+        val header = ByteArray(512)
+        val nameBytes = name.toByteArray(Charsets.UTF_8)
+        System.arraycopy(nameBytes, 0, header, 0, nameBytes.size)
+        fun writeOctal(value: Long, offset: Int, width: Int) {
+            val formatted = java.lang.Long.toOctalString(value).padStart(width - 1, '0')
+            val bytes = formatted.toByteArray(Charsets.US_ASCII)
+            System.arraycopy(bytes, 0, header, offset, bytes.size)
+            header[offset + width - 1] = 0
+        }
+        writeOctal(0b110_100_100L, 100, 8) // 0644
+        writeOctal(0L, 108, 8)
+        writeOctal(0L, 116, 8)
+        writeOctal(content.size.toLong(), 124, 12)
+        writeOctal(0L, 136, 12)
+        for (i in 148 until 156) header[i] = ' '.code.toByte()
+        header[156] = '0'.code.toByte()
+        "ustar\u000000".toByteArray(Charsets.US_ASCII).copyInto(header, 257)
+        var sum = 0L
+        for (b in header) sum += (b.toInt() and 0xFF)
+        val cksum = java.lang.Long.toOctalString(sum).padStart(6, '0').toByteArray(Charsets.US_ASCII)
+        System.arraycopy(cksum, 0, header, 148, 6)
+        header[154] = 0
+        header[155] = ' '.code.toByte()
+
+        val out = ByteArrayOutputStream()
+        out.write(header)
+        out.write(content)
+        val pad = (512 - (content.size % 512)) % 512
+        if (pad > 0) out.write(ByteArray(pad))
+        out.write(ByteArray(1024)) // EOF two zero blocks
+        return out.toByteArray()
     }
 
     private fun withServer(configure: (MiniHttpServer) -> Unit, block: (baseUrl: String) -> Unit) {

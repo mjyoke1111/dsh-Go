@@ -2,6 +2,43 @@
 
 This file records modifications made in the `mjyoke1111/dsh-Go` development fork relative to upstream [`ccch1mneyyy/dsh-Go`](https://github.com/ccch1mneyyy/dsh-Go).
 
+## v2.4.0 — Native C/JNI Zstd Extractor, `r16` Runtime, ART Baseline Profile, 120Hz Cadence & Desktop-Class Mobile Power UX
+
+> **Verified Release APK Size**: **`12.42 MB`** (`13,021,909 B`, **`-94.4%`** vs upstream `222.71 MB`, **`-76 KB` smaller than `v2.3.0`** `12.49 MB` despite adding our `55.1 KB` native C/JNI Zstd+Tar extractor, ART Baseline Profile `baseline.prof`, and full desktop-class UX) · **1,168 automated tests passed, 0 failures**.
+
+### Native ARM64 Zstandard Extractor & `runtime-arm64-v8a-r16` (`feather/android/app/src/main/cpp/`, `runtime/`)
+- **Native C/JNI Streaming Zstandard + 6-Thread POSIX Tar Extractor (`libfeather_extract.so`, `NativeExtractor.kt`)**:
+  - Built a C11/NDK streaming extractor linking only `libc.so` around Meta's official BSD-3-Clause decoder-only `zstddeclib.c` (`facebook/zstd` v1.5.7, zero encoder bloat): **`55.1 KB` APK-compressed (`56,404 B`, raw `97.1 KB` / `99,384 B`)**, 16 KB Android 15+ ELF aligned (`Align 0x4000`), single JNI export, and **0 warnings/errors** under `-Wall -Wextra -Werror`.
+  - Streams `ZSTD_DStream` (`8 MiB` window, `< 16 MiB` RSS) straight into a zero-copy GNU/USTAR/PAX tar state machine with a 6-thread bounded `16 MiB` POSIX `O_NOFOLLOW` small-file writer pool (`<= 256 KiB`), 4 KiB sparse zero-hole skipping (`lseek` + `ftruncate`), full P0 security parity with `TarExtractor.kt` (Tar-Slip/NUL/symlink/hardlink escape rejection + `lstat`/`O_DIRECTORY|O_NOFOLLOW` deferred dir modes), throttled progress, and instant cancellation.
+  - End-to-end real `r16` rootfs benchmark (`164.73 MiB` compressed → `805.91 MB`, **`31,602` real Ubuntu/Node/dsh entries**, 6 writer threads): **`2.819s` (`272.6 MiB/s`)**; `aarch64` 5k-file benchmark: **`209.3 MiB/s` (`44,745 files/s`)**; ASan + UBSan + LSan **15/15 PASS** (0 errors, 0 leaks).
+- **`runtime-arm64-v8a-r16` Zstandard Runtime Release (`FeatherManifest.kt`, `FeatherRuntimeDownloader.kt`, `runtime_contract.dart`, `runtime/patches/`)**:
+  - Published `runtime-arm64-v8a-r16` (`rootfs-arm64-v8a.tar.zst`, `172,733,699 B` / `164.73 MiB`, `zstd -19`, `8 MiB` window) bundling updated `boot-cache.mjs`, `direct/modules.mjs`, `direct/dns.mjs`, and 3 cherry-picked upstream `@earendil-works/pi-ai` SSE patches (`piai-responses-final-text.diff`, `piai-anthropic-split-crlf.diff`, `piai-partial-openai-usage.diff` + Node tests).
+  - Measured `zstd -dc` at **`311.86 MB/s` median (`6.16×` faster** than `xz -dc` 1T and `4.80×` faster than `xz -dc -T0` 2T).
+  - Added `.tar.zst` support to Schema 1 & 2 manifests and `FeatherRuntimeDownloader` native dispatch while keeping `.tar.xz` (`ParallelXZInputStream` + `TarExtractor`) and `.tar.gz` backwards-compatible.
+- **ART Baseline Profile, Diagnostics Bridge & APK Shrink (`build.gradle.kts`, `proguard-rules.pro`, `baseline-prof.txt`, `FeatherRuntimeController.kt`, `FeatherRuntimePlugin.kt`, `pubspec.yaml`)**:
+  - Wired CMake (`-DANDROID_STL=none`), R8 keep rules for `NativeExtractor`, and `androidx.profileinstaller:1.4.0` + `baseline-prof.txt` covering all 9 hot startup classes while preserving exact 6 minimal Play-Protect-clean permissions.
+  - Added off-UI-thread `diagnostics` (7 runtime/storage metrics) and symlink-safe `clearCompileCache` on `METHOD_CHANNEL`.
+  - Removed `image_picker` (image selection unified on `file_picker` `FileType.image`) and deleted the duplicate `273,900 B` `feather/assets/fonts/JetBrainsMono-Regular.ttf` (reusing `gpt_markdown`'s identical bundled font via `package: 'gpt_markdown'`).
+
+### Flutter 120Hz Polish & Desktop-Class Mobile Power UX (`feather/lib/`)
+- **Fullscreen Zoomable Code Viewer & Syntax Cache Telemetry (`code_fullscreen_sheet.dart`, `markdown_view.dart`, `main.dart`, `feather_theme.dart`)**:
+  - Added Expand button on fenced code blocks opening `CodeFullscreenSheet` with language pill, line count, `A-`/`A+` zoom (`9–23px`), 1-tap Copy, pinned line-number gutter, and bidirectional scrolling.
+  - Exposed public `FeatherSyntaxCache.{hits,misses,length,clear()}` telemetry + `highlightWithStyle` O(1) zoom span reuse, and pre-warmed `JetBrainsMono` glyph shaping post-first-frame in `main.dart`.
+- **120Hz Adaptive Streaming, Global Cached Session Search, Prompt Templates & Live Diagnostics (`chat_state.dart`, `sessions_state.dart`, `sessions_drawer.dart`, `templates_state.dart`, `diagnostics_state.dart`, `diagnostics_page.dart`, `ssh_tunnel.dart`, `empty_chat_canvas.dart`, `composer_bar.dart`, `slash_command_palette.dart`, `chat_app_bar.dart`, `settings_sections.dart`)**:
+  - Upgraded `computeChatCoalesceDelay` to **`16 ms / 32 ms / 120 ms`** for 120Hz butter-smooth streaming.
+  - Added multi-session cached preview snippet indexing (`loadCachedPreviewSnippets`, `SessionsState.previewSnippets`, `snippetFor`) so `SessionsDrawer` searches conversation content and displays match-centered 1-line excerpts.
+  - Added `TemplatesController` (5 curated built-in + persisted custom templates under `feather.templates.v1`), starter prompt chips on `EmptyChatCanvas`, and `PromptTemplatesSheet` editor/picker.
+  - Added `DiagnosticsPage` + `DiagnosticsController` (`/perf` and Settings → About → Performance & Diagnostics) displaying native extractor status, Node 24 compile cache size + purge, LRU & syntax cache hit rate + purge, and SSH TOFU known-hosts list/remove/clear (`KnownSshHost`, `listKnownSshHosts`, `removeKnownSshHost`, `clearKnownSshHosts`).
+  - Expanded `SlashCommandPalette` with `/templates`, `/perf`, `/export`, and `/logs`; added compact token count display (`1.2k tok`) to `ChatAppBar`.
+
+### CI/CD, Tooling, Tests & Notices
+- **Hardened `tooling/build-feather.sh` & `.github/workflows/feather-ci.yml`**:
+  - Installed Android NDK (`28.2.13676358`, matching `flutter.ndkVersion`) + CMake `3.22.1` and added ASan+UBSan native C test execution in CI.
+  - Tightened default `--max-apk-mb` to **`13.0`**, added `lib/arm64-v8a/libfeather_extract.so <= 150 KB` compressed audit, verified all 6 arm64 app helpers + `libapp.so` + `libflutter.so`, and enforced `v2.4.0` + 9-constant `r16` contract sync.
+- **Test Suite & Notices**:
+  - Updated `chat_and_ui_test.dart`, `v21_features_test.dart`, and `v23_features_and_perf_test.dart` for `v2.4.0`, `~165 MB` `r16` UI strings, and 120Hz coalescer thresholds; added comprehensive `feather/test/v24_power_and_perf_test.dart`.
+  - Added Meta Zstandard (`facebook/zstd` v1.5.7) BSD-3-Clause attribution in `THIRD_PARTY_NOTICES.md` and updated `ASSETS.md`, `README.md`, `README.en.md`, and `feather/README.md`.
+
 ## v2.3.0 — 11× Faster Transcript Engine, Segmented Downloads, Instant Cache, Security Hardening & 12.49 MB Footprint
 
 > **Verified Release APK Size**: **`12.49 MB`** (`13,098,374 B`, **`-94.4%`** vs upstream `222.71 MB`, `-1.12 MB` vs `v2.2.0` `13.61 MB`) — `libsqlite3.so` stripped (`-845 KB`), pure vector adaptive launcher icon (`-103 KB`), unused `JetBrainsMono-Bold.ttf` removed, `--obfuscate --split-debug-info`, `localeFilters` (`en`, `zh`), V1 signing disabled (`minSdk 26`), and narrowed R8 rules.

@@ -1,0 +1,44 @@
+# ART Baseline Profile for DSH Feather (compiled into assets/dexopt/baseline.prof)
+# Pre-compiles hot Android cold-start, plugin bridge, keystore, runtime controller,
+# native Zstd extractor, and local engine launcher classes.
+
+Lio/github/mjyoke1111/dsh_feather/MainActivity;
+HSPLio/github/mjyoke1111/dsh_feather/MainActivity;->**(**)**
+
+Lio/github/mjyoke1111/dsh_feather/runtime/FeatherRuntimePlugin;
+Lio/github/mjyoke1111/dsh_feather/runtime/FeatherRuntimePlugin$*;
+HSPLio/github/mjyoke1111/dsh_feather/runtime/FeatherRuntimePlugin;->**(**)**
+HSPLio/github/mjyoke1111/dsh_feather/runtime/FeatherRuntimePlugin$*;->**(**)**
+
+Lio/github/mjyoke1111/dsh_feather/runtime/FeatherRuntimeController;
+Lio/github/mjyoke1111/dsh_feather/runtime/FeatherRuntimeController$*;
+HSPLio/github/mjyoke1111/dsh_feather/runtime/FeatherRuntimeController;->**(**)**
+HSPLio/github/mjyoke1111/dsh_feather/runtime/FeatherRuntimeController$*;->**(**)**
+
+Lio/github/mjyoke1111/dsh_feather/runtime/FeatherSecureStore;
+HSPLio/github/mjyoke1111/dsh_feather/runtime/FeatherSecureStore;->**(**)**
+
+Lio/github/mjyoke1111/dsh_feather/runtime/FeatherRuntimeDownloader;
+Lio/github/mjyoke1111/dsh_feather/runtime/FeatherRuntimeDownloader$*;
+HSPLio/github/mjyoke1111/dsh_feather/runtime/FeatherRuntimeDownloader;->**(**)**
+HSPLio/github/mjyoke1111/dsh_feather/runtime/FeatherRuntimeDownloader$*;->**(**)**
+
+Lio/github/mjyoke1111/dsh_feather/runtime/NativeExtractor;
+Lio/github/mjyoke1111/dsh_feather/runtime/NativeExtractor$*;
+HSPLio/github/mjyoke1111/dsh_feather/runtime/NativeExtractor;->**(**)**
+HSPLio/github/mjyoke1111/dsh_feather/runtime/NativeExtractor$*;->**(**)**
+
+Lio/github/mjyoke1111/dsh_feather/runtime/FeatherLaunch;
+Lio/github/mjyoke1111/dsh_feather/runtime/FeatherLaunch$*;
+HSPLio/github/mjyoke1111/dsh_feather/runtime/FeatherLaunch;->**(**)**
+HSPLio/github/mjyoke1111/dsh_feather/runtime/FeatherLaunch$*;->**(**)**
+
+Lio/github/mjyoke1111/dsh_feather/runtime/FeatherDshProcess;
+Lio/github/mjyoke1111/dsh_feather/runtime/FeatherDshProcess$*;
+HSPLio/github/mjyoke1111/dsh_feather/runtime/FeatherDshProcess;->**(**)**
+HSPLio/github/mjyoke1111/dsh_feather/runtime/FeatherDshProcess$*;->**(**)**
+
+Lio/github/mjyoke1111/dsh_feather/runtime/FeatherDshService;
+Lio/github/mjyoke1111/dsh_feather/runtime/FeatherDshService$*;
+HSPLio/github/mjyoke1111/dsh_feather/runtime/FeatherDshService;->**(**)**
+HSPLio/github/mjyoke1111/dsh_feather/runtime/FeatherDshService$*;->**(**)**

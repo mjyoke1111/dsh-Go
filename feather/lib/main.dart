@@ -7,6 +7,20 @@ import 'core/runtime_contract.dart';
 import 'runtime/runtime_bridge.dart';
 import 'runtime/runtime_controller.dart';
 import 'state/shared_prefs_provider.dart';
+import 'theme/feather_theme.dart';
+
+/// Pre-warms the monospace font metrics & glyph shaping right after first frame
+/// so the very first rendered code block displays with zero rasterization hitch.
+void _prewarmMonospaceFont() {
+  final painter = TextPainter(
+    text: TextSpan(
+      text: '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ(){}[]<>:=+-*/',
+      style: FeatherStyle.mono(fontSize: 12.5),
+    ),
+    textDirection: TextDirection.ltr,
+  )..layout();
+  painter.dispose();
+}
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -34,4 +48,8 @@ Future<void> main() async {
       child: const FeatherApp(),
     ),
   );
+
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    _prewarmMonospaceFont();
+  });
 }

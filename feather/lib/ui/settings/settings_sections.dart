@@ -16,6 +16,7 @@ import '../../theme/feather_theme.dart';
 import '../widgets/engine_logs_sheet.dart';
 import '../widgets/feather_mark.dart';
 import 'custom_provider_sheet.dart';
+import 'diagnostics_page.dart';
 import 'host_editor_dialog.dart';
 
 void _showSettingsSnack(BuildContext context, String msg) {
@@ -300,7 +301,7 @@ class LocalEngineSection extends ConsumerWidget {
       builder: (dialogContext) => AlertDialog(
         title: const Text('Uninstall local engine'),
         content: const Text(
-          'This removes the ~148 MB Linux, Node.js, and DSH runtime from app storage. '
+          'This removes the ~165 MB Linux, Node.js, and DSH runtime from app storage. '
           'You can download it again anytime.',
         ),
         actions: [
@@ -388,7 +389,7 @@ class LocalEngineSection extends ConsumerWidget {
                         if (!(runtime.phase.isInstalled || runtime.runtimeVersion != null) && !runtime.phase.isBusy)
                           FilledButton(
                             onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).installAndStart()),
-                            child: const Text('Install Local Engine (~148 MB)'),
+                            child: const Text('Install Local Engine (~165 MB)'),
                           ),
                         if (runtime.phase == RuntimePhase.installed ||
                             (runtime.phase == RuntimePhase.error && runtime.runtimeVersion != null))
@@ -415,7 +416,7 @@ class LocalEngineSection extends ConsumerWidget {
                           OutlinedButton(
                             onPressed: runtime.phase.isBusy ? null : () => unawaited(_confirmUninstall(context, ref)),
                             style: OutlinedButton.styleFrom(foregroundColor: c.danger),
-                            child: const Text('Uninstall (~148 MB)'),
+                            child: const Text('Uninstall (~165 MB)'),
                           ),
                       ],
                     ),
@@ -723,6 +724,38 @@ class AboutSection extends ConsumerWidget {
                     ),
                   ),
                 ),
+              Divider(color: c.border, height: 1),
+              InkWell(
+                onTap: () => unawaited(
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(builder: (_) => const DiagnosticsPage()),
+                  ),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Performance & Diagnostics',
+                              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: c.ink),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              'Runtime caches, syntax hit rate & SSH known hosts',
+                              style: TextStyle(fontSize: 12, color: c.inkMuted),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(Icons.chevron_right_rounded, size: 18, color: c.inkMuted),
+                    ],
+                  ),
+                ),
+              ),
               Divider(color: c.border, height: 1),
               _LinkRow(
                 title: 'DSH Feather Repository',

@@ -10,6 +10,7 @@ import '../../state/chat_state.dart';
 import '../../state/hosts_state.dart';
 import '../../state/sessions_state.dart';
 import '../drawer/sessions_drawer.dart';
+import '../settings/diagnostics_page.dart';
 import '../settings/host_editor_dialog.dart';
 import '../settings/settings_page.dart';
 import '../widgets/engine_logs_sheet.dart';
@@ -80,6 +81,14 @@ class _ChatPageState extends ConsumerState<ChatPage> {
     unawaited(
       Navigator.of(context).push(
         MaterialPageRoute<void>(builder: (_) => const SettingsPage()),
+      ),
+    );
+  }
+
+  void _openDiagnostics() {
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => const DiagnosticsPage()),
       ),
     );
   }
@@ -280,6 +289,8 @@ class _ChatPageState extends ConsumerState<ChatPage> {
             onOpenSearch: _openSearch,
             onCopyMarkdown: _copyMarkdown,
             onNewChat: _startNewChat,
+            onOpenDiagnostics: _openDiagnostics,
+            onViewLogs: () => unawaited(showEngineLogsSheet(context, ref)),
           ),
         ],
       ),

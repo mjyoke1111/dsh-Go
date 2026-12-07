@@ -103,7 +103,7 @@ void main() {
     });
 
     test('parseLatestFeatherRelease prefers clean SemVer v2+ stable releases and respects prereleases', () {
-      expect(kFeatherAppVersion, '2.3.0');
+      expect(kFeatherAppVersion, '2.4.0');
       expect(kFeatherReleasesWebUrl, contains('mjyoke1111/dsh-Go'));
 
       final releases = <Object?>[
@@ -291,7 +291,7 @@ void main() {
       expect(find.text('Start Local Engine'), findsOneWidget);
       expect(find.text('Engine crashed'), findsOneWidget);
       expect(find.text('View Logs'), findsOneWidget);
-      expect(find.text('Install Local Engine (~148 MB)'), findsNothing);
+      expect(find.text('Install Local Engine (~165 MB)'), findsNothing);
 
       await tester.tap(find.text('Start Local Engine'));
       await tester.pump();
@@ -318,7 +318,7 @@ void main() {
       await tester.pump();
       await tester.pump();
 
-      expect(find.text('Install Local Engine (~148 MB)'), findsOneWidget);
+      expect(find.text('Install Local Engine (~165 MB)'), findsOneWidget);
       expect(find.text('SHA-256 verification failed'), findsOneWidget);
       expect(find.text('Start Local Engine'), findsNothing);
     });

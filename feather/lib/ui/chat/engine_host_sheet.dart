@@ -115,7 +115,7 @@ class EngineHostControlSheet extends ConsumerWidget {
                                   !runtime.phase.isBusy)
                                 FilledButton(
                                   onPressed: () => unawaited(ref.read(runtimeStatusProvider.notifier).installAndStart()),
-                                  child: const Text('Install (~148 MB)'),
+                                  child: const Text('Install (~165 MB)'),
                                 ),
                               if (runtime.phase == RuntimePhase.installed ||
                                   (runtime.phase == RuntimePhase.error && runtime.runtimeVersion != null))

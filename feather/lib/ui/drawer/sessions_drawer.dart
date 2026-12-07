@@ -319,6 +319,7 @@ class _DrawerSessionsListState extends ConsumerState<_DrawerSessionsList> {
     }
 
     final flatItems = _flattenGroups(groups);
+    final hasSearch = sessionsState.searchQuery.trim().isNotEmpty;
 
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(8, 8, 8, 12),
@@ -336,11 +337,13 @@ class _DrawerSessionsListState extends ConsumerState<_DrawerSessionsList> {
           );
         }
         final item = entry.session!;
+        final snippet = hasSearch ? sessionsState.snippetFor(item.sessionId) : null;
         return _SessionRow(
           key: ValueKey<String>(item.sessionId),
           session: item,
           active: item.sessionId == activeId,
           hasDraft: draftsNotifier.hasDraft(item.sessionId),
+          searchSnippet: snippet,
           onTap: () {
             ref.read(activeSessionIdProvider.notifier).select(item.sessionId);
             Navigator.of(context).pop();
@@ -511,6 +514,7 @@ class _SessionRow extends StatelessWidget {
     required this.session,
     required this.active,
     required this.hasDraft,
+    this.searchSnippet,
     required this.onTap,
     required this.onMore,
   });
@@ -518,6 +522,7 @@ class _SessionRow extends StatelessWidget {
   final SessionSummary session;
   final bool active;
   final bool hasDraft;
+  final String? searchSnippet;
   final VoidCallback onTap;
   final VoidCallback onMore;
 
@@ -526,6 +531,8 @@ class _SessionRow extends StatelessWidget {
     final c = context.featherColors;
     final rawTitle = session.title?.trim();
     final title = (rawTitle == null || rawTitle.isEmpty) ? 'New chat' : rawTitle;
+    final trimmedSnippet = searchSnippet?.trim();
+    final showSnippet = trimmedSnippet != null && trimmedSnippet.isNotEmpty;
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 1),
@@ -549,16 +556,44 @@ class _SessionRow extends StatelessWidget {
                   const SizedBox(width: 7),
                 ],
                 Expanded(
-                  child: Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-                      color: active ? c.ink : c.inkSecondary,
-                    ),
-                  ),
+                  child: showSnippet
+                      ? Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                                color: active ? c.ink : c.inkSecondary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              trimmedSnippet,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                height: 1.25,
+                                color: c.inkMuted,
+                              ),
+                            ),
+                          ],
+                        )
+                      : Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                            color: active ? c.ink : c.inkSecondary,
+                          ),
+                        ),
                 ),
                 if (hasDraft) ...[
                   const SizedBox(width: 6),

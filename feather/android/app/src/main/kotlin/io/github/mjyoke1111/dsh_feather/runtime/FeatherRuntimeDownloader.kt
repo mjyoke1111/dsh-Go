@@ -6,10 +6,14 @@ import android.net.ConnectivityManager
 import android.os.Process as AndroidProcess
 import android.system.Os
 import android.system.OsConstants
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.Inet4Address
@@ -32,6 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
+import java.util.zip.GZIPInputStream
 import kotlin.concurrent.withLock
 
 /**
@@ -40,8 +45,11 @@ import kotlin.concurrent.withLock
  *
  * Uses dynamic-chunk parallel HTTP Range downloads with pipelined in-order SHA-256
  * hashing for large Range-capable payloads, falling back seamlessly to resumable
- * single-stream downloads for small files or non-Range servers. Immediately deletes
- * the `.tar.xz` archive after extraction so flash storage is never wasted.
+ * single-stream downloads for small files or non-Range servers. Dispatches `.tar.zst`
+ * archives to the native C/JNI Zstandard + multi-threaded POSIX tar extractor
+ * (`NativeExtractor`) while preserving `.tar.xz` (`ParallelXZInputStream` + `TarExtractor`)
+ * and `.tar.gz` compatibility. Immediately deletes the archive after extraction so
+ * flash storage is never wasted.
  */
 class FeatherRuntimeDownloader(
     private val manifestUrl: String = MANIFEST_URL,
@@ -56,10 +64,10 @@ class FeatherRuntimeDownloader(
     /**
      * Full on-demand install pipeline:
      * 1. Download & verify `manifest.json`
-     * 2. Check free storage space
-     * 3. Download & verify `rootfs-arm64-v8a.tar.xz` (parallel segmented or resumable stream)
-     * 4. Extract via `ParallelXZInputStream` + `TarExtractor`
-     * 5. Delete `.tar.xz` immediately
+     * 2. Check free storage space & native extractor availability (for `.tar.zst`)
+     * 3. Download & verify rootfs archive (parallel segmented or resumable stream)
+     * 4. Extract via `NativeExtractor` (`.tar.zst`) or `ParallelXZInputStream` + `TarExtractor` (`.tar.xz`)
+     * 5. Delete archive immediately
      * 6. Configure `/etc/resolv.conf`, `/etc/passwd`, `/etc/group`, `/data/ws`, `/root/workspace`
      * 7. Atomically swap `staging` -> `rootfs` and write `manifest.json` + `rootfs.version`
      */
@@ -73,14 +81,10 @@ class FeatherRuntimeDownloader(
         val baseDir = runtimeDir(context).apply { mkdirs() }
         val staging = File(baseDir, "staging")
         val manifestTemp = File(baseDir, "manifest.json.download")
-        val archiveFile = File(baseDir, "rootfs-arm64-v8a.tar.xz")
-        val archivePart = rootfsPartFile(baseDir, archiveFile.name, rootfsSha256)
-        val archiveState = segmentStateFile(archivePart)
+        var archiveFile: File? = null
 
         deleteRecursivelySafely(staging)
         manifestTemp.delete()
-        archiveFile.delete()
-        cleanupStaleRootfsParts(baseDir, archiveFile.name, archivePart.name, archiveState.name)
 
         try {
             onLog("[feather] downloading manifest ($RELEASE_TAG)")
@@ -95,6 +99,14 @@ class FeatherRuntimeDownloader(
             )
             val manifest = FeatherManifest.load(manifestTemp)
             onLog("[feather] manifest verified: ${manifest.runtimeVersion} (dsh ${manifest.dshVersion}, node ${manifest.nodeVersion})")
+
+            val archiveName = manifest.rootfsAsset
+            val targetArchive = File(baseDir, archiveName)
+            archiveFile = targetArchive
+            val archivePart = rootfsPartFile(baseDir, archiveName, rootfsSha256)
+            val archiveState = segmentStateFile(archivePart)
+            targetArchive.delete()
+            cleanupStaleRootfsParts(baseDir, archiveName, archivePart.name, archiveState.name)
 
             val expectedArchiveBytes = manifest.rootfsBytes.takeIf { it > 0L } ?: rootfsSizeBytes
             val expectedUncompressed = manifest.uncompressedBytes.takeIf { it > 0L } ?: DEFAULT_UNCOMPRESSED_BYTES
@@ -128,6 +140,14 @@ class FeatherRuntimeDownloader(
                 throw IOException("Manifest rootfs SHA-256 does not match pinned release checksum")
             }
 
+            // Fail fast before downloading if a .tar.zst runtime requires NativeExtractor and it is unavailable.
+            if (manifest.primaryArchive.isZstd && !NativeExtractor.isAvailable) {
+                throw IOException(
+                    "Native Zstandard extractor (libfeather_extract.so) is unavailable on this device; " +
+                        "cannot install $archiveName",
+                )
+            }
+
             if (existingResumedBytes > 0L) {
                 onLog(
                     "[feather] resuming rootfs download from " +
@@ -138,7 +158,7 @@ class FeatherRuntimeDownloader(
             }
             downloadFile(
                 urlString = rootfsUrl,
-                targetFile = archiveFile,
+                targetFile = targetArchive,
                 expectedSha256 = rootfsSha256,
                 fallbackTotalBytes = expectedArchiveBytes,
                 onProgress = onDownloadProgress,
@@ -147,39 +167,27 @@ class FeatherRuntimeDownloader(
                 partFile = archivePart,
             )
             if (isCancelled()) throw IOException("Installation cancelled")
-            val archiveLength = archiveFile.length().takeIf { it > 0L } ?: expectedArchiveBytes
+            val archiveLength = targetArchive.length().takeIf { it > 0L } ?: expectedArchiveBytes
             onLog("[feather] rootfs SHA-256 verified ($archiveLength bytes); extracting")
 
-            staging.mkdirs()
-            var lastReported = 0L
-            val reportExtract: (Long) -> Unit = { read ->
-                if (isCancelled()) throw IOException("Installation cancelled")
-                val clamped = read.coerceIn(0L, archiveLength)
-                if (clamped - lastReported >= EXTRACT_PROGRESS_INTERVAL_BYTES || clamped >= archiveLength) {
-                    lastReported = clamped
-                    onExtractProgress(clamped, archiveLength)
-                }
-            }
             val totalMemBytes = runCatching {
                 val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
                 val info = ActivityManager.MemoryInfo()
                 am.getMemoryInfo(info)
                 info.totalMem.takeIf { it > 0L }
             }.getOrNull()
-            val xzWorkers = ParallelXZInputStream.workerCount(totalMemoryBytes = totalMemBytes)
-            ParallelXZInputStream.openFile(
-                file = archiveFile,
-                onProgress = reportExtract,
-                probeHeaders = false,
-                workersCount = xzWorkers,
-            ).use { decoded ->
-                TarExtractor(staging).extractDecoded(decoded)
-            }
-            onExtractProgress(archiveLength, archiveLength)
+            extractArchive(
+                archiveFile = targetArchive,
+                staging = staging,
+                totalMemoryBytes = totalMemBytes,
+                onExtractProgress = onExtractProgress,
+                onLog = onLog,
+                isCancelled = isCancelled,
+            )
             onLog("[feather] extraction complete; removing archive to reclaim flash")
 
             // Delete archive immediately after extraction before guest setup & activation.
-            archiveFile.delete()
+            targetArchive.delete()
             archivePart.delete()
             archiveState.delete()
 
@@ -192,7 +200,138 @@ class FeatherRuntimeDownloader(
             manifestTemp.delete()
             throw e
         } finally {
-            archiveFile.delete()
+            archiveFile?.delete()
+        }
+    }
+
+    /**
+     * Extracts [archiveFile] into [staging], dispatching `.tar.zst` to the native
+     * C/JNI Zstandard extractor while keeping `.tar.xz` (`ParallelXZInputStream` +
+     * `TarExtractor`) and `.tar.gz` (`GZIPInputStream` + `TarExtractor`) intact.
+     */
+    internal fun extractArchive(
+        archiveFile: File,
+        staging: File,
+        totalMemoryBytes: Long? = null,
+        onExtractProgress: (processedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+        onLog: (String) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+        nativeAvailable: () -> Boolean = { NativeExtractor.isAvailable },
+        nativeExtract: (
+            archiveFile: File,
+            destDir: File,
+            workers: Int,
+            isCancelled: () -> Boolean,
+            onProgress: (readBytes: Long, totalBytes: Long, entries: Int) -> Unit,
+        ) -> Unit = NativeExtractor::extractZstdTar,
+        nativeWorkers: () -> Int = NativeExtractor::defaultWorkerCount,
+    ) {
+        if (isCancelled()) throw IOException("Installation cancelled")
+        val archiveLength = archiveFile.length().coerceAtLeast(1L)
+        staging.mkdirs()
+
+        when {
+            archiveFile.name.endsWith(".tar.zst", ignoreCase = true) -> {
+                if (!nativeAvailable()) {
+                    throw IOException(
+                        "Native Zstandard extractor (libfeather_extract.so) is unavailable; " +
+                            "cannot extract ${archiveFile.name}",
+                    )
+                }
+                val workers = nativeWorkers().coerceAtLeast(1)
+                onLog("[feather] extracting ${archiveFile.name} via native Zstd extractor ($workers workers)")
+                var lastReported = -1L
+                nativeExtract(
+                    archiveFile,
+                    staging,
+                    workers,
+                    isCancelled,
+                ) { readBytes, totalBytes, _ ->
+                    val effectiveTotal = totalBytes.takeIf { it > 0L } ?: archiveLength
+                    val clamped = readBytes.coerceIn(0L, effectiveTotal)
+                    if (lastReported < 0L ||
+                        clamped - lastReported >= EXTRACT_PROGRESS_INTERVAL_BYTES ||
+                        clamped >= effectiveTotal
+                    ) {
+                        lastReported = clamped
+                        onExtractProgress(clamped, effectiveTotal)
+                    }
+                }
+                if (isCancelled()) throw IOException("Installation cancelled")
+                if (lastReported < archiveLength) {
+                    onExtractProgress(archiveLength, archiveLength)
+                }
+            }
+            archiveFile.name.endsWith(".tar.xz", ignoreCase = true) -> {
+                var lastReported = 0L
+                val reportExtract: (Long) -> Unit = { read ->
+                    if (isCancelled()) throw IOException("Installation cancelled")
+                    val clamped = read.coerceIn(0L, archiveLength)
+                    if (clamped - lastReported >= EXTRACT_PROGRESS_INTERVAL_BYTES || clamped >= archiveLength) {
+                        lastReported = clamped
+                        onExtractProgress(clamped, archiveLength)
+                    }
+                }
+                val xzWorkers = ParallelXZInputStream.workerCount(totalMemoryBytes = totalMemoryBytes)
+                onLog("[feather] extracting ${archiveFile.name} via XZ stream extractor ($xzWorkers workers)")
+                ParallelXZInputStream.openFile(
+                    file = archiveFile,
+                    onProgress = reportExtract,
+                    probeHeaders = false,
+                    workersCount = xzWorkers,
+                ).use { decoded ->
+                    TarExtractor(staging).extractDecoded(decoded)
+                }
+                onExtractProgress(archiveLength, archiveLength)
+            }
+            archiveFile.name.endsWith(".tar.gz", ignoreCase = true) -> {
+                var lastReported = 0L
+                val reportExtract: (Long) -> Unit = { read ->
+                    if (isCancelled()) throw IOException("Installation cancelled")
+                    val clamped = read.coerceIn(0L, archiveLength)
+                    if (clamped - lastReported >= EXTRACT_PROGRESS_INTERVAL_BYTES || clamped >= archiveLength) {
+                        lastReported = clamped
+                        onExtractProgress(clamped, archiveLength)
+                    }
+                }
+                onLog("[feather] extracting ${archiveFile.name} via GZIP stream extractor")
+                GZIPInputStream(
+                    CountingInputStream(
+                        BufferedInputStream(FileInputStream(archiveFile), IO_BUFFER_SIZE),
+                        reportExtract,
+                    ),
+                    IO_BUFFER_SIZE,
+                ).use { decoded ->
+                    TarExtractor(staging).extractDecoded(decoded)
+                }
+                onExtractProgress(archiveLength, archiveLength)
+            }
+            else -> throw IOException("Unsupported runtime archive format: ${archiveFile.name}")
+        }
+    }
+
+    private class CountingInputStream(
+        input: InputStream,
+        private val onCount: (Long) -> Unit,
+    ) : FilterInputStream(input) {
+        private var count = 0L
+
+        override fun read(): Int {
+            val b = super.read()
+            if (b >= 0) {
+                count++
+                onCount(count)
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n > 0) {
+                count += n
+                onCount(count)
+            }
+            return n
         }
     }
 
@@ -403,7 +542,7 @@ class FeatherRuntimeDownloader(
             partFile.isFile &&
             partFile.length() == totalBytes
 
-        val completed = if (canResume) loadedState!!.completed.copyOf() else BooleanArray(numChunks)
+        val completed = if (canResume) loadedState.completed.copyOf() else BooleanArray(numChunks)
         val stateLock = ReentrantLock()
         val stateChanged = stateLock.newCondition()
         val aborted = AtomicBoolean(false)
@@ -949,7 +1088,7 @@ class FeatherRuntimeDownloader(
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 requestMethod = method
-                setRequestProperty("User-Agent", "DSH-Feather/2.3")
+                setRequestProperty("User-Agent", "DSH-Feather/2.4")
                 setRequestProperty("Accept-Encoding", "identity")
                 if (rangeHeader != null) {
                     setRequestProperty("Range", rangeHeader)
@@ -1012,11 +1151,9 @@ class FeatherRuntimeDownloader(
         val prefix = "$archiveName."
         baseDir.listFiles()?.forEach { file ->
             val name = file.name
-            if (name.startsWith(prefix) &&
-                (name.endsWith(".part") || name.endsWith(".part.state")) &&
-                name != keepPartName &&
-                name != keepStateName
-            ) {
+            val isStaleRootfsPart = (name.startsWith(prefix) || name.startsWith("rootfs-")) &&
+                (name.endsWith(".part") || name.endsWith(".part.state"))
+            if (isStaleRootfsPart && name != keepPartName && name != keepStateName) {
                 file.delete()
             }
         }
@@ -1313,21 +1450,21 @@ class FeatherRuntimeDownloader(
     }
 
     companion object {
-        const val RELEASE_TAG = "runtime-arm64-v8a-r15"
-        const val RUNTIME_VERSION = "r15-dsh0.2.2-rc.1-node24.22.1-ubuntu24.04.5-6c3ae176638c"
+        const val RELEASE_TAG = "runtime-arm64-v8a-r16"
+        const val RUNTIME_VERSION = "r16-dsh0.2.2-rc.1-node24.22.1-ubuntu24.04.5-dcf4b109449b"
         const val DSH_VERSION = "0.2.2-rc.1"
         const val NODE_VERSION = "24.22.1"
 
         const val MANIFEST_URL =
-            "https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r15/manifest.json"
+            "https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r16/manifest.json"
         const val MANIFEST_SHA256 =
-            "46be2b4db940ada77ff5c6f22afbe976153113547648d43bc2495c8c347e6266"
+            "a2b3438f54c85d72915ed0d055fd1451f331fd5286949eebc821f163d9aaa669"
 
         const val ROOTFS_URL =
-            "https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r15/rootfs-arm64-v8a.tar.xz"
+            "https://github.com/mjyoke1111/dsh-Go/releases/download/runtime-arm64-v8a-r16/rootfs-arm64-v8a.tar.zst"
         const val ROOTFS_SHA256 =
-            "7469551c7c19f0c8d16dc4c558762fca09fc95f1d2d99db8cd8d7367a4ba9082"
-        const val ROOTFS_SIZE_BYTES = 155648540L
+            "dcf4b109449b1caa3261fc958cc04359bc6ac42fb679b33155a68463eb18fe9e"
+        const val ROOTFS_SIZE_BYTES = 172733699L
 
         const val WORKSPACE_GUEST_PATH = "/data/ws"
 
@@ -1340,7 +1477,7 @@ class FeatherRuntimeDownloader(
         private const val SEGMENT_IO_BUFFER_SIZE = 1 shl 16
         private const val PROGRESS_INTERVAL_BYTES = 256L * 1024L
         private const val EXTRACT_PROGRESS_INTERVAL_BYTES = 512L * 1024L
-        private const val DEFAULT_UNCOMPRESSED_BYTES = 600L * 1024L * 1024L
+        private const val DEFAULT_UNCOMPRESSED_BYTES = 780L * 1024L * 1024L
         private const val MAX_REDIRECTS = 10
         private const val MAX_CHUNK_RETRIES = 3
         private const val RETRY_BASE_DELAY_MS = 250L
@@ -1373,7 +1510,7 @@ class FeatherRuntimeDownloader(
 
         internal fun rootfsPartFile(
             baseDir: File,
-            archiveName: String = "rootfs-arm64-v8a.tar.xz",
+            archiveName: String = "rootfs-arm64-v8a.tar.zst",
             sha256: String = ROOTFS_SHA256,
         ): File {
             val key = sha256.lowercase().filter { it in '0'..'9' || it in 'a'..'f' }.take(12).ifEmpty { "default" }

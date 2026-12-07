@@ -37,6 +37,8 @@ concurrency:
 env:
   FLUTTER_VERSION: 3.47.7
   GRADLE_VERSION: 9.3.1
+  ANDROID_NDK_VERSION: 28.2.13676358
+  ANDROID_CMAKE_VERSION: 3.22.1
   DSH_MAVEN_MIRRORS: 0
   TZ: Asia/Shanghai
 
@@ -204,12 +206,56 @@ jobs:
           gradle-version: ${{ env.GRADLE_VERSION }}
           cache-read-only: false
 
+      - name: Ensure Android NDK & CMake are installed for Gradle configuration
+        run: |
+          set -euo pipefail
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+          GRADLE_EXT=$(find "$FLUTTER_ROOT/packages/flutter_tools/gradle/src/main" -name 'FlutterExtension.*' -print -quit || true)
+          FLUTTER_NDK=""
+          if [ -n "$GRADLE_EXT" ]; then
+            FLUTTER_NDK=$(grep -oE 'ndkVersion[^"]*"[0-9.]+"' "$GRADLE_EXT" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+          fi
+          PINNED_NDK=$(grep -oE 'ndkVersion[[:space:]]*=[[:space:]]*"[0-9.]+"' feather/android/app/build.gradle.kts | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+          TARGET_NDK="${PINNED_NDK:-${FLUTTER_NDK:-${ANDROID_NDK_VERSION}}}"
+          echo "Resolved Android NDK version: ${TARGET_NDK} (CMake ${ANDROID_CMAKE_VERSION})"
+          pkgs=()
+          if [ ! -f "${ANDROID_HOME}/ndk/${TARGET_NDK}/source.properties" ]; then
+            pkgs+=("ndk;${TARGET_NDK}")
+          fi
+          if [ ! -x "${ANDROID_HOME}/cmake/${ANDROID_CMAKE_VERSION}/bin/cmake" ]; then
+            pkgs+=("cmake;${ANDROID_CMAKE_VERSION}")
+          fi
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "${pkgs[@]}"
+          else
+            echo "Android NDK ${TARGET_NDK} and CMake ${ANDROID_CMAKE_VERSION} already present."
+          fi
+
       - name: Prepare Flutter plugin metadata & local.properties
         working-directory: feather
         run: |
           set -euo pipefail
           flutter pub get
           printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
+
+      - name: Run native C Zstd+Tar extractor tests (ASan + UBSan)
+        working-directory: feather/android/app/src/main/cpp
+        run: |
+          set -euo pipefail
+          gcc -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DZSTD_DISABLE_ASM=1 \
+            -c zstddeclib.c -o "$RUNNER_TEMP/zstddeclib.o"
+          gcc -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DZSTD_DISABLE_ASM=1 \
+            -Wall -Wextra -Werror \
+            feather_extract.c feather_extract_test.c "$RUNNER_TEMP/zstddeclib.o" \
+            -lpthread -o "$RUNNER_TEMP/feather_extract_test"
+          "$RUNNER_TEMP/feather_extract_test"
+          rm -f "$RUNNER_TEMP/zstddeclib.o" "$RUNNER_TEMP/feather_extract_test"
 
       - name: Run Kotlin JUnit 4 tests (skip Dart compile)
         working-directory: feather/android
@@ -347,6 +393,35 @@ jobs:
             echo "No release signing secrets configured for non-release CI build; using debug signing fallback."
           fi
 
+      - name: Ensure Android NDK & CMake are installed for native libfeather_extract.so
+        run: |
+          set -euo pipefail
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+          GRADLE_EXT=$(find "$FLUTTER_ROOT/packages/flutter_tools/gradle/src/main" -name 'FlutterExtension.*' -print -quit || true)
+          FLUTTER_NDK=""
+          if [ -n "$GRADLE_EXT" ]; then
+            FLUTTER_NDK=$(grep -oE 'ndkVersion[^"]*"[0-9.]+"' "$GRADLE_EXT" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+          fi
+          PINNED_NDK=$(grep -oE 'ndkVersion[[:space:]]*=[[:space:]]*"[0-9.]+"' feather/android/app/build.gradle.kts | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+          TARGET_NDK="${PINNED_NDK:-${FLUTTER_NDK:-${ANDROID_NDK_VERSION}}}"
+          echo "Resolved Android NDK version: ${TARGET_NDK} (CMake ${ANDROID_CMAKE_VERSION})"
+          pkgs=()
+          if [ ! -f "${ANDROID_HOME}/ndk/${TARGET_NDK}/source.properties" ]; then
+            pkgs+=("ndk;${TARGET_NDK}")
+          fi
+          if [ ! -x "${ANDROID_HOME}/cmake/${ANDROID_CMAKE_VERSION}/bin/cmake" ]; then
+            pkgs+=("cmake;${ANDROID_CMAKE_VERSION}")
+          fi
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "${pkgs[@]}"
+          else
+            echo "Android NDK ${TARGET_NDK} and CMake ${ANDROID_CMAKE_VERSION} already present."
+          fi
+
       - name: Prepare Gradle wrapper for Flutter release build
         working-directory: feather/android
         run: gradle wrapper --gradle-version "${GRADLE_VERSION}" --distribution-type bin --no-daemon
@@ -357,7 +432,7 @@ jobs:
           --strict
           --skip-analyze
           --skip-tests
-          --max-apk-mb 14.0
+          --max-apk-mb 13.0
           --out dist
           --summary-md dist/apk-breakdown.md
 
@@ -381,7 +456,7 @@ jobs:
             echo "|---|---|"
             echo "| Version | \`v${pub_ver}\` |"
             echo "| Package ID | \`io.github.mjyoke1111.dsh_feather\` |"
-            echo "| APK Size | \`${size_mb} MB\` (gate: \`<= 14.0 MB\`) |"
+            echo "| APK Size | \`${size_mb} MB\` (gate: \`<= 13.0 MB\`) |"
             echo "| Signing | \`${SIGNING_MODE}\` |"
             echo "| SHA-256 | \`${sha}\` |"
             if [ -s dist/apk-breakdown.md ]; then

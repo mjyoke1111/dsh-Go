@@ -28,6 +28,7 @@ import 'package:re_highlight/re_highlight.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../theme/feather_theme.dart';
+import 'code_fullscreen_sheet.dart';
 import 'markdown_splitter.dart';
 
 const int _kHighlightMaxChars = 16000;
@@ -180,14 +181,14 @@ abstract final class FeatherSyntaxCache {
   static final Map<(String, Brightness, String), TextSpan> _entries =
       <(String, Brightness, String), TextSpan>{};
 
-  @visibleForTesting
+  /// Live telemetry counters for [DiagnosticsController] and unit tests.
   static int hits = 0;
 
-  @visibleForTesting
   static int misses = 0;
 
-  @visibleForTesting
   static int get length => _entries.length;
+
+  static const int maxHighlightChars = _kHighlightMaxChars;
 
   /// Clears all cached syntax-highlighted spans (called on memory pressure and tests).
   static void clear() {
@@ -235,17 +236,42 @@ abstract final class FeatherSyntaxCache {
       try {
         final result = _highlight.highlight(code: code, language: lang);
         final renderer = TextSpanRenderer(
-          baseStyle,
+          null,
           brightness == Brightness.dark ? _darkSyntax : _lightSyntax,
         );
         result.render(renderer);
-        span = renderer.span ?? TextSpan(text: code, style: baseStyle);
+        final rendered = renderer.span;
+        span = rendered != null
+            ? TextSpan(style: baseStyle, children: [rendered])
+            : TextSpan(text: code, style: baseStyle);
       } catch (_) {
         span = TextSpan(text: code, style: baseStyle);
       }
     }
     put(key, span);
     return span;
+  }
+
+  /// Returns a syntax-highlighted [TextSpan] styled with [baseStyle], reusing
+  /// cached token spans in O(1) when zooming font sizes in fullscreen view.
+  static TextSpan highlightWithStyle({
+    required String lang,
+    required Brightness brightness,
+    required String code,
+    required TextStyle baseStyle,
+  }) {
+    final cached = highlight(
+      lang: lang,
+      brightness: brightness,
+      code: code,
+      baseStyle: baseStyle,
+    );
+    if (cached.style == baseStyle) return cached;
+    return TextSpan(
+      text: cached.text,
+      children: cached.children,
+      style: baseStyle,
+    );
   }
 }
 
@@ -274,7 +300,9 @@ class FeatherMarkdownView extends StatefulWidget {
 
   static final Map<(Brightness, bool), GptMarkdownThemeData> _themeCache = {};
 
-  static String? _resolveLanguage(String? raw) {
+  /// Resolves a raw Markdown fence language tag or alias to a registered
+  /// `re_highlight` grammar name, or `null` if unsupported.
+  static String? resolveLanguage(String? raw) {
     if (raw == null) return null;
     final token = raw.trim().toLowerCase().split(_wsRegex).firstOrNull;
     if (token == null || token.isEmpty) return null;
@@ -346,6 +374,7 @@ class FeatherMarkdownView extends StatefulWidget {
       autoAddDividerLineAfterH1: false,
       inlineCode: InlineCodeStyle(
         fontFamily: FeatherStyle.monoFamily,
+        fontFamilyPackage: FeatherStyle.monoPackage,
         fontSizeFactor: 0.87,
         color: c.ink,
         backgroundColor: c.codeBg,
@@ -613,7 +642,7 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
       return;
     }
 
-    final lang = FeatherMarkdownView._resolveLanguage(widget.language);
+    final lang = FeatherMarkdownView.resolveLanguage(widget.language);
     if (lang == null || code.length > _kHighlightMaxChars) {
       _cachedSpan = TextSpan(text: code, style: baseStyle);
       return;
@@ -671,6 +700,28 @@ class _FeatherCodeBlockState extends State<_FeatherCodeBlock> {
                         style: FeatherStyle.mono(fontSize: 11.5, height: 1.2, color: c.inkSecondary),
                       ),
                     ),
+                    Tooltip(
+                      message: 'Expand code',
+                      child: InkWell(
+                        onTap: () => unawaited(
+                          showCodeFullscreenSheet(
+                            context,
+                            language: _cachedLabel,
+                            code: _trimmedCode,
+                          ),
+                        ),
+                        borderRadius: BorderRadius.circular(6),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                          child: Icon(
+                            Icons.open_in_full_rounded,
+                            size: 13.5,
+                            color: c.inkSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 2),
                     InkWell(
                       onTap: _copy,
                       borderRadius: BorderRadius.circular(6),

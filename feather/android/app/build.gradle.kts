@@ -49,11 +49,23 @@ android {
         ndk {
             abiFilters += "arm64-v8a"
         }
+        externalNativeBuild {
+            cmake {
+                arguments += "-DANDROID_STL=none"
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
     }
 
     sourceSets {
         getByName("main") {
-            // Only the 5 tiny native helper binaries (~0.25 MB total); rootfs tar.xz is downloaded on demand.
+            // Only the 5 tiny prebuilt helper binaries (~0.25 MB total); libfeather_extract.so is built via CMake
+            // and the rootfs (.tar.zst / .tar.xz) is downloaded on demand.
             jniLibs.srcDir(rootProject.file("../../runtime/out/arm64-v8a/jniLibs"))
             jniLibs.srcDir(rootProject.file("../../runtime/out-tawcroot/jniLibs"))
         }
@@ -133,6 +145,7 @@ flutter {
 }
 
 dependencies {
+    implementation("androidx.profileinstaller:profileinstaller:1.4.0")
     implementation("org.tukaani:xz:1.10")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

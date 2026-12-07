@@ -105,6 +105,26 @@ class FeatherRuntimePlugin :
                     postMain { result.success(snapshot) }
                 }
             }
+            "diagnostics" -> {
+                ctrl.diagnosticsAsync(
+                    onSuccess = { snapshot -> postMain { result.success(snapshot) } },
+                    onError = { err ->
+                        postMain {
+                            result.error("diagnostics_error", err.message ?: err.javaClass.simpleName, null)
+                        }
+                    },
+                )
+            }
+            "clearCompileCache" -> {
+                ctrl.clearCompileCacheAsync(
+                    onSuccess = { freedBytes -> postMain { result.success(freedBytes) } },
+                    onError = { err ->
+                        postMain {
+                            result.error("clear_cache_error", err.message ?: err.javaClass.simpleName, null)
+                        }
+                    },
+                )
+            }
             "encryptSecret" -> {
                 val plaintext = extractStringArg(call, "plaintext", "value", "secret")
                 if (plaintext == null) {
