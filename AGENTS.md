@@ -27,12 +27,13 @@ docs/                        架构、发布、路线图、用户指南（鸿蒙
 
 ```bash
 # DSH Feather v2 主工程（优先）
-(cd feather && flutter pub get && flutter analyze && flutter test)
-(cd feather/android && ./gradlew :app:testDebugUnitTest -x :app:compileFlutterBuildDebug --no-daemon)
-bash tooling/build-feather.sh --strict --out dist/                 # 契约核验 + 并行单测 + 混淆剥离 APK + 严格 6 权限/体积审计
+(cd feather && flutter pub get && flutter analyze && flutter test --reporter expanded)
+(cd feather/android && ./gradlew :app:testDebugUnitTest -x :app:compileFlutterBuildDebug -Dfeather.requireHostJni=true --no-daemon)
+bash tooling/build-feather.sh --strict --out dist/                 # 13 项 Schema-2 契约核验 + 并行单测 + 混淆剥离 APK + 严格 6 权限/体积审计
 
 # 共享 Dart 包与传统 v1 工程
 (cd packages/dsh_client && dart pub get && dart analyze && dart test)
+(cd packages/dartssh2 && dart pub get && dart analyze && dart test)
 (cd app && flutter pub get && flutter analyze && flutter test)     # 传统 v1 Flutter 应用
 (cd packages/dsh_remote && dart pub get && dart analyze && dart test)
 (cd sdk/plugin-kit && npm install && npm test)
@@ -44,17 +45,14 @@ tooling/ohos/check-arkts.sh --sdk <OpenHarmony SDK> --hms-stubs    # 鸿蒙严�
 bash tooling/ohos/run-gates.sh --config <inputs.json> --out <dir>  # 鸿蒙全量门禁（tooling/ohos/GATES.zh.md）
 ```
 
-DSH Feather v2 的活跃 CI 与 SemVer 发布工作流为 `.github/workflows/feather-ci.yml`（`dart-verify`、`kotlin-verify`、`build-apk` 三路并行 + `release` 门禁发布）。上游 `.github/workflows/ci.yml` 已按 `github.repository == 'ccch1mneyyy/dsh-Go'` 门控，不在本 Fork 自动触发；`.github/workflows/fork-android-apk.yml` 仅保留手动 `workflow_dispatch` 供传统 v1 使用。CI 不碰真机和真实账号，绿了不等于手机上没问题。
+DSH Feather v2 的活跃 CI 与 SemVer 发布工作流为 `.github/workflows/feather-ci.yml`（`dart-verify`、`kotlin-verify`、`build-apk` 三路并行 + `release` 门禁发布）。上游 `.github/workflows/{ci,ios-*,ohos-*,pr-gate,release-apk,runtime,tawcroot-compat,goldens,phone-delay-benchmark}.yml` 均已按 `github.repository == 'ccch1mneyyy/dsh-Go'` 门控，不在本 Fork 自动触发；`.github/workflows/fork-android-apk.yml` 仅保留手动 `workflow_dispatch` 供传统 v1 参考使用。CI 不碰真机和真实账号，绿了不等于手机上没问题。
 
 ## 硬规则
 
-### 不接受外部 PR（最高优先级）
+### Fork 隔离与 PR 政策（最高优先级）
 
-- 本仓库**暂不接受任何外部 Pull Request**（代码、文档、配置、模板都不收）。
-- **禁止合并任何外部 PR**：不得用 `gh pr merge`、GitHub API、网页合并、rebase 或 cherry-pick 把外部提交带进 `main`。
-- **禁止替用户创建 PR**，除非用户在当次对话里明确要求。
-- 收到外部 PR：关闭它并回复"暂不接受外部 PR，请改用 issue 提供建议"。入口检查（`.github/workflows/pr-gate.yml`）会自动关闭外部 PR；人工按同一政策处理，不要"先合并再说"。
-- 不要因为某个 issue 有了实现，就自动把实现包装成 PR 合入。
+- **禁止向上游 `ccch1mneyyy/dsh-Go` 创建外部 PR**（上游不接受任何外部 PR）；所有 DSH Feather 开发与维护留在 `mjyoke1111/dsh-Go`。
+- **禁止替用户创建或合并 PR**，除非用户在当次对话里明确要求。
 
 ### 源码、生成物与运行时补丁
 

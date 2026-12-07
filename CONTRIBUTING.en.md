@@ -1,127 +1,75 @@
 # Contributing
 
-[中文](CONTRIBUTING.md) · [Project overview](README.en.md)
+[中文](CONTRIBUTING.md) · [Project Home](README.en.md) · [Security Policy](SECURITY.en.md)
 
-## No external pull requests for now
+Thank you for your interest in **DSH Feather** (`mjyoke1111/dsh-Go`) — an independent **AGPL-3.0** lightweight Android mobile derivative of [ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go), with the primary app in `feather/`.
 
-This repository currently **does not accept any external pull requests** (code, docs, configuration or templates).
+> [!NOTE]
+> All DSH Feather issues and changes stay inside `mjyoke1111/dsh-Go`. Do not submit fork-specific pull requests back to upstream `ccch1mneyyy/dsh-Go`.
 
-- External PRs are closed automatically by the intake check, see `.github/workflows/pr-gate.yml`.
-- For feature ideas, improvements or bug reports, please [open an issue](https://github.com/mjyoke1111/dsh-Go/issues/new/choose) with the use case and expected behavior.
-- Internal PRs by the maintainer (and maintainer agents) are unaffected.
+## Reporting Issues & Proposing Features
 
-This is temporary; this page will be updated when external PRs reopen.
+- **Bug Reports & Feature Requests**: Use the repository's [Issue templates](https://github.com/mjyoke1111/dsh-Go/issues/new/choose). Include your DSH Feather version, Android version & ABI, connection mode (`Local Engine`, `SSH Tunnel`, or `Direct HTTP`), and minimal reproduction steps.
+- **Security Vulnerabilities**: Never disclose exploits, API keys, launch tokens, or SSH private keys in public issues. Report privately via [Security Advisories](https://github.com/mjyoke1111/dsh-Go/security/advisories/new) (see [SECURITY.en.md](SECURITY.en.md)).
+- **Larger Changes**: For changes affecting protocols, Android permissions, Schema-2 runtime contracts, or persisted formats, open an issue to discuss the design first.
 
-## Welcome
+## Development Setup
 
-Contributions through issues are welcome — bug reports, documentation and translation improvements, tests, or plugin work. For larger changes to protocols, data formats or permissions, explain the problem and proposed approach before implementation so work can be coordinated.
+Follow [README.en.md](README.en.md#build-from-source-feather) to prepare a Linux x86_64 development environment:
 
-## Report an issue
+- **Flutter / Dart**: Flutter `3.47.7+`, Dart `^3.13.0` (matching `.github/workflows/feather-ci.yml`).
+- **Android / NDK**: JDK 17, Gradle `9.3.1`, Android SDK 36, NDK `28.2.13676358`, CMake `3.22.1`.
+- **Node.js**: Node `22+` (for `runtime/tests/*.test.mjs`).
+- Local development and testing do not require the maintainer's release keystore (`feather/android/key.properties` is gitignored and must never be committed).
 
-Use the repository's bug report or feature request template. Include the app version, Android version, host connection type and minimal repeatable steps. Add a screenshot or short recording for interface issues, after reviewing and redacting private information.
+## Guidelines
 
-For credential exposure, unauthorized access or actions, and other security issues, follow [SECURITY.en.md](SECURITY.en.md) for private reporting.
+- **Preserve the Minimal Footprint & 6-Permission Boundary**: Keep `feather/android/app/src/main/AndroidManifest.xml` strictly within its 6 minimal permissions and avoid unnecessary native or transitive bloat.
+- **Keep Contracts in Sync**: Any change to `feather/pubspec.yaml` version or `feather/lib/core/runtime_contract.dart` constants must stay synchronized with `feather/lib/state/update_checker.dart` and `feather/android/.../FeatherRuntimeDownloader.kt` (enforced automatically by CI and `tooling/build-feather.sh`).
+- **Real-Boundary Testing**: Behavior changes and bug fixes must include automated tests; UI changes should verify zero overflow at `320×568` + `1.3×` text scale and WCAG AA contrast in both light and dark themes.
+- **Bilingual Docs & Attribution**: Keep paired Chinese/English root docs (`README`, `CONTRIBUTING`, `SECURITY`) in sync. Record provenance and license compatibility in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) whenever adding third-party code or assets.
 
-## Set up development
+## Verification Commands
 
-Follow [README.en.md](README.en.md) to prepare the toolchain and runtime. Ordinary app development does not require the maintainer's signing key, beta-channel token or production deployment credentials.
+Run these from the repository root according to the scope of your changes and record actual results honestly:
 
-- Flutter/Dart: use the repository's Flutter version and the app's Dart SDK requirement.
-- Android: use JDK 17 and match the runtime ABI to the APK flavor.
-- Plugin SDK: use Node.js 22.19 or later. The SDK is used from `sdk/plugin-kit/` and is not published to npm.
-- HarmonyOS: the public OpenHarmony SDK (API 26) and JDK 17 compile the ArkTS on Linux; Actions builds the Dart code on macOS. See [app/ohos/README.md](app/ohos/README.md).
-
-## Keep changes focused
-
-Use one PR for one independently reviewable problem. Explain the old behavior, its trigger and the resulting behavior. Keep unrelated renames, formatting and directory moves out of the change.
-
-- Maintain interface text in the existing Chinese and English structure. Prefer existing components and icons.
-- Add tests that cover behavior changes. For text or layout-only changes, provide relevant checks or screenshots.
-- When changing a client, bridge or plugin protocol, check compatibility and the callers on the other side.
-- Edit generator inputs, then regenerate their outputs.
-- For new or adapted third-party content, record the project, version or commit, source files and license. Keep required attribution, license text and modification notices. Check compatibility with the destination directory's license. Moving a file does not change its license.
-
-## Common checks
-
-Run these commands from the repository root. Select checks relevant to your change and record the commands and actual results in the PR. If a device, asset or dependency is unavailable, say what was not run and why.
-
-Active CI for DSH Feather v2 (`feather/`) runs in [`.github/workflows/feather-ci.yml`](.github/workflows/feather-ci.yml) (`dart-verify`, `kotlin-verify`, and `build-apk` in parallel, plus gated SemVer `release`). Legacy upstream [CI](.github/workflows/ci.yml) is gated to `ccch1mneyyy/dsh-Go`. CI has no devices or real accounts, so verify those separately.
-
-**DSH Feather v2 (`feather/`, primary app):**
+### 1. DSH Feather v2 Primary App (`feather/`)
 
 ```bash
-(cd feather && flutter pub get && flutter analyze && flutter test)
-(cd feather/android && ./gradlew :app:testDebugUnitTest -x :app:compileFlutterBuildDebug --no-daemon)
+# Dart static analysis + unit / widget / real loopback HTTP+WS & SSH-2.0 E2E tests
+(cd feather && flutter pub get && flutter analyze && flutter test --reporter expanded)
+
+# Native C Zstandard + Fused SHA-256 extractor tests (ASan + UBSan)
+(cd feather/android/app/src/main/cpp && \
+  gcc -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DZSTD_DISABLE_ASM=1 \
+    -c zstddeclib.c -o /tmp/zstddeclib.o && \
+  gcc -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DZSTD_DISABLE_ASM=1 -Wall -Wextra -Werror \
+    feather_extract.c feather_extract_test.c /tmp/zstddeclib.o -lpthread -o /tmp/feather_extract_test && \
+  /tmp/feather_extract_test && rm -f /tmp/zstddeclib.o /tmp/feather_extract_test)
+
+# Android Kotlin JUnit 4 + real host-Linux JNI (.so) integration tests
+(cd feather/android && ./gradlew :app:testDebugUnitTest -x :app:compileFlutterBuildDebug -Dfeather.requireHostJni=true --no-daemon)
+
+# Full contract check, parallel tests, obfuscated arm64 APK build & strict 6-permission/size audit
 bash tooling/build-feather.sh --strict --out dist/
 ```
 
-On a PR the Flutter tests run as bundles, one per directory (`app/tool/bundle_tests.py`): a directory's test files are compiled once and share a process, and the shared state is reset before each file. CI runs a file that fails in its bundle once more by itself, and that result is the one that counts; a file that passes alone and fails in its bundle is named in a CI warning, and belongs in `app/test/bundle_solo.txt`. `main` still runs every file by itself.
-
-**Flutter app:**
-
-```bash
-(cd app && flutter pub get && flutter analyze && flutter test)
-```
-
-**UI work on a phone (hot reload):** `tooling/dev-run.sh` installs the debug build over the release build already on the phone, then attaches Flutter, so pressing `r` applies a change within seconds. It uses `adb install -r` and `flutter attach` instead of `flutter run`, because a failed `flutter run` install uninstalls the app first, which erases the phone's data. Animations stutter in debug mode, so use it for layout, sizes and colours, and judge smoothness on a release build. It needs `app/android/key.properties` with the same key as the build on the phone.
-
-**Dart communication packages:**
+### 2. Shared Packages & Runtime Scripts
 
 ```bash
 (cd packages/dsh_client && dart pub get && dart analyze && dart test)
-(cd packages/dsh_remote && dart pub get && dart analyze && dart test)
+(cd packages/dartssh2 && dart pub get && dart analyze && dart test)
+node --test runtime/tests/*.test.mjs
 ```
 
-**Plugin SDK:**
+### 3. CI Workflows
 
-```bash
-(cd sdk/plugin-kit && npm install && npm test)
-```
+- Active CI & SemVer release automation for DSH Feather v2 lives in [`.github/workflows/feather-ci.yml`](.github/workflows/feather-ci.yml) (`dart-verify`, `kotlin-verify`, `build-apk`, and tag-gated `release`).
+- Legacy upstream workflows inherited alongside the v1 `app/` reference (`ci.yml`, `ios-*`, `ohos-*`, `runtime.yml`, etc.) are gated to `ccch1mneyyy/dsh-Go`.
 
-The SDK type check requires its TypeScript development dependency. That test is skipped when TypeScript is not installed. Review the output and distinguish a skip from a pass. See [SDK maintenance](sdk/plugin-kit/README.en.md) for generator and synchronization steps.
+## Pre-Submission Checklist
 
-**Interface text:** edit the Chinese and English ARB files in `app/lib/l10n/parts/`, then generate and check:
-
-```bash
-python3 app/tool/l10n_merge.py
-python3 app/tool/l10n_merge.py --check
-```
-
-**User guide:** edit `docs/guide/` (the HarmonyOS guide is `docs/guide/harmony/`; when a feature differs there, edit both), then synchronize the app's bundled guide skill:
-
-```bash
-python3 app/tool/guide_sync.py
-python3 app/tool/guide_sync.py --check
-```
-
-**Plugin authoring skill:** edit `sdk/plugin-kit/skill/` or the relevant SDK inputs, then synchronize:
-
-```bash
-node sdk/plugin-kit/scripts/sync-skill.mjs
-node sdk/plugin-kit/scripts/sync-skill.mjs --check
-```
-
-**HarmonyOS:** after changing `app/ohos/`, run the strict ArkTS compile; after changing `runtime/ohos/`, an engine patch or a HarmonyOS channel, run the full gate (inputs and results are described in [GATES.zh.md](tooling/ohos/GATES.zh.md)). HarmonyOS changes must not change Android's behavior or runtime bytes.
-
-```bash
-JAVA_HOME=/path/to/jdk tooling/ohos/check-arkts.sh --sdk /path/to/ohos-sdk/linux --hms-stubs
-bash tooling/ohos/run-gates.sh --config ../gate-inputs.json --out ../gate-run-001
-```
-
-For APK validation, use the build entry point in the README. For changes to Android processes, PRoot, direct startup, phone control or update installation, record the ABI, Android version, startup mode and device used. Desktop test results do not establish device behavior.
-
-Online checks, deployments and publishing scripts under `services/` and `infra/` are not part of routine contribution checks. When changing a companion service, confirm that tests target your own local environment; do not run examples with production credentials.
-
-## Open a PR
-
-Complete the default PR template in Chinese or English:
-
-1. The problem, why the change is needed and the resulting behavior.
-2. Related issues, affected modules and compatibility effects.
-3. Checks actually run, their results and remaining verification gaps.
-4. Before-and-after screenshots or recordings for UI changes, using test data with private content removed.
-5. Sources and licenses of new content, and any notices that must be updated.
-
-Review the diff for credentials, personal configuration, real conversations, device serial numbers, build caches and private operations notes. Review diagnostic files and logs manually as well; automatic redaction is not a guarantee.
-
-Keep discussion focused on problems, evidence and implementation, and respect different user environments. Contributors remain responsible for understanding, validating and maintaining AI-assisted changes.
+1. Inspect `git diff` to ensure zero secrets, real tokens, `key.properties`, `*.jks`, private transcripts, or build caches are staged.
+2. Follow our [Code of Conduct](CODE_OF_CONDUCT.md) and keep discussions constructive and evidence-driven. Contributors remain responsible for reviewing, testing, and maintaining any AI-assisted changes.

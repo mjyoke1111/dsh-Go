@@ -23,6 +23,7 @@ env:
 
 jobs:
   benchmark:
+    if: github.repository == 'ccch1mneyyy/dsh-Go'
     name: Phone benchmark
     runs-on: ubuntu-24.04
     timeout-minutes: 25

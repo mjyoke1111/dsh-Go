@@ -23,6 +23,7 @@ env:
 
 jobs:
   render:
+    if: github.repository == 'ccch1mneyyy/dsh-Go'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:

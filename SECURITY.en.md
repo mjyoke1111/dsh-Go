@@ -1,36 +1,38 @@
-# Reporting security issues
+# Security Policy
 
-[中文](SECURITY.md)
+[中文](SECURITY.md) · [Project Home](README.en.md)
 
-Keep exploit details, credentials, private keys, real user data and complete diagnostic archives out of public issues, comments and pull requests.
+Never post exploit details, API keys, launch tokens, SSH private keys, real user data, or unredacted logs in public issues, comments, or pull requests.
 
-## Report privately
+## Supported Versions
 
-Open this repository's [Security Advisories](https://github.com/mjyoke1111/dsh-Go/security/advisories) page:
+| Version | Security Support |
+| --- | --- |
+| `v2.6.x` (Latest) | ✅ Supported |
+| `v2.0.x` – `v2.5.x` | ⚠️ Please upgrade to `v2.6.x` (in-place via persistent keystore) |
+| Legacy `v1.x` / `app/` | ❌ Unsupported |
 
-- If **Report a vulnerability** is available, use it to submit a private report.
-- If it is unavailable, open an issue asking only how to contact the maintainer privately, then wait for a private contact route. Do not describe the vulnerability, attach reproduction data or identify an affected deployment in that public issue.
+## Reporting a Vulnerability Privately
 
-A `SECURITY.md` file does not enable GitHub's private vulnerability reporting feature. Confirm that you are using a private reporting form before submitting details.
+GitHub **Private Vulnerability Reporting** is enabled on this repository:
 
-## What to include
+1. Open [**Security Advisories**](https://github.com/mjyoke1111/dsh-Go/security/advisories/new) and use **Report a vulnerability** to submit details privately.
+2. If you cannot access that form, open a public issue asking *only* for a private contact route — never include vulnerability details, reproduction data, or affected hosts publicly.
 
-- App version, build number, and relevant engine or plugin versions. Include a commit for source-level reports.
-- Android version, ABI, and whether the connection is local, SSH or DSH Remote.
-- Impact, preconditions and minimal reproduction steps.
-- A reproduction using fictional content, test accounts or synthetic fixtures, plus only the necessary redacted logs.
-- What you have and have not verified, including results from other versions if available.
+## What to Include
 
-Real API keys, SSH private keys, login tokens and links granting access to private conversations are not required. If your own credentials have been exposed, revoke or replace them with the relevant service first.
+- DSH Feather version (**Settings › About**) and affected component or commit (`feather/`, `packages/dsh_client/`, `packages/dartssh2/`, `libfeather_extract.so`, or `runtime/`).
+- Android version, ABI (`arm64-v8a`), and connection mode (`Local Engine`, `SSH Tunnel`, or `Direct HTTP`).
+- Security impact, preconditions, and minimal reproduction steps using synthetic/fictional fixtures and redacted logs.
+- If your own real API keys, tokens, or SSH private keys were exposed, revoke and rotate them immediately with the relevant provider.
 
-## Scope and testing boundaries
+## DSH Feather Security Architecture
 
-Reports may cover the app, Dart communication packages, bundled bridge, runtime patches and companion services in this repository. Examples include credential exposure, unauthorized file access, approval bypasses, unauthorized phone actions and sharing access-control problems. For third-party dependency issues, identify the component and pinned version.
+- **6 Minimal Permissions**: Enforced via `tools:node="remove"` and automated `aapt2` release audits — zero accessibility, screen overlay, MediaProjection, camera, microphone, location, or external storage permissions.
+- **Credential Protection**: Host tokens and SSH secrets are encrypted off the UI thread using Android Keystore **AES-256-GCM** (fail-closed, zero silent plaintext fallback). Encrypted PEM passphrases are strictly isolated to local key decoding and never forwarded to remote password auth callbacks.
+- **Transport & Archive Integrity**: SSH tunnels enforce **TOFU host-key pinning & MITM rejection**. On-demand Schema-2 runtime downloads enforce HTTPS (blocking downgrades), verify integrity via **fused single-pass FIPS 180-4 SHA-256**, and extract with `O_NOFOLLOW` Tar-Slip / symlink-escape protection.
+- **Testing Boundaries**: Reproduce issues only on your own devices, accounts, and authorized environments. Note that running the local agent engine still sends model requests to the LLM API provider you configure.
 
-Reproduce issues only with your own devices, accounts and data, or in environments where you have authorization. Do not access other people's content, perform destructive actions or disrupt live services to validate a report. This policy does not authorize testing third-party services.
+## Disclosure Process
 
-The local engine can execute tools and load plugins. Running the engine on the phone does not mean model requests stay on the device. See the [user guide](docs/guide/README.md) for permissions, model data and usage statistics.
-
-## Handling and disclosure
-
-Use the private channel to discuss reproduction, impact and fix validation, then coordinate public disclosure with the maintainer. Identify affected versions in the report. This policy makes no fixed response-time, repair-deadline, bounty or long-term version-support commitment.
+We will investigate, validate fixes, and coordinate public disclosure timing through the private advisory thread. As a community-maintained open-source project, no fixed SLA or bug bounty is guaranteed.

@@ -2,78 +2,127 @@
   <b>简体中文</b> · <a href="README.en.md">English</a>
 </p>
 
+<p align="center">
+  <img src="feather/assets/brand/dsh_feather.svg" width="88" height="88" alt="DSH Feather">
+</p>
+
 <h1 align="center">DSH Feather</h1>
 
 <p align="center">
   <b>Inspired by DeepSeek Harness</b><br>
-  极致轻量的 Android 移动客户端（`v2.6.0`，实测签名 APK 仅 `12.54 MB` / `13,153,581 B`，较上游 `222.71 MB` 缩减 `-94.4%`）：官方 DeepSeek / DSH Desktop 风格界面、内置 `57.8 KB` 单遍融合 FIPS 180-4 SHA-256 校验的原生 C/JNI Zstandard 多线程解压引擎与 **Schema-2 分层本机运行时（`r17`：首次 `~163 MB`，后续引擎增量升级仅 `~73 MB` / 节省 `55.5%`）**，以及 Keystore 加密 + TOFU 校验的 SSH Tunnel / Direct HTTP 远程连接。
+  极致轻量的 Android 移动客户端 — <code>12.54 MB</code> 签名 APK（较上游缩减 <code>-94.4%</code>）、严格 6 项最小权限、<br>
+  按需 <b>Schema-2 分层本机运行时</b> 与 Keystore 加密的 <b>SSH Tunnel / Direct HTTP</b> 远程工作流。
 </p>
 
 <p align="center">
-  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="APK 12.54 MB (v2.6.0)" src="https://img.shields.io/badge/APK-12.54%20MB%20(v2.6.0)-415FF2?style=flat-square&labelColor=1F2937"></a>
-  <a href="https://github.com/mjyoke1111/dsh-Go/releases"><img alt="Android 8+" src="https://img.shields.io/badge/Android-8%2B%20arm64-0F766E?style=flat-square&logo=android&logoColor=white&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/mjyoke1111/dsh-Go?style=flat-square&color=415FF2&labelColor=1F2937&label=Release"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="APK 12.54 MB" src="https://img.shields.io/badge/APK-12.54%20MB%20(-94.4%25)-2563EB?style=flat-square&labelColor=1F2937"></a>
+  <a href="https://github.com/mjyoke1111/dsh-Go/releases/latest"><img alt="Android 8+ arm64" src="https://img.shields.io/badge/Android-8%2B%20arm64--v8a-0F766E?style=flat-square&logo=android&logoColor=white&labelColor=1F2937"></a>
   <a href="feather/android/app/src/main/AndroidManifest.xml"><img alt="6 Minimal Permissions" src="https://img.shields.io/badge/%E6%9D%83%E9%99%90-6%20%E9%A1%B9%E6%9C%80%E5%B0%8F%E9%9B%86-15803D?style=flat-square&labelColor=1F2937"></a>
-  <a href="LICENSE"><img alt="许可证 AGPL-3.0" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-AGPL--3.0-0F766E?style=flat-square&labelColor=1F2937"></a>
-  <a href="CREDITS.md"><img alt="上游署名 ccch1mneyyy/dsh-Go" src="https://img.shields.io/badge/Upstream-ccch1mneyyy%2Fdsh--Go-2B3245?style=flat-square&labelColor=1F2937"></a>
+  <a href="LICENSE"><img alt="AGPL-3.0" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-AGPL--3.0-0F766E?style=flat-square&labelColor=1F2937"></a>
+  <a href="CREDITS.md"><img alt="Upstream ccch1mneyyy/dsh-Go" src="https://img.shields.io/badge/Upstream-ccch1mneyyy%2Fdsh--Go-2B3245?style=flat-square&labelColor=1F2937"></a>
+</p>
+
+<p align="center">
+  <a href="#为什么选择-dsh-feather-v2">核心特性</a> ·
+  <a href="#系统架构">系统架构</a> ·
+  <a href="#下载与安装">下载与安装</a> ·
+  <a href="#安全与-6-项最小权限审计">权限审计</a> ·
+  <a href="#从源码构建-feather">源码构建</a> ·
+  <a href="#自动化验证矩阵">验证矩阵</a> ·
+  <a href="#许可证与致谢">致谢</a>
 </p>
 
 > [!NOTE]
 > **项目说明与上游署名（GNU AGPL-3.0）**：**DSH Feather**（`mjyoke1111/dsh-Go`）是基于上游 [ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)（原作者 [ccch1mneyyy](https://github.com/ccch1mneyyy)）构建的独立 **AGPL-3.0** 衍生项目，底层运行并连接开源的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)。
-> DSH Feather v2（`feather/`）采用从零重写的极简客户端架构、独立包名 `io.github.mjyoke1111.dsh_feather` 与 100% 原创 AGPL-3.0 视觉标识，可与官方 DSH Go 并存安装、数据完全隔离。完整致谢与变更记录见 [CREDITS.md](CREDITS.md)、[ASSETS.md](ASSETS.md)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [CHANGELOG.fork.md](CHANGELOG.fork.md)。
+> 主工程 `feather/` 采用从零重写的轻量架构、独立包名 `io.github.mjyoke1111.dsh_feather` 与 100% 原创 AGPL-3.0 矢量标识，可与官方 DSH Go 并存安装且数据完全隔离。详见 [CREDITS.md](CREDITS.md)、[ASSETS.md](ASSETS.md)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [CHANGELOG.fork.md](CHANGELOG.fork.md)。
 
-## DSH Feather v2 (`feather/`) 核心特性
+---
+
+## 为什么选择 DSH Feather v2
 
 | 维度 | 上游基线 (`app/`) | DSH Feather v2 (`feather/` `v2.6.0`) |
 | --- | --- | --- |
-| Release APK 体积 | `222.71 MB` | **`12.54 MB`（`13,153,581 B`，`-94.4%`；内置 `57.8 KB` 融合 SHA-256 原生 Zstd 解压器与 ART Baseline Profile；1,328 项全栈自动化测试通过）** |
-| Android 权限数量 | 含无障碍 / 悬浮窗 / 语音 / 相机 / 存储等 | **仅 6 项最小权限（Play Protect 友好）** |
-| 本机 Linux / Node / DSH 运行时 | 打包进 APK | **按需下载 Schema-2 分层 `runtime-arm64-v8a-r17`（`base` `89.63 MiB` + `engine` `73.26 MiB`，后续引擎增量升级免下基础层节省 `55.5%` + 原子回滚 + 融合 SHA-256 校验）** |
-| 签名与升级 | 开发版临时密钥 | **持久化 Release Keystore（跨版本无缝覆盖升级）** |
-| 界面风格 | 拟物玻璃 + 桌宠 + 语音 | **官方 DeepSeek / DSH Desktop 极简平面风格** |
+| **Release APK 体积** | `222.71 MB` | **`12.54 MB`**（`13,153,581 B`，**`-94.4%`**；内置 `57.8 KB` 原生 Zstd+SHA-256 解压器与 ART Baseline Profile） |
+| **Android 权限数量** | 含无障碍、悬浮窗、相机、语音、存储等 | **严格 6 项最小权限**（`tools:node="remove"` 阻断传递权限，Play Protect 友好） |
+| **本机 Linux / Node / DSH 运行时** | 全量打包进 APK | **按需下载 Schema-2 分层 `r17`**（首次 `~163 MB`，后续引擎增量升级仅 `~73 MB` / **`-55.5%`** + 原子回滚） |
+| **签名与升级体验** | 开发版临时密钥 | **持久化 RSA-2048 Release Keystore**（v2+v3，跨版本无缝覆盖升级） |
+| **界面与交互** | 拟物玻璃 + 桌宠 + 语音 | **官方 DeepSeek / DSH Desktop 极简平面风格**（WCAG AA 对比度 + `320px` 零溢出验证） |
+| **自动化验证** | 上游全量基线 | **`1,328 / 1,328` 实边界测试全通过**（含真实回环 SSH-2.0 E2E 与宿主机 JNI `.so` 集成测试） |
 
-- **极简安装包与按需 Schema-2 分层 `r17` Zstandard 本机运行时**：
-  - APK 仅内置 5 个总计约 `0.25 MB` 的 PRoot / Tawcroot 辅助二进制与 **`57.8 KB` 压缩体积的 16 KB 对齐原生 C/JNI 融合 SHA-256 Zstd+Tar 解压器（`libfeather_extract.so`，仅链接 `libc.so`）**；移除 `image_picker` 与重复 `JetBrainsMono-Regular.ttf`，开启 Dart `--obfuscate --split-debug-info`、R8 全量优化与 ART Baseline Profile（`baseline.prof`）。
-  - 需要本机运行 Agent 时，一键按需拉取固定版本 **Schema-2 分层 `runtime-arm64-v8a-r17`**（`base-arm64-v8a.tar.zst` `89.63 MiB` + `engine-arm64-v8a.tar.zst` `73.26 MiB`，首次总计 `162.89 MiB` / `~163 MB`，较 `r16` 再降 `1.84 MiB`；包含 Ubuntu 24.04 + Node.js 24.22.1 + DSH CLI + 3 项上游 LLM SSE 修复，8 MiB 窗口低内存解压），支持 **HTTP `Range` 分段并行续传**、**单遍零额外 I/O 融合 FIPS 180-4 SHA-256 校验与解压吞吐遥测**。后续仅升级 DSH 引擎时自动复用已安装基础层（零额外闪存冗余），**仅下载 `~73 MB` 引擎层（体积节省 `55.5%` / `91.47 MiB`，解压提速 `2.14×`）**并具备 `.old` 原子备份与完整回滚保护。若只连接远程服务器，则无需下载任何本机运行时。
-- **Play Protect 友好的 6 项最小权限审计**：
-  - 彻底移除无障碍服务（Accessibility）、悬浮窗（Overlay）、手机操控、相机、麦克风、位置及媒体/存储读取权限，并通过 `tools:node="remove"` 阻止第三方插件隐式合并敏感权限。
-  - 最终清单严格仅包含 6 项必要权限：`INTERNET`、`ACCESS_NETWORK_STATE`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_SPECIAL_USE`、`POST_NOTIFICATIONS`、`WAKE_LOCK`。
-- **官方 DeepSeek / DSH Desktop 风格日常体验**：
-  - **克制冷静的平面视觉**：哑光纯纸浅色（`#FFFFFF` / `#F7F8FA`）与深炭黑（`#13151A` / `#1A1D24`）双主题、1px 锐利分隔线、零模糊/阴影、零开屏等待，启动直入对话画布。
-  - **桌面级效率工具（v2.6.0 Power UX & Diffs）**：工具卡片内置 **语法着色 Unified Diff 渲染器**（自动识别补丁/代码变更，绿 `+` / 红 `-` 渲染、`@@` 块头、`+N / -M` 统计胶囊与 `Raw`/`Diff` 切换）、**对话大纲与轮次跳转面板**（`/outline` 与顶栏 `Outline`，展示每轮摘要/工具数/思考与报错徽章并一键定位）、**会话统计与真实文件导出面板**（`/export` 与顶栏 `Export & Stats`：轮次/工具/代码块/Token 统计、`FilePicker.saveFile` 导出 `.md`/`.json` 文件并保留一键复制 Markdown / 代码块 / JSON）、侧栏 **会话置顶与 `All`/`Pinned`/`Running` 筛选胶囊**、模型选择器 **近期常用模型（Recent LRU）一键切换条**、主机控制面板 **实时 RTT 延迟胶囊与 `Ping` 探测**，以及升级版 **`/perf` 诊断页**（Schema-2 状态、基础层缓存、原生解压 `MiB/s` 吞吐与连接 RTT）。
-  - **延续既有高频体验（v2.5.0）**：`DeepThink` 深度思考胶囊、0ms 乐观消息即显、按主机隔离草稿、可搜索模型选择器、可编辑自定义 Provider、全屏可缩放 + 自动换行代码查看器、思考块一键复制、全局本地缓存搜索、内置与自定义 Prompt 模板（`/templates`）、实时引擎日志页（`/logs`）、重新生成 / 编辑重发 / 分支对话、硬件键盘快捷键（`Ctrl/Cmd+Enter`、`Esc`）与 **320px 小屏 + `1.3×` 字号 + WCAG AA 暗/浅色高对比度适配**。
-  - **完整 Agent 工作流**：支持模型与推理强度切换、流式思考折叠块、工具调用卡片、敏感命令审批与交互式提问、图片与文件附件上传以及历史消息分页加载。
-- **SSH Tunnel 与 Direct HTTP 远程主机**：
-  - 内置纯 Dart `dartssh2` SSH 端口转发（支持密码与 PEM 私钥导入）及 Direct HTTP/WS 直连，全链路经 **真实回环 SSH-2.0 隧道 + `MockDshServer` E2E 测试**（验证 TOFU MITM 拦截与重钉扎、加密 PEM 口令永不外泄及零 Socket 泄漏）。
-  - 主机编辑弹窗内置实时 **Test Connection** 连通性测试，保存前即可验证延迟与 Token 鉴权。
-- **高性能与极低开销（v2.2.0–v2.6.0 Hyper-Speed Core）**：
-  - **120Hz 流式防抖、11× 提速 Transcript 引擎与 0ms 会话切换**：流式防抖保持 **`16 ms / 32 ms / 120 ms`** 120Hz 节奏，启动首帧后自动预热等宽字体；`dsh_client` 实测 5,000 事件重放从 `288.24 ms` 降至 **`25.96 ms`（11.1× 提速）**；内置 LRU 内存会话缓存 + `resumeFromSeq` 游标续传 + 首帧 SWR 本地缓存与全局内容搜索索引，冷启动与切换历史会话瞬时可见。
-  - **已稳定/流式双 Sliver 隔离与 O(1) Markdown 分块**：`CustomScrollView` 将已落盘消息与末尾流式尾块彻底隔离（含 `findChildIndexCallback`），流式更新零重建已落盘消息；`FeatherMarkdownSplitter` 增加单行纯文本 O(1) 快速通道，21 种高亮语法按需懒注册，`FeatherSyntaxCache` 支持缩放复用与命中率遥测，流式输出跳过 `SelectionArea` 开销。
-  - **分段并行下载 + 融合 SHA-256 原生 C Zstd 多线程解压 + 全链路安全加固**：本机运行时支持 **4–6 线程 HTTP Range 动态分块下载**、**单遍融合 FIPS 180-4 SHA-256 的原生 C/JNI `ZSTD_DStream` + 6 线程 `O_NOFOLLOW` POSIX 写入池**（经 ASan+UBSan+LSan **19/19 PASS** 与真实宿主机 JNI 集成测试验证，保留 `.tar.xz`/`.tar.gz` 兼容）与 **ART Baseline Profile**；主机凭据采用 **Android Keystore AES-256-GCM** 加密存储，SSH 隧道启用 **TOFU 主机指纹钉扎与可视化管理**、AEAD 加密器复用与断网保活超时自恢复（`NetworkCallback` + 退避重连）。
-  - 本机引擎支持后台闲置 3 分钟 / 切换远程主机 15 秒自动休眠，按轮次持有 `PARTIAL_WAKE_LOCK`，设置页内置 **Check for Updates**（SemVer 2.0.0）与持久化 Release Keystore 无痛升级。
+### 核心亮点
+
+- **极致轻量的安装包与 Schema-2 分层本机运行时（`r17`）**
+  - APK 仅内置 5 个总计约 `0.25 MB` 的 PRoot / Tawcroot arm64 辅助二进制与 **`57.8 KB` 压缩体积的 16 KB 对齐原生 C/JNI 融合 SHA-256 Zstandard+Tar 解压器**（`libfeather_extract.so`，仅链接 `libc.so`）；开启 Dart `--obfuscate --split-debug-info`、R8 全量裁剪与 ART Baseline Profile（`baseline.prof`）。
+  - 需要本机运行 Agent 时，一键按需拉取固定版本 **Schema-2 分层 [`runtime-arm64-v8a-r17`](https://github.com/mjyoke1111/dsh-Go/releases/tag/runtime-arm64-v8a-r17)**（`base` `89.63 MiB` Ubuntu 24.04 + Node.js `24.22.1`；`engine` `73.26 MiB` DSH `0.2.2-rc.1` + 3 项上游 SSE 修复；首次共 `162.89 MiB` / `~163 MB`，8 MiB 低内存解压窗口）。支持 **4–6 线程 HTTP `Range` 分段续传**与**单遍零额外 I/O 融合 FIPS 180-4 SHA-256 校验**；后续仅升级引擎时自动复用已安装基础层，**仅下载 `~73 MB`（节省 `55.5%` / `91.47 MiB`，解压提速 `2.14×`）**并具备 `.old` 原子备份回滚保护。只连接远程主机时无需下载任何本机运行时。
+- **官方 DeepSeek / DSH Desktop 极简平面与桌面级效率工具**
+  - **克制冷静的平面视觉**：哑光纯纸浅色（`#FFFFFF` / `#F7F8FA`）与深炭黑（`#13151A` / `#1A1D24`）双主题、1px 锐利分隔线、零模糊/阴影、零开屏等待；全量通过 **WCAG AA 对比度**与 **`320×568` + `300px` 软键盘 + `1.3×` 字号**测试。
+  - **桌面级生产力体验**：工具卡片内置 **语法着色 Unified Diff 渲染器**（绿 `+` / 红 `-`、`@@` 块头、`+N / -M` 统计与 `Raw`/`Diff` 切换）、**对话大纲与轮次跳转**（`/outline`）、**会话统计与真实 `.md`/`.json` 文件导出**（`/export`，支持 `FilePicker.saveFile` 与一键复制代码块）、侧栏 **会话置顶与 `All`/`Pinned`/`Running` 筛选**、模型选择器 **近期常用模型 LRU 快速条**、全屏可缩放 + 自动换行代码查看器、全局本地缓存搜索、自定义 Prompt 模板（`/templates`）、实时引擎日志（`/logs`）、`DeepThink` 胶囊、重新生成 / 编辑重发 / 分支对话与硬件键盘快捷键（`Ctrl/Cmd+Enter`、`Esc`）。
+- **加固的 SSH Tunnel 与 Direct HTTP 远程主机**
+  - 内置纯 Dart `dartssh2` SSH 端口转发（密码与加密 PEM 私钥，口令严格隔离永不外泄）及 Direct HTTP/WS 直连，启用端到端 `TCP_NODELAY`、**Android Keystore AES-256-GCM** 凭据加密、**SSH TOFU 主机指纹钉扎与管理**、**2× 加速保活断链检测（~20s）**与 `NetworkCallback` 自动重连。
+  - 主机编辑器内置 **Test Connection** 实时验证，连接控制面板内置 **实时 RTT 延迟胶囊与 `Ping` 探测**。
+- **120Hz 高性能核心与低资源开销**
+  - **120Hz 流式防抖与双 Sliver 零重建**：`16 ms / 32 ms / 120 ms` 自适应防抖 + 已落盘/流式双 Sliver 隔离 + `O(1)` 增量 Markdown 分块与 96 条目懒加载语法缓存；`dsh_client` 5,000 事件重放提速 **`11.1×`**（`288.24 ms` → **`25.96 ms`**）；LRU 内存会话缓存 + `resumeFromSeq` 游标续传 + 首帧 SWR 本地缓存实现 0ms 切换与乐观即显。
+  - 本机引擎支持后台闲置 3 分钟 / 切换远程主机 15 秒自动休眠、按轮次持有 `PARTIAL_WAKE_LOCK`、自适应 V8 堆内存上限（`256 / 384 / 512 MiB`）与 `/perf` 全链路性能诊断页（Schema-2 状态、解压 `MiB/s`、RTT、Node 24 编译缓存与 TOFU 密钥管理）。
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+  UI["DSH Feather Flutter UI — 120Hz Dual-Sliver / Diff / Outline / Export"] --> State["Riverpod State & SWR Cache — Keystore AES-256-GCM / LRU / Drafts"]
+  State --> Client["packages/dsh_client — HTTP+WS Mux / 11x Transcript Reducer"]
+  Client -->|"Direct HTTP/WS"| Remote["Remote dsh web Host"]
+  Client -->|"Loopback Forward"| SSH["packages/dartssh2 — SSH-2.0 Tunnel / TOFU / TCP_NODELAY"]
+  SSH --> Remote
+  Client -->|"127.0.0.1 + Token"| Android["Android Runtime Plugin — 6 Permissions / FGS / WakeLock"]
+  Android --> Extractor["libfeather_extract.so — 57.8 KB C/JNI Fused SHA-256 + Zstd + 6T Tar"]
+  Extractor -->|"On-Demand Schema-2 r17 — base 89.6 MiB + engine 73.3 MiB"| Engine["Local Ubuntu 24.04 + Node 24.22.1 + DSH — Direct / Tawcroot / PRoot"]
+```
+
+---
 
 ## 下载与安装
 
 系统要求：**Android 8.0（API 26）及以上**，64 位 **`arm64-v8a`** 设备。
 
-1. 前往 [GitHub Releases](https://github.com/mjyoke1111/dsh-Go/releases) 下载最新正式版本（如 `v2.6.0`）的 `dsh-feather-v<version>-android-arm64.apk` 及 `SHA256SUMS.txt` 校验文件。
-2. 应用包名为 `io.github.mjyoke1111.dsh_feather`（应用名 `DSH Feather`），使用持久化 Release 密钥签名，可直接覆盖升级并可与官方 DSH Go 共存。
-3. 打开应用即可：
-   - **远程模式**：点击顶部主机栏或「Connect Remote / SSH Host」，填写 Direct HTTP / Launch URL 或 SSH Tunnel 参数，点击 **Test Connection** 验证通过后保存即可对话；
-   - **本机模式**：点击「Install Local Engine (~163 MB)」按需下载并校验 Schema-2 分层 `runtime-arm64-v8a-r17` Zstandard 运行时（后续引擎增量更新仅约 `~73 MB`），随后在 Settings 配置 DeepSeek API Key 或自定义 OpenAI/Anthropic 兼容 Provider。
+1. 前往 [**GitHub Latest Release**](https://github.com/mjyoke1111/dsh-Go/releases/latest) 下载 `dsh-feather-v<version>-android-arm64.apk` 及对应的 `SHA256SUMS.txt`。
+2. （推荐）安装前校验安装包完整性：
+   ```bash
+   sha256sum -c SHA256SUMS.txt
+   ```
+3. 安装 APK：包名为 `io.github.mjyoke1111.dsh_feather`（应用名 **DSH Feather**），使用持久化 Release Keystore 签名，支持跨版本直接覆盖升级并与官方 DSH Go 并存。
+4. 首次打开即可选择工作模式：
+   - **远程主机模式**：点击顶部主机胶囊或 **Connect Remote / SSH Host**，填写 Direct HTTP Launch URL 或 SSH Tunnel 参数，点击 **Test Connection** 验证通过后保存即用；
+   - **本机引擎模式**：点击 **Install Local Engine (~163 MB)** 一键拉取并校验 Schema-2 分层 `runtime-arm64-v8a-r17`（后续引擎升级仅约 `~73 MB`），随后在 **Settings** 中配置 DeepSeek API Key 或自定义 OpenAI / Anthropic 兼容 Provider。
 
-> 提示：DSH Feather 面向 GitHub Releases 直接侧载分发。本机运行时默认通过兼容的 PRoot / Tawcroot 在 App 私有目录运行，无需 Root 或 Termux。
+> [!TIP]
+> 本机运行时在 App 私有目录内通过 `direct` → `tawcroot` → `proot` 自动择优启动，**无需 Root，也无需 Termux**。若仅连接远程电脑/服务器，完全无需下载本机运行时。
 
-## 数据、权限与免责声明
+---
 
-DSH Feather 是社区维护的非官方项目，**与 DeepSeek 官方无任何关联，也不代表 DeepSeek**。
+## 安全与 6 项最小权限审计
 
-- **第三方模型与计费**：模型请求发往你在设置中配置的 API 提供方（DeepSeek 或自定义 Provider），遵循对应服务条款并由你的账户计费。
-- **Agent 工具执行风险**：本机或远程主机上的命令执行与文件修改具有真实影响，请保留默认审批提示并谨慎授权高风险命令。
-- **无担保声明**：在适用法律允许范围内，本软件按“现状”提供，详见 [LICENSE](LICENSE) 第 15–17 条。
+DSH Feather 通过 [`AndroidManifest.xml`](feather/android/app/src/main/AndroidManifest.xml) 与 `tools:node="remove"` 阻断第三方插件传递权限，并在构建阶段以 `aapt2` 严格门禁校验最终产物：
+
+| Android 权限 | 用途说明 |
+| --- | --- |
+| `INTERNET` | 连接远程 DSH 主机、SSH 隧道、模型 API 及按需拉取运行时包 |
+| `ACCESS_NETWORK_STATE` | 监听 Wi-Fi / 蜂窝网络切换（`NetworkCallback`）并触发快速重连与下载续传 |
+| `FOREGROUND_SERVICE` | 本机引擎运行与下载期间维持前台服务，避免后台被系统回收 |
+| `FOREGROUND_SERVICE_SPECIAL_USE` | Android 14+ 合规声明本机本地开发引擎前台服务类型 |
+| `POST_NOTIFICATIONS` | 展示本机引擎运行状态与可随时停止的前台通知 |
+| `WAKE_LOCK` | 仅在活跃 Agent 轮次内按需持有 `PARTIAL_WAKE_LOCK`（带安全续期与自动释放） |
+
+- **彻底移除的高风险权限**：无障碍服务（Accessibility）、悬浮窗（`SYSTEM_ALERT_WINDOW`）、录屏（MediaProjection）、位置、相机、麦克风、外部存储全盘读写（`MANAGE_EXTERNAL_STORAGE`）、安装未知应用（`REQUEST_INSTALL_PACKAGES`）及使用情况统计。
+- **数据安全**：远程 Token、API/SSH 凭据经 Android Keystore **AES-256-GCM** 加密存储（主线程外执行、失败关闭）；SSH 连接启用 **TOFU 指纹钉扎**；运行时压缩包经 **融合 SHA-256 + `O_NOFOLLOW` 防 Tar-Slip** 解压。安全问题请通过仓库 [Security Advisories](https://github.com/mjyoke1111/dsh-Go/security/advisories) 私密报告（见 [SECURITY.md](SECURITY.md)）。
+
+---
 
 ## 从源码构建 (`feather/`)
 
-以下流程面向 **Linux x86_64**（JDK 17、Flutter 3.47+、Dart `^3.13.0` 与 Android SDK/NDK）：
+面向 **Linux x86_64**（JDK 17、Flutter `3.47+`、Dart `^3.13.0`、Android SDK 36 与 NDK `28.2.13676358`）：
 
 ```bash
 git clone https://github.com/mjyoke1111/dsh-Go.git
@@ -83,41 +132,67 @@ cd dsh-Go
 bash tooling/setup-toolchain.sh
 source tooling/env.sh
 
-# 2. 构建 5 个本机 PRoot / Tawcroot arm64 辅助二进制（约 0.25 MB，输出到 runtime/out*/jniLibs）
+# 2. 构建 5 个 PRoot / Tawcroot arm64 辅助二进制（约 0.25 MB，输出到 runtime/out*/jniLibs）
 bash runtime/build-runtime.sh arm64-v8a
 python3 -I runtime/tawcroot/build.py
 
-# 3. 一键执行 Dart/Kotlin 契约核验、并行单测、R8 + Dart 混淆剥离构建与严格 6 权限/体积审计
+# 3. 执行 13 项 Dart/Kotlin 契约核验、并行单测、R8 + Dart 混淆剥离构建与严格 6 权限/体积审计
 bash tooling/build-feather.sh --strict --out dist/
 ```
 
-产物位于 `dist/dsh-feather-v<version>-android-arm64.apk`（以及 `feather/build/app/outputs/flutter-apk/app-release.apk`）。更多架构与性能细节见 [feather/README.md](feather/README.md)。
+构建产物输出至 `dist/dsh-feather-v<version>-android-arm64.apk` 与 `dist/SHA256SUMS.txt`。更多架构与性能工程说明见 [feather/README.md](feather/README.md)。
 
-- 如需使用自己的正式签名，请在 `feather/android/key.properties` 中配置 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`（切勿提交到 Git）；未配置时本地 release 构建会自动回退为 debug 签名。
-- CI 构建同样支持在仓库 Secrets 中配置持久化 Release Keystore，确保正式发布包之间的平滑覆盖升级。
+- 如需使用自有正式签名，请在本地创建 `feather/android/key.properties`（包含 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`，已被 `.gitignore` 忽略，**切勿提交**）；未配置时 release 构建自动回退为 debug 签名。
+
+---
+
+## 自动化验证矩阵
+
+`v2.6.0` 发布前全量通过 **1,328 / 1,328** 项实边界自动化测试（`0` 失败、`0` 静态分析警告）：
+
+| 测试套件 | 结果 | 真实边界覆盖 |
+| --- | ---: | --- |
+| **原生 C 提取器（ASan + UBSan + LSan）** | **19 / 19 PASS** | NIST FIPS 180-4 SHA-256 向量、单遍融合校验、Schema-2 覆写层、Tar-Slip/符号链接越界、Fuzz 与 5k 文件压测 |
+| **Android Kotlin JUnit + 真实宿主机 JNI** | **100 / 100 PASS** | 9/9 真实 JVM ↔ JNI ↔ `libfeather_extract.so`、4/4 启动回退与竞态、34/34 Schema-2 增量回滚、7/7 真实 `/bin/sh` 进程监管 |
+| **Flutter (`feather/`) 分析 + E2E + UI** | **120 / 120 PASS** | 真实进程内 **SSH-2.0 + `direct-tcpip` → `MockDshServer` E2E**（TOFU 拦截、PEM 口令隔离）、HTTP/WS E2E、`320×568 @ 1.3×` 暗色与 WCAG AA |
+| **`packages/dsh_client`（28 套件）** | **296 / 296 PASS** | Transcript 预言机/Fuzz、HTTPS Host、Multipart、WebSocket 与 SemVer 会话激活 |
+| **`packages/dartssh2`** | **746 / 746 PASS** | `SSHKeepAlive` 断链检测、AEAD 复用、加密 PEM 往返与全局请求异常回收（25 项上游平台跳过） |
+| **Node 运行时与 `aarch64` `r17` 冒烟** | **47 / 47 PASS** | `boot-cache.mjs`、`direct/dns.mjs`、`direct/modules.mjs` 及 `aarch64` 真机环境 `r17` 解压与启动校验 |
+
+---
 
 ## 仓库目录
 
-| 路径 | 内容 |
+| 路径 | 说明 |
 | --- | --- |
-| `feather/` | **DSH Feather v2 主工程**：极简 Flutter 客户端、6 权限 Android 工程与按需运行时插件 |
-| `packages/dsh_client/` | DeepSeek Harness `dsh web` API 的 Dart 客户端与事件归约器 |
-| `packages/dartssh2/` | 内置 SSH 客户端与本地端口转发实现 |
-| `runtime/` | Android Linux 运行时构建脚本（Schema-2 分层 `runtime-arm64-v8a-r17`）、PRoot/Tawcroot 与引擎补丁 |
-| `app/` | 继承自上游的传统完整版 Flutter 工程（作为 v1 参考保留） |
-| `packages/dsh_remote/` | DSHarness Remote 的 Dart 客户端 |
-| `sdk/plugin-kit/` | 原生插件作者工具包（MIT） |
-| `examples/plugins/` | 插件示例（MIT） |
-| `docs/guide/`、`docs/plugins/` | 用户指南与插件开发文档 |
-| `tooling/` | 工具链安装、APK 构建与产物验证脚本 |
+| [`feather/`](feather/) | **DSH Feather v2 主工程**：轻量 Flutter 客户端、6 权限 Android 工程、C/JNI 提取器与 Schema-2 运行时插件 |
+| [`packages/dsh_client/`](packages/dsh_client/) | DeepSeek Harness `dsh web` API 的纯 Dart 客户端与高性能事件归约器 |
+| [`packages/dartssh2/`](packages/dartssh2/) | 内置纯 Dart SSH-2.0 客户端与本地端口转发 |
+| [`runtime/`](runtime/) | Android Linux 运行时构建脚本（Schema-2 分层 `r17`）、PRoot/Tawcroot 与引擎补丁 |
+| [`tooling/`](tooling/) | 工具链初始化、`build-feather.sh` 构建与严格产物审计脚本 |
+| [`app/`](app/) | 继承自上游的传统完整版 Flutter 工程（作为 v1 参考保留） |
+| [`packages/dsh_remote/`](packages/dsh_remote/) | DSHarness Remote 的 Dart 客户端（传统 v1 依赖） |
+| [`sdk/plugin-kit/`](sdk/plugin-kit/) · [`examples/plugins/`](examples/plugins/) | 原生插件工具包与示例（MIT） |
+| [`docs/`](docs/) | 架构文档与参考资料 |
+
+---
+
+## 免责声明
+
+DSH Feather 是社区维护的非官方项目，**与 DeepSeek 官方无任何关联，也不代表 DeepSeek**。
+
+- **第三方模型与计费**：模型请求直接发往你在设置中配置的 API 提供方（DeepSeek 或自定义路由），遵循对应服务条款并由你的账户计费。
+- **Agent 工具执行风险**：本机或远程主机上的命令执行与文件修改具有真实影响，请保留默认审批提示并谨慎授权敏感操作。
+- **无担保声明**：在适用法律允许范围内，本软件按“现状”提供，详见 [LICENSE](LICENSE) 第 15–17 条。
 
 ## 许可证与致谢
 
-本项目源码遵循 **[GNU AGPL-3.0](LICENSE)**；`sdk/` 与 `examples/` 保持 **MIT**。所有非 AGPL 的上游品牌与吉祥物美术素材均已移除并替换为原创 AGPL-3.0 的 DSH Feather 矢量图标与品牌素材，详见 [ASSETS.md](ASSETS.md)。
+本项目源码遵循 **[GNU AGPL-3.0](LICENSE)**；`sdk/` 与 `examples/` 保持 **MIT**。所有非 AGPL 的上游品牌标识与吉祥物素材均已移除并替换为原创 AGPL-3.0 的 DSH Feather 矢量图标，详见 [ASSETS.md](ASSETS.md)。
 
-- **[ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)**（原作者 [ccch1mneyyy](https://github.com/ccch1mneyyy)）：DSH Feather 的上游代码库与运行时架构基础（GNU AGPL-3.0）。
-- **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)**：DSH Feather 运行和连接的开源 Agent 引擎（*Inspired by DeepSeek Harness*）。
-- **[ds-harness-remote](https://github.com/liguobao/ds-harness-remote)**（MIT）：远程主机连接协议与参考实现致谢。
-- 完整的上游署名、第三方组件许可清单与 Fork 变更日志见 [CREDITS.md](CREDITS.md)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [CHANGELOG.fork.md](CHANGELOG.fork.md)。
+- **[ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)**（原作者 [ccch1mneyyy](https://github.com/ccch1mneyyy)）：DSH Feather 的上游 GNU AGPL-3.0 代码库与运行时架构基础。
+- **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)**：DSH Feather 运行与连接的开源 Agent 引擎（*Inspired by DeepSeek Harness*）。
+- **[ds-harness-remote](https://github.com/liguobao/ds-harness-remote)**（MIT）：远程主机连接协议与参考实现。
+- **[facebook/zstd](https://github.com/facebook/zstd)**（BSD-3-Clause）：`libfeather_extract.so` 所使用的纯解码器 Zstandard 实现。
+- 完整署名、第三方组件清单、安全政策、贡献指南与变更日志见 [CREDITS.md](CREDITS.md)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)、[SECURITY.md](SECURITY.md)、[CONTRIBUTING.md](CONTRIBUTING.md) 与 [CHANGELOG.fork.md](CHANGELOG.fork.md)。
 
-<p align="center"><sub>DSH Feather 是社区开发的非官方客户端，灵感源自 DeepSeek Harness，与 DeepSeek 没有关联，也不代表 DeepSeek。DeepSeek 名称与标识归其所有者所有。</sub></p>
+<p align="center"><sub>DSH Feather is an unofficial community client inspired by DeepSeek Harness. Not affiliated with or endorsed by DeepSeek. DeepSeek names and marks belong to their respective owners.</sub></p>

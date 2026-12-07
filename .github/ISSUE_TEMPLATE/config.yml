@@ -1,5 +1,11 @@
 blank_issues_enabled: true
 contact_links:
-  - name: 先翻一眼 README
-    url: https://github.com/ccch1mneyyy/dsh-Go#readme
-    about: 安装、本机引擎、手机操控、远程主机这几块，README 和 docs/architecture.md 里基本都有
+  - name: Read the Documentation / 查阅项目文档
+    url: https://github.com/mjyoke1111/dsh-Go#readme
+    about: Installation, 6-permission audit, architecture, local Schema-2 runtime, and SSH setup / 安装、权限审计、架构与构建说明
+  - name: Latest Releases & APKs / 最新版本下载
+    url: https://github.com/mjyoke1111/dsh-Go/releases/latest
+    about: Download signed arm64 APKs and SHA256SUMS.txt / 下载持久化签名 APK 与校验文件
+  - name: Report a Security Vulnerability Privately / 私密报告安全漏洞
+    url: https://github.com/mjyoke1111/dsh-Go/security/advisories/new
+    about: Never post security exploits or credentials in public issues / 请通过 Security Advisories 私密提交

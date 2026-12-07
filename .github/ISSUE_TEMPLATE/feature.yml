@@ -1,33 +1,35 @@
-name: 功能请求
-description: 想要个新能力，或者某个交互想改
+name: Feature Request / 功能建议
+description: Propose a new capability or UX improvement for DSH Feather / 提出新功能或交互改进建议
 title: "[Feature] "
+labels: ["enhancement", "feather"]
 body:
   - type: markdown
     attributes:
       value: |
-        先说清你要解决的问题，再说你想要的做法。方案可以聊，问题得是真的。
+        DSH Feather focuses on staying ultra-lightweight, fast, and strictly limited to 6 minimal Android permissions. Describe the problem you want to solve and how you envision it working.
+        DSH Feather 聚焦极简、高速与 6 项最小权限边界。请先说明要解决的问题，再补充期望的交互方式。
 
   - type: textarea
     id: problem
     attributes:
-      label: 现在卡在哪
-      description: 你想做什么、现在得怎么绕
-      placeholder: 我想 …，但现在只能 …
+      label: Problem Statement / 痛点与场景
+      description: What are you trying to accomplish, and what is missing today? / 你想完成什么、目前遇到了什么不便？
+      placeholder: "I want to ..., but right now I have to ..."
     validations:
       required: true
 
   - type: textarea
-    id: idea
+    id: proposal
     attributes:
-      label: 你想到的做法（可选）
-      description: 不确定也行，说个大方向就够
+      label: Proposed Solution / 期望方案（可选）
+      description: Sketch the UX, command, or behavior you have in mind / 描述大致交互或实现方向
     validations:
       required: false
 
   - type: input
-    id: device
+    id: context
     attributes:
-      label: 机型 / 版本（可选）
-      placeholder: 荣耀 Magic5 Pro / Android 16 / 1.0.3
+      label: Environment / 使用环境（可选）
+      placeholder: "DSH Feather 2.6.0 · Android 15 · SSH Tunnel / Local Engine"
     validations:
       required: false
