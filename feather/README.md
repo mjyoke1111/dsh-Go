@@ -18,6 +18,16 @@ DSH Feather `v3.1.0` delivers a **`12.10 MB`** signed Android APK (`12,684,913 B
 - **APK Diet (`keep.xml`, `tooling/prune_flutter_assets.py`, `tooling/recompress_apk_zopfli.py`, `tooling/package-linux.sh`, `tooling/build-feather.sh`)**: Strict resource shrinking + `optimizedResourceShrinking`, unused font/shader pruning (`AssetManifest.bin` + `FontManifest.json` 0 dangling entries), `-DHUF_FORCE_DECOMPRESS_X1=1`, `-Wl,--icf=all`, and 40-iteration Zopfli recompression (`-492.2 KB`, keeping `resources.arsc` & `baseline.prof*` `ZIP_STORED` and re-verifying `zipalign` + `apksigner`).
 - **Turbo Extractor & Android Local Engine (`feather_extract.c`, `android/app/src/main/kotlin/.../runtime/`)**: Eliminated symlink pipeline stalls, inlined 0-byte files, added 1 KiB buffer bucket, NEON/SSE2 4K zero-page detection, `EMFILE` pool flushing, throttled `.state` writes, `diagnosticsCacheGen` TOCTOU protection, phase-aware status coalescing, and Schema-2 layered `r17` (`~163 MB` fresh, `~73 MB` / `-55.5%` future engine deltas + atomic `.old` rollback).
 
+## Module Map & Key Invariants
+
+| Area | Key Paths | Invariant / Responsibility |
+| --- | --- | --- |
+| **Native C11 Crypto & Extractor** | `android/app/src/main/cpp/feather_crypto.{h,c}`, `feather_extract.{h,c}`, `CMakeLists.txt` | Exports 43 `FEATHER_CRYPTO_API` symbols (v1 320B + v2 640B AES-GCM, AVX2 ChaCha20, SHA-NI, SHA-512, midstate HMAC, Fused ETM, X25519) + fused SHA-256 Zstd extractor; must pass ASan+UBSan+LSan in embedded & standalone modes. |
+| **Multi-Platform Runners** | `android/`, `linux/`, `macos/`, `windows/`, `ios/` | Android enforces exact 6 permissions + `tools:node="remove"` (`AndroidManifest.xml`); Linux/Windows link `libfeather_crypto.{so,dll}`; macOS/iOS statically keep all 43 symbols via `STRIP_STYLE = non-global` + `-Wl,-u,_feather_*`. |
+| **Runtime & Secret Layer** | `lib/core/runtime_contract.dart`, `lib/runtime/{desktop_runtime_bridge,desktop_secret_store,desktop_diagnostics_bridge,runtime_controller}.dart`, `android/.../runtime/FeatherRuntime{Downloader,Controller}.kt` | 13 Schema-2 runtime constants (`runtime-arm64-v8a-r17`) must match across Dart & Kotlin (`tooling/check_feather_contract.py`); fail-closed AES-256-GCM secrets on every platform. |
+| **State & Transport** | `lib/state/{chat_state,connection_state,hosts_state,sessions_state,ssh_tunnel,update_checker}.dart` | `kFeatherAppVersion` must match `pubspec.yaml`; delete-epoch anti-resurrection, SSH reconnect & `waitForWritable()` backpressure, two-phase secret hydration. |
+| **Adaptive UI & Markdown** | `lib/ui/chat/{chat_page,chat_message_list,markdown_view,composer_bar,tool_card,quick_switcher_dialog}.dart`, `lib/main.dart` | `>=900px` split-pane + `Ctrl/Cmd+K`, CJK/`snake_case` Tier-1 Markdown fast-path + chunked `>80`-line code blocks, `_autoFollowBottom`, bundled `assets/fonts/OFL.txt` `LicenseRegistry`. |
+
 ## Quick Commands
 
 ```bash
@@ -35,10 +45,18 @@ bash tooling/build-feather.sh --strict --out dist/
 cd feather && flutter build linux --release --obfuscate --split-debug-info=build/symbols/linux && cd ..
 bash tooling/package-linux.sh --out dist/
 
-# 4. Run strict Flutter analysis + unit/widget/E2E tests
-cd feather && flutter pub get && flutter analyze && flutter test
+# 4. Run strict Flutter analysis + unit/widget/E2E tests (with live C11/FFI crypto)
+gcc -std=c11 -O3 -shared -fPIC -DFEATHER_CRYPTO_STANDALONE=1 -Wall -Wextra -Werror -fvisibility=hidden \
+  feather/android/app/src/main/cpp/feather_crypto.c -o /tmp/libfeather_crypto.so
+cd feather && flutter pub get && flutter analyze && FEATHER_CRYPTO_LIB=/tmp/libfeather_crypto.so flutter test
 
 # 5. Run Android Kotlin JUnit + real host-Linux JNI tests
 cd feather/android
 ./gradlew :app:testDebugUnitTest -x :app:compileFlutterBuildDebug -Dfeather.requireHostJni=true --no-daemon
 ```
+
+## Release, Signing & Website Sync
+
+- **Android Signing**: Production releases use `io.github.mjyoke1111.dsh_feather` with the maintainer's persistent RSA-2048 keystore provided via local gitignored `feather/android/key.properties` (never commit `*.jks` or `key.properties`).
+- **GitHub Releases**: Always pin `target_commitish` to the full 40-character commit SHA of the tagged commit and upload a unified `SHA256SUMS.txt` covering every published binary.
+- **Website Sync**: After updating release versions/checksums in `site/feather/public/site-data.json`, run `node site/feather/scripts/check-site.mjs && node --test site/feather/tests/site.test.mjs` and deploy via `.github/workflows/pages.yml` or directly to the `gh-pages` branch (see [`site/feather/README.md`](../site/feather/README.md)).

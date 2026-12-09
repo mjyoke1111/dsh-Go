@@ -1,7 +1,7 @@
 # dsh-Go 架构与代码地图
 
 > [!NOTE]
-> **DSH Feather v3 提示**：本文档记录继承自上游的传统 `app/`（v1 参考工程）架构。当前活跃主工程 **DSH Feather v3**（多平台 `feather/`、`>1,200×` C11/FFI 硬件加速 SSH 加密、严格 6 权限 Android 宿主、按需 Schema-2 运行时与官网 `site/feather/`）请查阅 [README.md](../README.md)、[feather/README.md](../feather/README.md) 及 [DSH Feather 官网](https://mjyoke1111.github.io/dsh-Go/)。
+> **DSH Feather v3 提示**：本文档记录继承自上游的传统 `app/`（v1 参考工程）架构。当前活跃主工程 **DSH Feather `v3.1.0`**（多平台 `feather/`、`>3,100×` 43 符号 C11/SIMD FFI 硬件加速 SSH 加密、`12.10 MB` 严格 6 权限 Android 宿主、`13.78 MB` Linux x64 桌面包、按需 Schema-2 `r17` 运行时与官网 `site/feather/`）请查阅 [README.md](../README.md)、[feather/README.md](../feather/README.md)、[AGENTS.md](../AGENTS.md) 及 [DSH Feather 官网](https://mjyoke1111.github.io/dsh-Go/)。
 
 > 给要改这个仓库的人（或 AI）：§0 看全局，§1 找目录，§2–§5 看各层（鸿蒙宿主在 §3B），
 > §7 按「要改什么」找入口和检查，§8 查专题文档。

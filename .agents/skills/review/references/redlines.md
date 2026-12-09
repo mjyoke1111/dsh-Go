@@ -1,6 +1,9 @@
 # dsh-Go 仓库红线
 真源为当前目标分支的 AGENTS.md、CONTRIBUTING.md 全文；本表非穷举。严重度属本技能政策，仓库文本仅定义义务。
 
+## 0. Fork 隔离、6 权限与许可边界（DSH Feather v3）｜❌
+禁止向上游 `ccch1mneyyy/dsh-Go` 提交外部 PR；禁止修改根目录 `LICENSE`（GNU AGPL-3.0 原文）或上游非 AGPL 目录 `site/home/`；严守 `feather/android/app/src/main/AndroidManifest.xml` 精确 6 项权限 + `tools:node="remove"` 防护，禁止提交 `*.jks` 或 `key.properties`。
+
 ## 1. 源码与生成物分离｜❌
 只改真源，不手改生成物：`app/build/`、`.dart_tool/`、l10n 生成结果、guide 同步结果。改 `app/lib/l10n/parts/*.arb` 后跑 `python3 app/tool/l10n_merge.py`；改 `docs/guide/` 后跑 `python3 app/tool/guide_sync.py`；改插件 skill 输入后跑 `node sdk/plugin-kit/scripts/sync-skill.mjs`。生成物与输入不一致即阻断。
 
@@ -26,7 +29,7 @@ Riverpod provider 的 autoDispose 生命周期、mux generation、连接对象�
 只暂存明确路径，不用 `git add .`/`-A`；不 stash 藏他人改动；不 force push main 或重写共享历史，除非用户明确要求；重写后必须重建受影响的分支与 PR；未经要求不 commit/push/tag/release。
 
 ## 9. 构建与真机契约｜⚠️/❌
-APK 构建走 `tooling/build-apk.sh`；Flutter widget 测试需要对应架构引擎；手机操控/PRoot/直接启动/更新安装改动须真机验证，桌面结果不能替代。声称跑过不存在的命令即阻断。
+DSH Feather v3 构建走 `tooling/build-feather.sh --strict`（Android）与 `tooling/package-linux.sh`（Linux x64）；传统 v1 APK 构建走 `tooling/build-apk.sh`；Flutter widget 测试需要对应架构引擎；手机操控/PRoot/直接启动/更新安装改动须真机验证，桌面结果不能替代。声称跑过不存在的命令即阻断。
 
 ## 10. 范围纪律｜⚠️/❌
 一 PR 一主题；不夹带无关格式化、依赖升级、上游同步树、本地配置；越界到不可可靠审查/回滚按 ❌，少量可独立剔除 churn 按 ⚠️。

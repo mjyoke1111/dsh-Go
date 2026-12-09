@@ -10,7 +10,13 @@
 ## 改动面 → 验证类别
 | 改动面 | 至少核对 |
 |---|---|
-| app/lib 界面/状态/Riverpod | `(cd app && flutter analyze)` + 聚焦 `flutter test test/<相关>` |
+| feather/lib 界面/状态/多平台运行时 | `python3 tooling/check_repo_health.py` + `(cd feather && flutter analyze && FEATHER_CRYPTO_LIB=/tmp/libfeather_crypto.so flutter test)` |
+| feather/android Kotlin 运行时 / JNI / 6 权限 | `python3 tooling/check_repo_health.py` + `(cd feather/android && ./gradlew :app:testDebugUnitTest -x :app:compileFlutterBuildDebug -Dfeather.requireHostJni=true --no-daemon)` |
+| feather/android/app/src/main/cpp 原生 C11 加密/提取器 | 嵌入与独立（`FEATHER_CRYPTO_STANDALONE=1`）双模式 `-Wall -Wextra -Werror` + ASan/UBSan/LSan + `packages/dartssh2` 实时 FFI `dart test` |
+| packages/dartssh2 SSH 传输/原生 FFI | `(cd packages/dartssh2 && dart analyze && FEATHER_CRYPTO_LIB=/tmp/libfeather_crypto.so dart test)` |
+| site/feather 或 docs/brand | `python3 tooling/generate_brand_assets.py`（若改 SVG）+ `node site/feather/scripts/check-site.mjs && node --test site/feather/tests/site.test.mjs` + `python3 tooling/check_repo_health.py` |
+| tooling/ DSH Feather 构建/审计脚本 | `python3 -m unittest tooling/test_*.py` + `python3 tooling/check_repo_health.py`（发版时跑 `tooling/build-feather.sh --strict` / `tooling/package-linux.sh`） |
+| app/lib 界面/状态/Riverpod（传统 v1） | `(cd app && flutter analyze)` + 聚焦 `flutter test test/<相关>` |
 | app 界面文案 ARB | `python3 app/tool/l10n_merge.py --check` |
 | packages/dsh_client 协议/API | `(cd packages/dsh_client && dart analyze && dart test)` |
 | packages/dsh_remote 传输 | `(cd packages/dsh_remote && dart analyze && dart test)` |

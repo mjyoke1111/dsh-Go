@@ -1,5 +1,10 @@
 # dsh-Go 契约门禁
-真源：`runtime/bridge/dsh-go-bridge/`（HTTP 路由）、`packages/dsh_client` 的公开 API、`app/lib/state` 的能力状态、`runtime/patches/pins.json`、`app/lib/l10n/parts/*.arb`、`sdk/plugin-kit`、CONTRIBUTING.md。本文件仅检查顺序，不存日期化常量；契约变更缺兼容策略/迁移/验证默认阻断。
+真源：`feather/lib/core/runtime_contract.dart` 与 `FeatherRuntimeDownloader.kt`（Schema-2 13 项常量）、`feather/android/app/src/main/AndroidManifest.xml`（6 权限边界）、`feather/android/app/src/main/cpp/feather_crypto.h`（43 符号 ABI）、`tooling/check_repo_health.py`、`runtime/bridge/dsh-go-bridge/`（HTTP 路由）、`packages/dsh_client` 与 `packages/dartssh2` 的公开 API、`app/lib/state` 的能力状态、`runtime/patches/pins.json`、`app/lib/l10n/parts/*.arb`、`sdk/plugin-kit`、CONTRIBUTING.md。本文件仅检查顺序，不存日期化常量；契约变更缺兼容策略/迁移/验证默认阻断。
+
+## 门 0｜DSH Feather v3 主工程契约（优先）
+- **13 项 Schema-2 运行时常量与版本同步**：`feather/pubspec.yaml`、`feather/lib/state/update_checker.dart`、`feather/lib/core/runtime_contract.dart` 与 `FeatherRuntimeDownloader.kt` 必须通过 `tooling/check_feather_contract.py`。
+- **6 项最小权限与打包边界**：`feather/android/app/src/main/AndroidManifest.xml` 精确 6 权限 + `tools:node="remove"` 防护、`LICENSE` 原文未改、`site/home/` 未动、`site/feather/` 校验通过，均由 `tooling/check_repo_health.py` 强制校验。
+- **原生 C11/SIMD 密码 ABI（43 符号）**：`feather_crypto.{h,c}` 须保留 v1 320B / v2 640B 兼容并在嵌入与独立双模式通过 ASan + UBSan + LSan；macOS/iOS 须保留 `STRIP_STYLE = non-global` 与全部 `-Wl,-u,_feather_*` 符号引用。
 
 ## 门 1｜桥接 HTTP 契约
 `/dsh-go/v1/*` 路由：路径、方法、鉴权（`connection.requestRejection` 之类的请求拒绝）、状态码、JSON 形状与版本字段、错误码（如 `unavailable`）。

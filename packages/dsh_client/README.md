@@ -1,17 +1,18 @@
 # dsh_client
 
-Pure-Dart client for the DeepSeek Harness `dsh web` API. It is verified against DSH 0.2.0-rc.2 and 0.2.1-rc.2.
+Pure-Dart client for the DeepSeek Harness `dsh web` API. Verified against DSH `0.2.0-rc.2`, `0.2.1-rc.2`, and `0.2.2-rc.1` (`runtime-arm64-v8a-r17`).
 
 ## Layers
 
 | Layer | Role |
 |---|---|
 | `DshCarrier` | Pluggable transport: unary calls plus links that multiplex logical streams |
-| `DshHttpCarrier` (default) | `DshConnection` (launch-token login, cookie, `Host` override, no `Origin`), `POST /api/<endpoint>`, `/api/remote.mux` WebSocket |
+| `DshHttpCarrier` (default) | `DshConnection` (launch-token login, cookie, `Host` override, no `Origin`, loopback `Accept-Encoding: identity`), `POST /api/<endpoint>`, `/api/remote.mux` WebSocket |
 | `DshRpc` | `call(endpoint, args)` → `{ok, value \| error}` |
-| `DshMux` | `$events` ready handshake, generations, reconnect backoff, stream reopen/resync, pending approvals |
-| `DshClient` | App API: `connect`, `listSessions`, `createSession`, `watch`, `prompt`, `cancel`, `history`, `respondApproval`, `answerQuestion`, `listModels`, `setModel`, `setProviderKey`, `archiveSession`, `watchWorkspaces`, `hostEvents`, `renameSession`, `setPermissionPreset`, `executeCommand`, `close`, ... |
-| `ChatTranscript` | Optional reducer from events to chat items |
+| `DshMux` | `$events` ready handshake, generations, reconnect backoff, stream reopen/resync, pending approvals, guarded link teardown |
+| `DshDecoderWorker` | Persistent background decode isolate (`wsShared` lane with `Isolate.immediate`, broad inline fallback) preventing UI jank on large frames |
+| `DshClient` | App API: `connect`, `listSessions`, `createSession`, `watch`, `prompt`, `cancel`, `history`, `respondApproval`, `answerQuestion`, `listModels`, `setModel`, `setProviderKey`, `archiveSession`, `deleteSession`, `watchWorkspaces`, `hostEvents`, `renameSession`, `setPermissionPreset`, `executeCommand`, `close`, ... |
+| `ChatTranscript` | Contiguous `_EventLog` + chunked CoW snapshot reducer with `lastApplyChangedView`, O(log N) binary-search `forkPointAfterReply`, denylist `_log` compaction, and zero-expand failure extraction |
 
 ## Carriers
 
@@ -41,7 +42,9 @@ Carriers can also narrow the surface:
 ## Tests
 
 ```bash
-dart test -x live                                   # fixtures, transcript, fake HTTP Host, in-memory carrier
+dart pub get
+dart analyze
+dart test -x live                                   # 432 unit/protocol/isolate/transcript tests (incl. v25/v27/v31 suites)
 DSH_LIVE_URL='<dsh web launch URL>' dart test test/live_test.dart   # real dsh web, no prompts
 dart run bin/probe.dart --url '<launch url>' --list-only
 ```

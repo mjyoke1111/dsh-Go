@@ -92,7 +92,7 @@ node --test runtime/tests/boot-cache.test.mjs runtime/tests/direct-dns-addrconfi
 ### 3. CI/CD 工作流说明
 
 - **核心多平台 CI 与 SemVer 发布**：[`.github/workflows/feather-ci.yml`](.github/workflows/feather-ci.yml) 并行执行 `dart-verify`（含实时 `libfeather_crypto.so` FFI 测试）、`node-runtime-verify`（含 `check_repo_health.py`、`site/feather` 与双模式 ASan/UBSan/LSan 加密测试）、`kotlin-verify`、`build-apk`、`build-linux`（调用 `tooling/package-linux.sh`）、`build-macos`、`build-windows`、`build-ios-unsigned`，并在标签发布时合并产出统一多平台资产与 `SHA256SUMS.txt`。
-- **官网校验与部署**：[`.github/workflows/pages.yml`](.github/workflows/pages.yml) 在 PR 阶段执行只读静态校验，在合入 `main` 或新版本发布后自动部署 `site/feather/public` 至 [GitHub Pages](https://mjyoke1111.github.io/dsh-Go/)。
+- **官网校验与部署**：[`.github/workflows/pages.yml`](.github/workflows/pages.yml) 在 PR 阶段执行只读静态校验，并在启用 GitHub Actions 时于合入 `main` 或新版本发布后自动部署 `site/feather/public` 至 [GitHub Pages](https://mjyoke1111.github.io/dsh-Go/)；当仓库/账号禁用 Actions 时，构建通过本地/Linux 脚本（`tooling/build-feather.sh --strict`、`tooling/package-linux.sh`）执行，官网通过 `gh-pages` 分支根目录直接发布（步骤见 [site/feather/README.md](site/feather/README.md)）。
 - **自动化依赖更新**：[`.github/dependabot.yml`](.github/dependabot.yml) 每周检查 GitHub Actions 与 `feather` / `packages/dsh_client` / `packages/dartssh2` 依赖安全更新。
 - 继承自上游的 `app/`（v1 参考工程）及相关工作流（如 `ci.yml`、`ios-*`、`ohos-*`、`runtime.yml` 等）均已门控为仅在上游仓库 `ccch1mneyyy/dsh-Go` 运行。
 

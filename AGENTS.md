@@ -1,6 +1,25 @@
 # AGENTS.md
 
-dsh-Go（本 Fork 为 **DSH Feather**，`mjyoke1111/dsh-Go`，官网 [https://mjyoke1111.github.io/dsh-Go/](https://mjyoke1111.github.io/dsh-Go/)）是 DeepSeek Harness 的跨平台原生客户端：当前主工程为 **DSH Feather v3**（`feather/`：Android / Linux / macOS / Windows / iOS 极简 Flutter 客户端 + 零依赖 C11/FFI 硬件加速 SSH 加密 `feather_crypto.{h,c}` + 6 权限 Android 宿主 + 按需 Schema-2 分层本机运行时），同时保留继承自上游的传统完整版 `app/`（含 PRoot 与鸿蒙 ArkTS 宿主 `app/ohos/`，引擎跑在 App 进程内的 Node 里，见 [docs/architecture.md §3B](docs/architecture.md)）。改动前先读 [CONTRIBUTING.md](CONTRIBUTING.md)（贡献与验证契约）与 [docs/architecture.md](docs/architecture.md)。
+dsh-Go（本 Fork 为 **DSH Feather**，`mjyoke1111/dsh-Go`，官网 [https://mjyoke1111.github.io/dsh-Go/](https://mjyoke1111.github.io/dsh-Go/)）是 DeepSeek Harness 的跨平台原生客户端：当前主工程为 **DSH Feather `v3.1.0`**（`feather/`：Android / Linux / macOS / Windows / iOS 极简 Flutter 客户端 + 43 符号零依赖 C11/SIMD 硬件加速 SSH 加密 `feather_crypto.{h,c}` + 6 权限 Android 宿主 + 按需 Schema-2 分层本机运行时 `runtime-arm64-v8a-r17`），同时保留继承自上游的传统完整版 `app/`（含 PRoot 与鸿蒙 ArkTS 宿主 `app/ohos/`，引擎跑在 App 进程内的 Node 里，见 [docs/architecture.md §3B](docs/architecture.md)）。改动前先读 [CONTRIBUTING.md](CONTRIBUTING.md)（贡献与验证契约）与 [feather/README.md](feather/README.md)。
+
+## 当前已发布基线与跨环境续接（v3.1.0）
+
+无论从任何机器、终端或新会话拉取本仓库继续开发，以下均为当前已验证真源：
+
+- **发布版本与产物**：[`v3.1.0`](https://github.com/mjyoke1111/dsh-Go/releases/tag/v3.1.0)（`feather/pubspec.yaml`: `3.1.0+1`，发布标签钉死至 40 位提交 SHA `9b4080e01b2c7b94b04f266fb1575e6c10cd7d72`）：
+  - Android ARM64 签名 APK（`12.10 MB`，`12,684,913 B`，严格 6 项最小权限，`libfeather_extract.so` `81.2 KB` 压缩并导出 43 个 `T feather_*` 符号，40 轮 Zopfli，Play-Protect 清洁）。
+  - Linux x86_64 可重定位桌面压缩包（`13.78 MB`，`14,446,447 B`，含 `94 KB` `lib/libfeather_crypto.so`、`0` 缺失 `ldd` 依赖，通过 Xvfb Impeller 冒烟验证）。
+  - Android 按需分层运行时：[`runtime-arm64-v8a-r17`](https://github.com/mjyoke1111/dsh-Go/releases/tag/runtime-arm64-v8a-r17)（`dsh 0.2.2-rc.1`、`Node 24.22.1`、Ubuntu 24.04.5；13 项 Schema-2 常量由 `tooling/check_feather_contract.py` 强制双端同步）。
+  - 全量自动化验证基线：**1,672 / 1,672 通过（0 失败，0 严格分析告警）**；详见 [CHANGELOG.fork.md](CHANGELOG.fork.md) 与 [README.md](README.md)。
+- **发布签名与 GitHub Releases 契约**：
+  - Android 正式包固定包名 `io.github.mjyoke1111.dsh_feather`（`DSH Feather`），必须使用维护者仓库外的持久化 RSA-2048 Keystore（经本地未跟踪的 `feather/android/key.properties` 注入，切勿提交 `*.jks` 或 `key.properties`）以保证覆盖升级。
+  - GitHub Release 的 `target_commitish` 必须使用完整 40 位提交 SHA，并随版本发布统一 `SHA256SUMS.txt`。
+- **CI/CD 与 GitHub Pages 实际部署路径**：
+  - [`.github/workflows/feather-ci.yml`](.github/workflows/feather-ci.yml) 与 [`.github/workflows/pages.yml`](.github/workflows/pages.yml) 在 `main` 上保持就绪；**若当前仓库/账号的 GitHub Actions 处于禁用状态（dispatch 返回 `HTTP 422`）**，则构建与审计在本地/远端 Linux 环境通过 `tooling/build-feather.sh --strict` 与 `tooling/package-linux.sh` 执行，且 **GitHub Pages 由 `gh-pages` 分支根目录直接托管 `site/feather/public/` 的精确镜像**。修改 `site/feather/public/` 后须同步更新 `gh-pages` 分支并验证线上字节一致（步骤见 [site/feather/README.md](site/feather/README.md)）。
+- **已知延后项 / 后续方向**：
+  - macOS / Windows / iOS 原生签名二进制发布包需对应 Apple/Windows 构建机（或启用 GitHub Actions 后由 `feather-ci.yml` 自动产出）；目前三端 Runner 与 43 符号原生加密编译配置已就绪并支持源码构建。
+  - Android / iOS 真机实测（覆盖升级、后台保活、触控与不同厂商 ROM）仍需真机验证。
+  - GitHub Dependabot 对继承自上游的传统 `app/` 与 `runtime/locks/` 锁文件可能报告告警；`feather/`、`packages/` 与 `site/feather/` 为当前主维护面。
 
 ## 仓库布局
 
@@ -31,23 +50,38 @@ docs/                        架构、发布、路线图、用户指南（鸿蒙
 ```bash
 # DSH Feather v3 主工程（优先）
 python3 tooling/check_repo_health.py                               # 契约 + GitHub YAML + 文档外链 + 6 权限清单 + LICENSE + Pages 站点全量健康检查
-python3 -m unittest tooling/test_check_repo_health.py              # 仓库健康检查单元测试
-(cd feather && flutter pub get && flutter analyze && flutter test --reporter expanded)
+python3 -m unittest tooling/test_check_repo_health.py              # 仓库健康检查单元测试（全量 Python 套件：python3 -m unittest tooling/test_*.py runtime/tests/test_direct_inventory.py）
+gcc -std=c11 -O3 -shared -fPIC -DFEATHER_CRYPTO_STANDALONE=1 \
+  -Wall -Wextra -Werror -fvisibility=hidden \
+  feather/android/app/src/main/cpp/feather_crypto.c -o /tmp/libfeather_crypto.so
+(cd feather && flutter pub get && flutter analyze && FEATHER_CRYPTO_LIB=/tmp/libfeather_crypto.so flutter test --reporter expanded)
 (cd feather/android && ./gradlew :app:testDebugUnitTest -x :app:compileFlutterBuildDebug -Dfeather.requireHostJni=true --no-daemon)
 bash tooling/build-feather.sh --strict --out dist/                 # 13 项 Schema-2 契约核验 + 并行单测 + 混淆剥离 APK + Zopfli + 严格 6 权限/体积审计
 bash tooling/package-linux.sh --out dist-linux                     # 确定性 Linux x64 桌面归档打包 + ldd/符号/sqlite3 审计
 
-# 原生 C11 加密（嵌入 + 独立双模式）与 Zstd 提取器测试（ASan + UBSan + LSan）
+# 原生 C11 提取器与加密核心（嵌入 + 独立双模式，ASan + UBSan + LSan）
 (cd feather/android/app/src/main/cpp && \
+  gcc -std=c11 -O1 -g -fsanitize=address,undefined,leak -fno-omit-frame-pointer \
+    -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DZSTD_DISABLE_ASM=1 -c zstddeclib.c -o /tmp/zstddeclib.o && \
+  gcc -std=c11 -O1 -g -fsanitize=address,undefined,leak -fno-omit-frame-pointer \
+    -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DZSTD_DISABLE_ASM=1 -Wall -Wextra -Werror \
+    feather_extract.c feather_extract_test.c /tmp/zstddeclib.o -lpthread -o /tmp/feather_extract_test && \
+  ASAN_OPTIONS=detect_leaks=1 /tmp/feather_extract_test && \
+  gcc -std=c11 -O1 -g -fsanitize=address,undefined,leak -fno-omit-frame-pointer \
+    -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DZSTD_DISABLE_ASM=1 -DFEATHER_CRYPTO_TEST_HOOKS \
+    -Wall -Wextra -Werror feather_extract.c feather_crypto.c feather_crypto_test.c /tmp/zstddeclib.o \
+    -lpthread -o /tmp/feather_crypto_test_emb && \
+  ASAN_OPTIONS=detect_leaks=1 /tmp/feather_crypto_test_emb && \
   gcc -std=c11 -O1 -g -fsanitize=address,undefined,leak -fno-omit-frame-pointer \
     -DFEATHER_CRYPTO_STANDALONE=1 -DFEATHER_CRYPTO_TEST_HOOKS -Wall -Wextra -Werror \
     feather_crypto.c feather_crypto_test.c -o /tmp/feather_crypto_test_sa && \
-  ASAN_OPTIONS=detect_leaks=1 /tmp/feather_crypto_test_sa && rm -f /tmp/feather_crypto_test_sa)
+  ASAN_OPTIONS=detect_leaks=1 /tmp/feather_crypto_test_sa && \
+  rm -f /tmp/zstddeclib.o /tmp/feather_extract_test /tmp/feather_crypto_test_emb /tmp/feather_crypto_test_sa)
 
 # 官网与共享 Dart 包
 node site/feather/scripts/check-site.mjs && node --test site/feather/tests/site.test.mjs
 (cd packages/dsh_client && dart pub get && dart analyze && dart test)
-(cd packages/dartssh2 && dart pub get && dart analyze && dart test)
+(cd packages/dartssh2 && dart pub get && dart analyze && FEATHER_CRYPTO_LIB=/tmp/libfeather_crypto.so dart test)
 
 # 传统 v1 参考工程与运行时脚本
 (cd app && flutter pub get && flutter analyze && flutter test)     # 传统 v1 Flutter 应用

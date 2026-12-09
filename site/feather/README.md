@@ -29,7 +29,36 @@ node --test site/feather/tests/site.test.mjs
 
 ## Syncing Release Metrics
 
-When publishing a new release (for example `v3.1.0`), update `version`, `releaseTag`, artifact sizes, SHA-256 checksums, and benchmark figures in `site/feather/public/site-data.json`, then run `node site/feather/scripts/check-site.mjs` and `node --test site/feather/tests/site.test.mjs` before deploying `site/feather/public/` to GitHub Pages.
+When publishing a new release (for example `v3.1.0`), update `version`, `releaseTag`, artifact sizes, SHA-256 checksums, and benchmark figures in `site/feather/public/site-data.json`, regenerate brand assets if SVGs changed (`python3 tooling/generate_brand_assets.py`), and run `node site/feather/scripts/check-site.mjs && node --test site/feather/tests/site.test.mjs` before deploying `site/feather/public/` to GitHub Pages.
+
+## Deploying to GitHub Pages
+
+Two deployment paths are supported for `https://mjyoke1111.github.io/dsh-Go/`:
+
+1. **GitHub Actions (`.github/workflows/pages.yml`)**: Automatically validates and deploys `site/feather/public/` on `main` pushes and published releases when GitHub Actions is enabled on the repository.
+2. **Direct `gh-pages` branch publish (active when GitHub Actions is disabled)**: GitHub Pages serves the exact tree of `site/feather/public/` from the root of the orphan `gh-pages` branch (`build_type: legacy`). To publish cleanly from any machine without modifying `main`:
+
+```bash
+# Run from the repository root after verifying check-site.mjs and site.test.mjs pass
+TMP_WT="$(mktemp -d)"
+git fetch origin gh-pages || true
+if git rev-parse --verify FETCH_HEAD >/dev/null 2>&1; then
+  git worktree add --detach "$TMP_WT" FETCH_HEAD
+else
+  git worktree add --orphan -b gh-pages "$TMP_WT"
+fi
+find "$TMP_WT" -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+cp -a site/feather/public/. "$TMP_WT/"
+(
+  cd "$TMP_WT"
+  git add -A
+  git commit -m "chore(pages): deploy site/feather/public"
+  git push origin HEAD:refs/heads/gh-pages
+)
+git worktree remove --force "$TMP_WT"
+```
+
+After deploying, verify all 16 files under `site/feather/public/` return `HTTP 200` with byte-identical parity and confirm `/dsh-Go/nonexistent/deep/route` returns `404.html` containing `<base href="/dsh-Go/">`.
 
 ## Upstream Note
 

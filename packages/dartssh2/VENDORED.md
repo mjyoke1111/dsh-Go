@@ -4,9 +4,19 @@
 - 原版归档：<https://pub.dev/api/archives/dartssh2-4.1.0.tar.gz>。
 - 归档 SHA-256：`39359aceafcf5940b868249e3c9c6d86e4e0f989eec7417d033c943157c84c51`。
 - 保留上游 MIT 许可证及版权署名，见 [LICENSE](LICENSE)。仅导入源码、测试与必要包配置；不保留演示媒体、示例及上游 Docker/基准脚本。测试目录中的固定私钥均为上游公开测试夹具，不是用户凭据。
-- 原版文件除下列补丁外保持字节一致，不改全局 pub cache，不新增密码学/密钥交换实现。
+- 本 Fork（`mjyoke1111/dsh-Go` / **DSH Feather v3**）在上游 `ccch1mneyyy/dsh-Go` 压缩/串行写入/OpenSSH GCM 补丁之上，进一步扩展了零依赖 C11/SIMD FFI 硬件加速密码桥与真实上行背压，不改全局 pub cache。
 
 ## 修改范围
+
+### 1. DSH Feather v2.7–v3.1.0 硬件加速 C11/SIMD FFI 密码与背压扩展
+- `lib/src/utils/native_crypto{,_ffi,_stub}.dart`：通过 `dart:ffi`（`isLeaf: true` + 单块复用水池 + `NativeFinalizer`）对接 [`feather/android/app/src/main/cpp/feather_crypto.{h,c}`](../../feather/android/app/src/main/cpp/feather_crypto.h) 导出的全部 **43 个 `FEATHER_CRYPTO_API` 符号**（兼容 320B v1 与 640B 8 路流水线 v2 AES-GCM、8 路 AVX2/SSSE3/SSE2 ChaCha20-Poly1305、SHA-NI SHA-256、64 位 SHA-512、预展开 AES-CTR、中间态缓存 HMAC-SHA256/512、单次调用融合 AES-CTR+HMAC-ETM、恒定时间 RFC 7748 X25519 含低阶全零拒绝，以及 16B 头可擦除分配器 `feather_buf_wipe_free_auto`）。支持通过 `FEATHER_CRYPTO_LIB` 指定动态库路径，并在不支持或缺失原生库时透明回退。
+- `lib/src/utils/fast_aes_gcm.dart` 与 `lib/src/utils/openssh_chacha20_poly1305.dart`：纯 Dart 高速 AES-GCM（约 `41×` vs PointyCastle）与复用实例/就地加密优化，作为无原生 FFI 时的自动回退路径。
+- `lib/src/kex/kex_x25519.dart`：优先调用原生恒定时间 X25519，并在低阶点返回错误时抛出 `NativeX25519LowOrderError`。
+- `lib/src/ssh_transport.dart` 与 `lib/src/utils/chunk_buffer.dart`：接入全部 v2/v3.1 原生加密/MAC/融合 ETM 路径，修复 rekey MAC 状态，限制 `_rekeyPendingPackets` 上限 16 MiB，消除 `ChunkBuffer` 在长流上的单调内存增长。
+- `lib/src/ssh_channel.dart` 与 `lib/src/ssh_forward.dart`：新增 `SSHForwardChannel.waitForWritable({int maxBufferedBytes = 256 * 1024})` 提供真实队列字节级上行背压。
+- 新增 `test/src/fast_aead_and_buffer_test.dart` 与 `test/src/v31_native_crypto_expanded_test.dart`。
+
+### 2. 继承自上游 `ccch1mneyyy/dsh-Go` 的基础补丁
 
 - `lib/src/ssh_client.dart`：新增 `SSHClient(..., compression: false)` 命名参数并传给 transport。
 - `lib/src/key_pair/openssh_key_pair.dart`：导入 OpenSSH 的 AES-128/256-GCM 私钥时，保留密文长度字段以外的认证标签，使用 PointyCastle 验签解密；解码后的容器写回 PEM 时一并写回标签。`test/src/ssh_key_pair_encrypt_test.dart` 使用 ssh-keygen 重加密已有 Ed25519 测试夹具，覆盖正确及错误口令、篡改、标签截断和 PEM 往返。
@@ -21,14 +31,17 @@
 
 库默认关闭压缩，保持上游默认行为。App 可显式传 `compression: true`。dart:io 开启后优先广告延迟压缩，再回退 `none`；关闭时或 Web 平台只广告 `none`。不支持立即启用的 `zlib`。不提供自动重试。
 
-## 远端验证入口
+## 验证入口
 
-手机本机未运行测试、编译或分析器。由远端 CI 在包目录运行：
+推荐同时编译独立版 `libfeather_crypto.so` 以验证实时原生 FFI 硬件密码与全套 780 项测试：
 
 ```sh
+gcc -std=c11 -O3 -shared -fPIC -DFEATHER_CRYPTO_STANDALONE=1 \
+  -Wall -Wextra -Werror -fvisibility=hidden \
+  ../../feather/android/app/src/main/cpp/feather_crypto.c -o /tmp/libfeather_crypto.so
 dart pub get
 dart analyze
-dart test --exclude-tags integration
+FEATHER_CRYPTO_LIB=/tmp/libfeather_crypto.so dart test --exclude-tags integration
 ```
 
 浏览器回归单独运行（需要 Chrome）：
