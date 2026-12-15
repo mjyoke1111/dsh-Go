@@ -1012,6 +1012,9 @@ static int deferred_dir_push(deferred_dir_list_t *list, const char *path, size_t
         list->items = next;
         list->cap = next_cap;
     }
+    if (len == SIZE_MAX) {
+        return -1;
+    }
     char *dup = (char *)malloc(len + 1u);
     if (dup == NULL) {
         return -1;

@@ -2,6 +2,10 @@ import 'dart:convert';
 
 import 'package:dsh_client/dsh_client.dart';
 
+final RegExp _kLineBreakPattern = RegExp(r'[\r\n]+');
+final RegExp _kMultiSpacePattern = RegExp(r'\s{2,}');
+final RegExp _kClosingDetailsPattern = RegExp(r'</\s*details\s*>', caseSensitive: false);
+
 /// Formats a chat transcript into clean Markdown suitable for sharing or export.
 String formatTranscriptMarkdown({
   String? title,
@@ -16,8 +20,8 @@ String formatTranscriptMarkdown({
   final trimmedTitle = title?.trim();
   if (trimmedTitle != null && trimmedTitle.isNotEmpty) {
     final singleLineTitle = trimmedTitle
-        .replaceAll(RegExp(r'[\r\n]+'), ' ')
-        .replaceAll(RegExp(r'\s{2,}'), ' ')
+        .replaceAll(_kLineBreakPattern, ' ')
+        .replaceAll(_kMultiSpacePattern, ' ')
         .trim();
     if (singleLineTitle.isNotEmpty) {
       addSection('# $singleLineTitle');
@@ -54,7 +58,7 @@ String formatTranscriptMarkdown({
         final section = StringBuffer('## Assistant');
         if (reasoning.isNotEmpty) {
           final escapedReasoning = reasoning.replaceAllMapped(
-            RegExp(r'</\s*details\s*>', caseSensitive: false),
+            _kClosingDetailsPattern,
             (match) => '&lt;/${match.group(0)!.substring(2)}',
           );
           section

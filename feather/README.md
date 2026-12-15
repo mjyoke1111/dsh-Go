@@ -28,6 +28,13 @@ DSH Feather `v3.1.0` delivers a **`12.10 MB`** signed Android APK (`12,684,913 B
 | **State & Transport** | `lib/state/{chat_state,connection_state,hosts_state,sessions_state,ssh_tunnel,update_checker}.dart` | `kFeatherAppVersion` must match `pubspec.yaml`; delete-epoch anti-resurrection, SSH reconnect & `waitForWritable()` backpressure, two-phase secret hydration. |
 | **Adaptive UI & Markdown** | `lib/ui/chat/{chat_page,chat_message_list,markdown_view,composer_bar,tool_card,quick_switcher_dialog}.dart`, `lib/main.dart` | `>=900px` split-pane + `Ctrl/Cmd+K`, CJK/`snake_case` Tier-1 Markdown fast-path + chunked `>80`-line code blocks, `_autoFollowBottom`, bundled `assets/fonts/OFL.txt` `LicenseRegistry`. |
 
+### 3. Rust C-ABI Hot-Path Accelerator (`rust/feather-fast`) & Ponytail Audit Hardening
+- **Fat-LTO C-ABI Native Crate (`rust/feather-fast`, `include/feather_fast.h`)**: Compiles cleanly as `cdylib`/`staticlib` (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `0` Clippy warnings, `4/4` release Rust tests + `c_abi_smoke.c` C11 ABI check) accelerating three terminal & archive hot paths (verified via `python3 rust/feather-fast/bench/bench_feather_fast.py`):
+  - **ANSI/VT100 escape stripping & case-insensitive log search** (50k lines / 3.3 MB): **49.18 ms → 6.30 ms (`7.81×`)**
+  - **Streaming UTF-8 ring-buffer compaction** (500× 256 KB → 32 KB / 300 lines, strict UTF-8 codepoint & newline snapping): **43.09 ms → 2.13 ms (`20.24×`)**
+  - **Parallel Rayon + SHA-NI archive manifest verification** (64 × 1 MiB = 64 MiB, with path-traversal rejection): **50.58 ms → 3.62 ms (`13.97×`)**
+- **Ponytail Audit Hardening**: Hoisted 6 hot-path `RegExp` allocations in `feather/lib/` (`transcript_export.dart`, `session_export_sheet.dart`, `hosts_state.dart`, `desktop_diagnostics_bridge.dart`), guarded `len == SIZE_MAX` wraparound in `feather_extract.c` (`deferred_dir_push`), and normalized `.github/workflows/ios-compile.yml` from 584 CRLF lines to Unix LF — while keeping all 43 `FEATHER_CRYPTO_API` symbols, C11 ASan+UBSan+LSan crypto/extractor suites, 6 minimal Android permissions, and Schema-2 `r17` runtime contract 100% green.
+
 ## Quick Commands
 
 ```bash

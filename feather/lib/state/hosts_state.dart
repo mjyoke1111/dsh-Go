@@ -1041,12 +1041,14 @@ class HostsController extends Notifier<HostsState> {
   /// launch tokens are never persisted in plaintext inside `host.url`. If
   /// [profile.token] is empty, the extracted query token is promoted into
   /// [profile.token] so it is encrypted via [FeatherSecureStorage].
+  static final RegExp _httpUrlPattern = RegExp(r'https?://\S+');
+
   static HostProfile _scrubTokenFromProfile(HostProfile profile) {
     if (profile.kind != HostKind.directHttp) return profile;
     final rawUrl = profile.url?.trim();
     if (rawUrl == null || rawUrl.isEmpty) return profile;
 
-    final urlMatch = RegExp(r'https?://\S+').firstMatch(rawUrl);
+    final urlMatch = _httpUrlPattern.firstMatch(rawUrl);
     final extractedUrl = urlMatch?.group(0) ?? rawUrl;
     final addedScheme = !extractedUrl.contains('://');
     final uri = Uri.tryParse(addedScheme ? 'http://$extractedUrl' : extractedUrl);

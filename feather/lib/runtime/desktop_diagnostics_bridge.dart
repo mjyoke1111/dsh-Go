@@ -190,10 +190,12 @@ class DesktopRuntimeDiagnostics implements FeatherRuntimeDiagnostics {
     return 0;
   }
 
+  static final RegExp _windowsDriveRootPattern = RegExp(r'^[A-Za-z]:[/\\]?$');
+
   static bool _isFilesystemRoot(String path) {
     final trimmed = path.trim();
     if (trimmed == '/' || trimmed == r'\') return true;
-    return RegExp(r'^[A-Za-z]:[/\\]?$').hasMatch(trimmed);
+    return _windowsDriveRootPattern.hasMatch(trimmed);
   }
 }
 

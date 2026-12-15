@@ -55,6 +55,8 @@ class SessionExportSheet extends StatefulWidget {
 
 class _SessionExportSheetState extends State<SessionExportSheet> {
   static final RegExp _unsafeFileChars = RegExp(r'[^a-zA-Z0-9_-]+');
+  static final RegExp _multiDashPattern = RegExp(r'-{2,}');
+  static final RegExp _edgeDashPattern = RegExp(r'^-+|-+$');
 
   late SessionTranscriptStats _stats;
   _CopyTarget? _copiedTarget;
@@ -102,8 +104,8 @@ class _SessionExportSheetState extends State<SessionExportSheet> {
     var slug = raw
         .toLowerCase()
         .replaceAll(_unsafeFileChars, '-')
-        .replaceAll(RegExp(r'-{2,}'), '-')
-        .replaceAll(RegExp(r'^-+|-+$'), '');
+        .replaceAll(_multiDashPattern, '-')
+        .replaceAll(_edgeDashPattern, '');
     if (slug.isEmpty) slug = 'feather-chat';
     if (slug.length > 48) slug = slug.substring(0, 48);
     return '$slug.$extension';

@@ -1,5 +1,18 @@
 # Fork Changelog (`mjyoke1111/dsh-Go`)
 
+## v3.1.0 + Native Rust Accelerator & Ponytail Audit (2026-12-15)
+
+- **Added `rust/feather-fast` C-ABI native crate (`cdylib`/`staticlib`, fat LTO, `include/feather_fast.h`):**
+  - SIMD ANSI/VT100 escape stripping & zero-alloc line search (**49.18 ms → 6.30 ms, `7.81×`** on 50k lines / 3.3 MB).
+  - Streaming UTF-8 ring-buffer compaction with codepoint/newline boundary snapping (**43.09 ms → 2.13 ms, `20.24×`** across 500× 256 KB → 32 KB compactions).
+  - Parallel Rayon + SHA-NI SHA-256 archive manifest verification with traversal rejection (**50.58 ms → 3.62 ms, `13.97×`** on 64 × 1 MiB).
+  - Verified with `cargo clippy --all-targets -- -D warnings` (`0` warnings), `cargo test --release` (`4/4`), and C11 ABI smoke test `tests/c_abi_smoke.c`.
+- **Ponytail Audit fixes:**
+  - Hoisted 6 hot-path `RegExp` allocations in `feather/lib/state/{transcript_export,hosts_state}.dart`, `feather/lib/ui/chat/session_export_sheet.dart`, and `feather/lib/runtime/desktop_diagnostics_bridge.dart`.
+  - Guarded `len == SIZE_MAX` wraparound in `feather/android/app/src/main/cpp/feather_extract.c` (`deferred_dir_push`).
+  - Normalized `.github/workflows/ios-compile.yml` CRLF hygiene (584 lines → LF).
+- **Hard invariants verified:** `tooling/check_feather_contract.py` PASS, `tooling/check_repo_health.py` PASS, 43 `FEATHER_CRYPTO_API` symbols + embedded/standalone C11 crypto & 24/24 Zstd+Tar extractor tests PASS under ASan+UBSan+LSan, 48 Python tooling tests PASS, 51 Node runtime tests PASS, `site/feather` 9/9 checks & 7/7 tests PASS, `site/home/` and AGPL-3.0 `LICENSE` untouched.
+
 This file records modifications made in the `mjyoke1111/dsh-Go` development fork relative to upstream [`ccch1mneyyy/dsh-Go`](https://github.com/ccch1mneyyy/dsh-Go).
 
 ## v3.1.0 — Hyper-SIMD Crypto (>3,100× Dart FFI / 8-Way AES-NI / AVX2 ChaCha20 / SHA-NI / X25519), Turbo Extractor & State Hardening, Original Brand Suite & Production Website
