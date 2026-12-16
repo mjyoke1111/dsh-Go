@@ -135,6 +135,11 @@
       footerUpstream: 'Upstream ccch1mneyyy/dsh-Go',
       footerHarness: 'DeepSeek Harness',
       footerAgpl: 'GNU AGPL-3.0',
+      badgeDownloads: 'Total Downloads: 160+',
+      badgeRelease: 'Latest Release: v3.1.0',
+      badgeStars: 'GitHub Stars',
+      badgeForks: 'GitHub Forks',
+      badgeLicense: 'GNU AGPL-3.0',
     },
     zh: {
       pageTitle: 'DSH Feather · 受 DeepSeek Harness 启发的极速轻量跨平台原生客户端',
@@ -257,6 +262,11 @@
       footerUpstream: '上游 ccch1mneyyy/dsh-Go',
       footerHarness: 'DeepSeek Harness',
       footerAgpl: 'GNU AGPL-3.0 协议',
+      badgeDownloads: '总下载量: 160+',
+      badgeRelease: '最新版本: v3.1.0',
+      badgeStars: 'GitHub 星标',
+      badgeForks: 'GitHub 复刻数',
+      badgeLicense: 'GNU AGPL-3.0 协议',
     },
   };
 

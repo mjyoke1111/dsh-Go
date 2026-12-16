@@ -1106,3 +1106,25 @@ html[lang="zh-CN"] .hero-title {
     animation-duration: 0.01ms !important;
   }
 }
+
+.bmc-support-wrap { display: flex; justify-content: center; margin: 16px 0 8px; }
+.bmc-support-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: #FFDD00;
+  color: #0B1320;
+  font-weight: 700;
+  padding: 8px 14px;
+  border-radius: 8px;
+  text-decoration: none;
+  font-size: 13px;
+  line-height: 1.2;
+  border: 1px solid #E5C100;
+}
+.bmc-support-btn:hover { background: #F5D000; color: #0B1320; }
+
+.repo-badges-bar { grid-column: 1 / -1; display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px; margin-top: 8px; }
+.repo-pill { display: inline-flex; align-items: center; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background-color: var(--bg-elevated, rgba(255,255,255,0.04)); color: var(--ink); font-size: var(--text-sm); font-weight: 600; text-decoration: none; transition: border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
+.repo-pill:hover { border-color: var(--accent, #415FF2); }
+.bmc-support-wrap { grid-column: 1 / -1; }
